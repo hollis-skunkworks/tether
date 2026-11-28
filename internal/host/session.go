@@ -44,6 +44,9 @@ type Record struct {
 	// Continue: the next fresh ACP session starts from the seat's continuity
 	// files (after a reset or a failed resume).
 	Continue bool `json:"continue,omitempty"`
+	// SurfaceDigest identifies the Surface tool grant (and guidance) the ACP session was last
+	// given; a change sends the guidance once in the next prompt of a resumed session.
+	SurfaceDigest string `json:"surface_digest,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,
@@ -66,6 +69,11 @@ type session struct {
 	cur       *turn
 	agentInfo json.RawMessage
 	replaced  chan string
+
+	mcpToken string     // bearer the agent presents to this host's MCP proxy
+	mcpTools seatsTools // the Surface tools this session is granted
+	notice   bool       // send the Surface guidance in the next prompt (resumed, grant changed)
+	lastCost *float64   // the session's cumulative cost after its last turn (usage_update)
 }
 
 func newSession(h *Host, rec Record) *session {
@@ -224,15 +232,15 @@ func (s *session) start(rec Record) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(logf, "\n=== %s seat-host: starting %s for session %s\n", time.Now().UTC().Format(time.RFC3339), strings.Join(cmd, " "), rec.ID)
+	_, _ = fmt.Fprintf(logf, "\n=== %s seat-host: starting %s for session %s\n", time.Now().UTC().Format(time.RFC3339), strings.Join(cmd, " "), rec.ID)
 
 	c, err := acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: logf}, nil)
 	if err != nil {
-		logf.Close()
+		_ = logf.Close()
 		return err
 	}
 	c.SetHandler(s.handle(c))
-	go func() { <-c.Done(); s.exited(c); logf.Close() }()
+	go func() { <-c.Done(); s.exited(c); _ = logf.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -250,7 +258,20 @@ func (s *session) start(rec Record) error {
 		return fail(fmt.Errorf("initialize: %w", err))
 	}
 
-	params := map[string]any{"cwd": seat.Dir, "mcpServers": mcp}
+	servers := make([]any, 0, len(mcp)+1)
+	for _, m := range mcp {
+		servers = append(servers, m)
+	}
+	var tools seatsTools
+	token := ""
+	if s.h.cfg.SurfaceMCP != "" {
+		tools, token = allowedTools(seat), newToken()
+		servers = append(servers, s.h.surfaceMCPServer(rec.ID, token))
+	}
+	params := map[string]any{"cwd": seat.Dir, "mcpServers": servers}
+	if token != "" {
+		params["systemPrompt"] = map[string]any{"mode": "append", "content": []map[string]any{{"type": "text", "text": guidanceText(tools)}}}
+	}
 	if seat.ACP.Adapter == "claude" {
 		params["_meta"] = map[string]any{"claudeCode": map[string]any{"options": map[string]any{"strictMcpConfig": seat.StrictMCP}}}
 	}
@@ -293,6 +314,12 @@ func (s *session) start(rec Record) error {
 	}
 
 	s.mu.Lock()
+	s.mcpToken, s.mcpTools = token, tools
+	if token != "" {
+		d := tools.digest()
+		s.notice = resumed && s.rec.SurfaceDigest != d
+		s.rec.SurfaceDigest = d
+	}
 	s.conn, s.seat, s.agentInfo = c, seat, init.AgentInfo
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
@@ -364,6 +391,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		return nil, errors.New("agent is not running")
 	}
 	t := newTurn(s, c, sid, tn.RunID, "claude-agent-acp", seat.Model)
+	t.prevCost = s.lastCost
+	notice, tools := s.notice, s.mcpTools
+	s.notice = false
 	s.cur = t
 	if s.rec.Title == "" {
 		s.rec.Title = title(tn.Text)
@@ -373,6 +403,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	s.h.persist()
 
 	prompt := promptBlocks(seat, tn, cont)
+	if notice {
+		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] Your chat gained tools since this session started. " + guidanceText(tools)}}, prompt...)
+	}
 	_, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {
 		s.mu.Lock()
@@ -390,6 +423,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		s.mu.Lock()
 		if s.cur == t {
 			s.cur = nil
+		}
+		if c := t.cumulativeCost(); c != nil {
+			s.lastCost = c
 		}
 		rec := s.rec
 		s.mu.Unlock()

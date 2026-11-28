@@ -32,7 +32,7 @@ func fakeAgent() {
 	send := func(v any) {
 		b, _ := json.Marshal(v)
 		wmu.Lock()
-		fmt.Fprintf(os.Stdout, "%s\n", b)
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", b)
 		wmu.Unlock()
 	}
 	reply := func(id json.RawMessage, result any) {
@@ -60,6 +60,12 @@ func fakeAgent() {
 			reply(m.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "fake-acp", "version": "0"},
 				"agentCapabilities": map[string]any{"loadSession": true}})
 		case "session/new":
+			if f := os.Getenv("SEATHOST_FAKE_PARAMS"); f != "" {
+				if fh, err := os.OpenFile(f, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+					_, _ = fh.Write(append(append([]byte(nil), m.Params...), '\n'))
+					_ = fh.Close()
+				}
+			}
 			reply(m.ID, map[string]any{"sessionId": "fake-1", "modes": map[string]any{"currentModeId": "default"}})
 		case "session/resume":
 			var p struct {
@@ -93,13 +99,15 @@ func fakeAgent() {
 					<-cancels
 					reply(id, map[string]any{"stopReason": "cancelled"})
 				case strings.HasPrefix(text, "approve"):
-					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Write file", "kind": "edit", "status": "pending"})
+					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Write file", "kind": "edit", "status": "pending",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Write"}}})
 					send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
 						"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t1", "title": "Write file"},
 						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})
 					<-perms
 					update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
 					chunk(sid, "done")
+					update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 200, "size": 1000, "cost": map[string]any{"amount": 0.03, "currency": "USD"}})
 					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
 				case strings.HasPrefix(text, "echo-count"):
 					chunk(sid, fmt.Sprintf("blocks=%d", len(p.Prompt)))

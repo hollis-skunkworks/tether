@@ -1,0 +1,187 @@
+package host
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"path"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hollis-skunkworks/seat-host/internal/seats"
+)
+
+// DefaultSurfaceTools are the Surface tools every chat seat gets (owner, 2026-11-28):
+// cards (ask with options, show progress or a plan) and cite (resolve references).
+// A seat adds more with launch.json surface_tools (names or path.Match globs).
+var DefaultSurfaceTools = []string{"card_show", "card_ask", "card_update", "cite_resolve"}
+
+// surfaceGuidance is appended to the agent's system prompt (and sent once in the next prompt
+// of a resumed session whose grant changed): what the chat it is in can do.
+const surfaceGuidance = `You are chatting with Chrispian in Basalisk's Agent chat. Beyond plain text you have:
+- Cards (the %[1]s tools): use card_ask when you need a decision, a choice between options, a few fields or an approval — it renders as a card with buttons instead of a question in prose (set hold: true to keep chatting while the cards wait). Use card_show for progress on long work or a plan, and card_update to move it on or close it.
+- Cite: references you write in these forms become chips with a preview and a full view, without leaving the chat. Registry records as registry:<id> (for example registry:project:basalisk, registry:document:procedure-fleet-release); Tesseract items as tesseract:<ULID> or tesseract:<namespace>#<key>; Torque tasks by id (CW-YYYYMMDD-NNNN); file paths as plain absolute paths. cite_resolve looks a reference up for you (no kind: the kinds this app resolves).
+Write the reference itself, not a description of it, whenever you name one of our objects.`
+
+type seatsTools []string
+
+// allowedTools is the session's grant: the defaults plus the seat's extras.
+func allowedTools(seat seats.Seat) seatsTools {
+	set := map[string]bool{}
+	for _, t := range DefaultSurfaceTools {
+		set[t] = true
+	}
+	for _, t := range seat.SurfaceTools {
+		if t = strings.TrimSpace(t); t != "" {
+			set[t] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for t := range set {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s seatsTools) allows(name string) bool {
+	for _, p := range s {
+		if p == name {
+			return true
+		}
+		if ok, _ := path.Match(p, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// digest identifies a grant (and the guidance text), so a resumed session is told when it changed.
+func (s seatsTools) digest() string {
+	h := sha256.Sum256([]byte(strings.Join(s, ",") + "\n" + surfaceGuidance))
+	return hex.EncodeToString(h[:8])
+}
+
+func guidanceText(tools seatsTools) string {
+	return strings.Replace(surfaceGuidance, "%[1]s", strings.Join(tools, ", "), 1)
+}
+
+func newToken() string {
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// surfaceMCPServer is the ACP mcpServers entry that points the agent at this host's proxy.
+func (h *Host) surfaceMCPServer(sessionID, token string) map[string]any {
+	return map[string]any{
+		"type":    "http",
+		"name":    h.cfg.SurfaceName,
+		"url":     strings.TrimRight(h.cfg.SelfURL, "/") + "/mcp/s/" + sessionID,
+		"headers": []map[string]string{{"name": "Authorization", "value": "Bearer " + token}},
+	}
+}
+
+// mcpProxy serves POST /mcp/s/{id}: the session's view of the Surface app's MCP endpoint.
+// tools/list is filtered to the session's grant and tools/call outside it is refused; every
+// call is counted on the session for telemetry. Surface's /mcp exposes read and act tools only.
+func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
+	s := h.session(r.PathValue("id"))
+	if s == nil || h.cfg.SurfaceMCP == "" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	s.mu.Lock()
+	token, tools := s.mcpToken, s.mcpTools
+	s.mu.Unlock()
+	if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	_ = json.Unmarshal(body, &req)
+	if req.Method == "tools/call" && !tools.allows(req.Params.Name) {
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID,
+			"error": map[string]any{"code": -32601, "message": "tool " + req.Params.Name + " is not granted to this seat"}})
+		return
+	}
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SurfaceMCP, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	out.Header.Set("Content-Type", "application/json")
+	if a := r.Header.Get("Accept"); a != "" {
+		out.Header.Set("Accept", a)
+	}
+	started := time.Now()
+	resp, err := http.DefaultClient.Do(out)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"jsonrpc": "2.0", "id": req.ID,
+			"error": map[string]any{"code": -32603, "message": "surface app unreachable: " + err.Error()}})
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, _ := io.ReadAll(resp.Body)
+	if req.Method == "tools/list" && resp.StatusCode == http.StatusOK {
+		data = filterToolList(data, tools)
+	}
+	if req.Method == "tools/call" {
+		h.log.Info("surface tool call", "session", s.rec.ID, "tool", req.Params.Name, "ms", time.Since(started).Milliseconds(), "status", resp.StatusCode)
+	}
+	for k, v := range resp.Header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		w.Header()[k] = v
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(data)
+}
+
+func filterToolList(data []byte, tools seatsTools) []byte {
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(data, &msg) != nil || msg["result"] == nil {
+		return data
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal(msg["result"], &result) != nil {
+		return data
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(result["tools"], &list) != nil {
+		return data
+	}
+	kept := list[:0]
+	for _, t := range list {
+		var name string
+		_ = json.Unmarshal(t["name"], &name)
+		if tools.allows(name) {
+			kept = append(kept, t)
+		}
+	}
+	result["tools"], _ = json.Marshal(kept)
+	msg["result"], _ = json.Marshal(result)
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return data
+	}
+	return out
+}

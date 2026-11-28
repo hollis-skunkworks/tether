@@ -24,6 +24,7 @@ type permReq struct {
 
 type toolRec struct {
 	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"` // the tool's own name (Claude: _meta.claudeCode.toolName)
 	Title  string `json:"title,omitempty"`
 	Kind   string `json:"kind,omitempty"`
 	Status string `json:"status,omitempty"`
@@ -58,7 +59,6 @@ type turn struct {
 	// telemetry
 	started    time.Time
 	firstToken time.Time
-	ended_at   time.Time
 	outcome    string
 	stopReason string
 	errMsg     string
@@ -69,6 +69,8 @@ type turn struct {
 	toolOrder  []string
 	approvals  []*approvalRec
 	cancelled  bool
+
+	prevCost *float64 // the session's cumulative cost before this turn, when known
 
 	partKinds map[string]string
 	streamed  map[string]bool
@@ -188,6 +190,11 @@ func (t *turn) observeUpdate(params json.RawMessage) {
 			ToolKind   string          `json:"kind"`
 			Status     string          `json:"status"`
 			Content    json.RawMessage `json:"content"`
+			Meta       struct {
+				ClaudeCode struct {
+					ToolName string `json:"toolName"`
+				} `json:"claudeCode"`
+			} `json:"_meta"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &p) != nil {
@@ -211,6 +218,9 @@ func (t *turn) observeUpdate(params json.RawMessage) {
 		}
 		if u.Title != "" {
 			r.Title = u.Title
+		}
+		if n := u.Meta.ClaudeCode.ToolName; n != "" {
+			r.Name = n
 		}
 		if u.ToolKind != "" {
 			r.Kind = u.ToolKind
@@ -298,6 +308,22 @@ func (t *turn) finishWith(r acp.Response) {
 	if !ended { // a response without a stopReason: close it out
 		t.fail(errors.New("seat-host: prompt answered without a stopReason"))
 	}
+}
+
+// cumulativeCost is the session's cumulative cost from the turn's last usage_update.
+func (t *turn) cumulativeCost() *float64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var u struct {
+		Cost *struct {
+			Amount float64 `json:"amount"`
+		} `json:"cost"`
+	}
+	if len(t.usageUpd) == 0 || json.Unmarshal(t.usageUpd, &u) != nil || u.Cost == nil {
+		return nil
+	}
+	a := u.Cost.Amount
+	return &a
 }
 
 // exclusiveUsage reads claude-agent-acp's usage: inputTokens excludes cache.

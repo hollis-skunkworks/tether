@@ -31,9 +31,14 @@ type RunRecord struct {
 	Cancelled  bool            `json:"interrupted"`
 	Usage      json.RawMessage `json:"usage"`
 	ModelUsage json.RawMessage `json:"model_usage,omitempty"`
-	Context    json.RawMessage `json:"context,omitempty"` // last usage_update: used, size, cost
-	Tools      []*toolRec      `json:"tools"`
-	Approvals  []*approvalRec  `json:"approvals"`
+	Context    json.RawMessage `json:"context,omitempty"` // last usage_update: used, size, cumulative session cost
+	// TurnCost is this turn's cost: the session's cumulative cost now minus before the turn
+	// (null when either is unknown; the whole cumulative cost when the counter restarted).
+	TurnCost *float64 `json:"turn_cost"`
+	// SurfaceTools are the Surface tools the session was granted.
+	SurfaceTools []string       `json:"surface_tools,omitempty"`
+	Tools        []*toolRec     `json:"tools"`
+	Approvals    []*approvalRec `json:"approvals"`
 }
 
 func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, t *turn) {
@@ -65,6 +70,18 @@ func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, 
 		r.Approvals = []*approvalRec{}
 	}
 	t.mu.Unlock()
+	if cur := t.cumulativeCost(); cur != nil {
+		d := *cur // a new session (or the agent's counter restarted): the cumulative is this turn's share
+		if t.prevCost != nil && *cur >= *t.prevCost {
+			d = *cur - *t.prevCost
+		}
+		r.TurnCost = &d
+	}
+	if t.s != nil {
+		t.s.mu.Lock()
+		r.SurfaceTools = t.s.mcpTools
+		t.s.mu.Unlock()
+	}
 	r.Host, _ = os.Hostname()
 	r.Backend, _ = json.Marshal(map[string]any{"kind": "acp", "adapter": seat.ACP.Adapter, "protocol": seat.ACP.Protocol, "agent": agentInfo})
 
@@ -80,7 +97,7 @@ func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, 
 		h.log.Error("telemetry", "err", err)
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_, _ = f.Write(append(b, '\n'))
 }
 

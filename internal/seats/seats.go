@@ -45,6 +45,9 @@ type Launch struct {
 		Worklist string `json:"worklist"`
 	} `json:"continuity"`
 	Lock string `json:"lock"`
+	// SurfaceTools are Surface tools this seat gets beyond the defaults every chat seat has
+	// (cards and cite): tool names or path.Match globs, e.g. "notes_*".
+	SurfaceTools []string `json:"surface_tools"`
 }
 
 // Seat is one discovered seat.

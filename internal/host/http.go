@@ -28,6 +28,8 @@ import (
 func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/chat/v1/", http.StripPrefix("/chat/v1", chatHandler))
+	// The agents' view of the Surface app's MCP endpoint; authenticated per session, not by token.
+	mux.HandleFunc("POST /mcp/s/{id}", h.mcpProxy)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
 		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version})
@@ -103,7 +105,7 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 	}
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+		if r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/mcp/s/") && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "unauthorized", "message": "bearer token required"})
 			return
 		}

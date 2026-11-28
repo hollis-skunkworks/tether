@@ -16,6 +16,16 @@ Design: Chrispian's Notes `realignment/designs/agent-chat-module.md`. Status: MV
 - **Health states:** `stopped`, `starting`, `idle`, `running`, `stalled` (no agent event for 120 s), `waiting` (on an approval) and `crashed`. Each session also reports its last error and keeps an agent stderr log.
 - **Telemetry.** Each turn appends one `seathost.run/1` record to `<root>/telemetry/YYYY-MM-DD.jsonl`. A record carries usage (including cache read and write), per-model usage, context and cost, TTFT, duration, outcome, tools, approvals, and the seat's full `seat.lock`.
 
+## Surface tools (cards, cite, and per-seat extras)
+
+With `-surface-mcp <url>` (the Surface app's `/mcp`, e.g. Basalisk's), every session gets that app's
+**cards** (`card_show`, `card_ask`, `card_update`) and **cite** (`cite_resolve`). A seat adds more with
+`surface_tools` in its `launch.json` (tool names or globs, e.g. `["notes_*", "desk_open"]`). The agent reaches
+them through this host's per-session proxy (`POST /mcp/s/{session}`, its own bearer), which filters
+`tools/list` to the grant and refuses other calls. Surface's `/mcp` serves read and act tools only. The agent
+is also told, by an appended system prompt, how to use cards and how to write references so they render as
+cite chips; a resumed session whose grant changed is told once, in its next prompt.
+
 ## Run
 
 ```sh

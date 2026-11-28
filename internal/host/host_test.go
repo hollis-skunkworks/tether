@@ -198,7 +198,7 @@ func TestWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		var v map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&v)
 		return resp.StatusCode, v
@@ -231,7 +231,7 @@ func TestWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var got strings.Builder
 	sc := bufio.NewScanner(resp.Body)
 	for sc.Scan() {

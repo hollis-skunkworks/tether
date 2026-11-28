@@ -26,6 +26,11 @@ resources:
         - /srv/data/agent-system/bin/claude-agent-acp/v0.113.0/claude-agent-acp
         - -token-file
         - /srv/data/agent-system/secrets/seat-host-token
+        # Every chat seat gets Basalisk's cards and cite (plus its seat's launch.json surface_tools).
+        - -surface-mcp
+        - http://127.0.0.1:8190/mcp
+        - -surface-name
+        - basalisk
       dir: /srv/data/agent-system/seat-host
       mode: os_service
       supervisor: systemd_user

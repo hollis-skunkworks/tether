@@ -38,6 +38,13 @@ type Config struct {
 	// Adapters maps launch.json acp.adapter to the command that runs it.
 	Adapters map[string][]string
 	Logger   *slog.Logger
+	// SurfaceMCP is the Surface app's MCP endpoint (e.g. http://127.0.0.1:8190/mcp). When set,
+	// every session gets the Surface tools its seat is granted, through this host's proxy.
+	SurfaceMCP string
+	// SurfaceName names that MCP server for the agent (its tools appear as mcp__<name>__<tool>).
+	SurfaceName string
+	// SelfURL is this host's own base URL as the agents reach it (the proxy lives at /mcp/s/{id}).
+	SelfURL string
 }
 
 // Host owns the sessions.
