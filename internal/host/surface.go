@@ -17,16 +17,19 @@ import (
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
 
-// DefaultSurfaceTools are the Surface tools every chat seat gets (owner, 2026-11-28):
-// cards (ask with options, show progress or a plan) and cite (resolve references).
-// A seat adds more with launch.json surface_tools (names or path.Match globs).
-var DefaultSurfaceTools = []string{"card_show", "card_ask", "card_update", "cite_resolve"}
+// DefaultSurfaceTools are the Surface tools every chat seat gets (owner, 2026-11-28): cards (ask
+// with options, show progress, a plan or a diff), cite (resolve references), and Align: the
+// architecture flow, bucket triage and timeline proposals and the Drop Pad. Write tools among them
+// ask the owner through the Surface app's approval bridge. A seat adds more with launch.json
+// surface_tools (names or path.Match globs).
+var DefaultSurfaceTools = []string{"card_show", "card_ask", "card_update", "cite_resolve", "align_*", "droppad_*"}
 
 // surfaceGuidance is appended to the agent's system prompt (and sent once in the next prompt
 // of a resumed session whose grant changed): what the chat it is in can do.
-const surfaceGuidance = `You are chatting with Chrispian in Basalisk's Agent chat. Beyond plain text you have:
-- Cards (the %[1]s tools): use card_ask when you need a decision, a choice between options, a few fields or an approval — it renders as a card with buttons instead of a question in prose (set hold: true to keep chatting while the cards wait). Use card_show for progress on long work or a plan, and card_update to move it on or close it.
-- Cite: references you write in these forms become chips with a preview and a full view, without leaving the chat. Registry records as registry:<id> (for example registry:project:basalisk, registry:document:procedure-fleet-release); Tesseract items as tesseract:<ULID> or tesseract:<namespace>#<key>; Torque tasks by id (CW-YYYYMMDD-NNNN); file paths as plain absolute paths. cite_resolve looks a reference up for you (no kind: the kinds this app resolves).
+const surfaceGuidance = `You are chatting with Chrispian in Basalisk's Agent chat. Beyond plain text you have (tools: %[1]s):
+- Cards: use card_ask when you need a decision, a choice between options, a few fields or an approval; it renders as a card with buttons instead of a question in prose (set hold: true to keep chatting while the cards wait). To show a change for review, card_ask kind approval with payload view_mode "diff" or "side-by-side" and before_snapshot / after_snapshot (or "architecture" with nodes/edges snapshots). Use card_show for progress on long work or a plan, and card_update to move it on or close it.
+- Align: align_propose puts an architecture flow, a bucket triage or a phased timeline proposal in front of Chrispian; align_get reads his edits and decisions. The Drop Pad (droppad_*) holds files and references he drops for you, and droppad_stage_files stages copies or moves for him to run. Tools that change data ask him first with a card; wait for the answer.
+- Cite: references you write in these forms become chips with a preview and a full view, without leaving the chat. Registry records as registry:<id> (for example registry:project:basalisk, registry:document:procedure-fleet-release); Tesseract items as tesseract:<ULID> or tesseract:<namespace>#<key>; Torque tasks by id (CW-YYYYMMDD-NNNN); Align as align:<id> and droppad:<id>; file paths as plain absolute paths. cite_resolve looks a reference up for you (no kind: the kinds this app resolves).
 Write the reference itself, not a description of it, whenever you name one of our objects.`
 
 type seatsTools []string
@@ -128,6 +131,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out.Header.Set("Content-Type", "application/json")
+	out.Header.Set("X-Surface-Agent", s.callerName())
 	if a := r.Header.Get("Accept"); a != "" {
 		out.Header.Set("Accept", a)
 	}
@@ -184,4 +188,14 @@ func filterToolList(data []byte, tools seatsTools) []byte {
 		return data
 	}
 	return out
+}
+
+// callerName is how the Surface app's approval cards name this session's agent.
+func (s *session) callerName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seat.Name != "" {
+		return s.seat.Name
+	}
+	return s.rec.Seat
 }

@@ -270,7 +270,7 @@ func (s *session) start(rec Record) error {
 		// The agent connects to its MCP servers while session/new is in flight: the proxy must
 		// already accept this token.
 		s.mu.Lock()
-		s.mcpToken, s.mcpTools = token, tools
+		s.mcpToken, s.mcpTools, s.seat = token, tools, seat
 		s.mu.Unlock()
 	}
 	params := map[string]any{"cwd": seat.Dir, "mcpServers": servers}

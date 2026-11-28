@@ -19,7 +19,7 @@ import (
 
 func TestAllowedTools(t *testing.T) {
 	g := allowedTools(seats.Seat{Launch: seats.Launch{SurfaceTools: []string{"notes_*", "desk_open", " "}}})
-	for _, ok := range []string{"card_ask", "card_show", "card_update", "cite_resolve", "notes_read", "notes_search", "desk_open"} {
+	for _, ok := range []string{"card_ask", "card_show", "card_update", "cite_resolve", "align_propose", "droppad_stage_files", "notes_read", "notes_search", "desk_open"} {
 		if !g.allows(ok) {
 			t.Errorf("%s should be allowed", ok)
 		}
@@ -55,7 +55,7 @@ func fakeSurfaceMCP(t *testing.T, calls *[]string) *httptest.Server {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": tools}})
 		case "tools/call":
-			*calls = append(*calls, req.Params.Name)
+			*calls = append(*calls, req.Params.Name+"@"+r.Header.Get("X-Surface-Agent"))
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
@@ -109,7 +109,7 @@ func TestMCPProxyFiltersAndGuards(t *testing.T) {
 	if _, v := post("tok", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"card_ask"}}`); v["result"] == nil {
 		t.Fatalf("granted call: %v", v)
 	}
-	if strings.Join(calls, ",") != "card_ask" {
+	if strings.Join(calls, ",") != "card_ask@skills" {
 		t.Fatalf("upstream saw %v", calls)
 	}
 }
@@ -170,7 +170,7 @@ func TestSessionGetsSurfaceToolsAndTelemetry(t *testing.T) {
 	if len(recs[1].Tools) != 1 || recs[1].Tools[0].Name != "Write" {
 		t.Fatalf("tool record: %+v", recs[1].Tools)
 	}
-	if len(recs[0].SurfaceTools) != 4 {
+	if len(recs[0].SurfaceTools) != len(DefaultSurfaceTools) {
 		t.Fatalf("surface tools: %v", recs[0].SurfaceTools)
 	}
 }

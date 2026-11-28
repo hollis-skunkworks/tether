@@ -19,10 +19,10 @@ Design: Chrispian's Notes `realignment/designs/agent-chat-module.md`. Status: MV
 ## Surface tools (cards, cite, and per-seat extras)
 
 With `-surface-mcp <url>` (the Surface app's `/mcp`, e.g. Basalisk's), every session gets that app's
-**cards** (`card_show`, `card_ask`, `card_update`) and **cite** (`cite_resolve`). A seat adds more with
+**cards** (`card_show`, `card_ask`, `card_update`), **cite** (`cite_resolve`) and **Align** (`align_*`: architecture, bucket triage, timeline proposals; `droppad_*`: the Drop Pad). A seat adds more with
 `surface_tools` in its `launch.json` (tool names or globs, e.g. `["notes_*", "desk_open"]`). The agent reaches
 them through this host's per-session proxy (`POST /mcp/s/{session}`, its own bearer), which filters
-`tools/list` to the grant and refuses other calls. Surface's `/mcp` serves read and act tools only. The agent
+`tools/list` to the grant and refuses other calls. Write and confirm tools ask the owner through the Surface app's approval bridge (Surface v0.21.3+); the proxy sends the seat's name as `X-Surface-Agent`, so the card says who is asking and an "always" answer is per seat. The agent
 is also told, by an appended system prompt, how to use cards and how to write references so they render as
 cite chips; a resumed session whose grant changed is told once, in its next prompt.
 
