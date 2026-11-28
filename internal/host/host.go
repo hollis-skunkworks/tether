@@ -195,7 +195,14 @@ type SeatView struct {
 	Version     string          `json:"version,omitempty"`
 	Lock        json.RawMessage `json:"lock,omitempty"`
 	Error       string          `json:"error,omitempty"`
-	Sessions    []Status        `json:"sessions"`
+	// MCPServers names the seat's own MCP servers; SurfaceTools its grant of the Surface
+	// app's tools (with the defaults every seat has).
+	MCPServers   []string `json:"mcp_servers,omitempty"`
+	SurfaceTools []string `json:"surface_tools,omitempty"`
+	Dir          string   `json:"dir,omitempty"`
+	// Archived counts the seat's archived sessions (GET /seats/{seat}/archived lists them).
+	Archived int      `json:"archived"`
+	Sessions []Status `json:"sessions"`
 }
 
 // Seats lists every seat and its live (non-archived) sessions.
@@ -214,9 +221,22 @@ func (h *Host) Seats() ([]SeatView, error) {
 	for _, st := range all {
 		v := SeatView{Seat: st.Seat, Name: st.Name, Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
 			Runtime: st.Runtime, Adapter: st.ACP.Adapter, Model: st.Model, Effort: st.Effort, Version: st.Version,
-			Lock: st.LockJSON, Error: st.Err, Sessions: []Status{}}
+			Lock: st.LockJSON, Error: st.Err, Dir: st.Dir, Sessions: []Status{}}
+		if mcp, err := st.MCPServers(); err == nil {
+			for _, m := range mcp {
+				v.MCPServers = append(v.MCPServers, m.Name)
+			}
+		}
+		if h.cfg.SurfaceMCP != "" {
+			v.SurfaceTools = allowedTools(st)
+		}
 		for _, s := range ss {
-			if r := s.record(); r.Seat == st.Seat && !r.Archived {
+			r := s.record()
+			switch {
+			case r.Seat != st.Seat:
+			case r.Archived:
+				v.Archived++
+			default:
 				v.Sessions = append(v.Sessions, s.status())
 			}
 		}
@@ -331,6 +351,92 @@ func (h *Host) Archive(id string) error {
 	}
 	s.stop()
 	s.update(func(r *Record) { r.Archived = true })
+	return nil
+}
+
+// Rename sets a session's title (empty: the next turn titles it again).
+func (h *Host) Rename(id, title string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	title = strings.TrimSpace(title)
+	if r := []rune(title); len(r) > 120 {
+		title = string(r[:120])
+	}
+	s.update(func(r *Record) { r.Title = title })
+	return s.status(), nil
+}
+
+// ArchivedSessions lists a seat's archived sessions, newest first.
+func (h *Host) ArchivedSessions(seatID string) []Status {
+	h.mu.Lock()
+	ss := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		ss = append(ss, s)
+	}
+	h.mu.Unlock()
+	out := []Status{}
+	for _, s := range ss {
+		if r := s.record(); r.Seat == seatID && r.Archived {
+			out = append(out, s.status())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+// ErrConflict is returned when a session cannot be restored or deleted in its state.
+var ErrConflict = errors.New("conflict")
+
+// Restore brings an archived session back. A continuity seat has one live session, and a
+// concurrent seat at most its limit.
+func (h *Host) Restore(id string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	rec := s.record()
+	if !rec.Archived {
+		return s.status(), nil
+	}
+	seat, ok := h.seat(rec.Seat)
+	if !ok {
+		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, rec.Seat)
+	}
+	live := 0
+	h.mu.Lock()
+	for _, o := range h.sessions {
+		if r := o.record(); r.Seat == rec.Seat && !r.Archived {
+			live++
+		}
+	}
+	h.mu.Unlock()
+	if seat.Shape == seats.Continuity && live > 0 {
+		return Status{}, fmt.Errorf("%w: a continuity seat has one session; archive the live one first", ErrConflict)
+	}
+	if live >= seat.MaxSessions {
+		return Status{}, ErrLimit
+	}
+	s.update(func(r *Record) { r.Archived = false })
+	return s.status(), nil
+}
+
+// Purge deletes an archived session's record for good. Its conversation log stays in the
+// chat store (compaction keeps it small).
+func (h *Host) Purge(id string) error {
+	s := h.session(id)
+	if s == nil {
+		return chat.ErrNotFound
+	}
+	if !s.record().Archived {
+		return fmt.Errorf("%w: archive the session before deleting it", ErrConflict)
+	}
+	s.stop()
+	h.mu.Lock()
+	delete(h.sessions, id)
+	h.mu.Unlock()
+	h.persist()
 	return nil
 }
 

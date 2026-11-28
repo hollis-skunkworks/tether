@@ -128,8 +128,56 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		}
 		writeJSON(w, 200, st)
 	})
+	mux.HandleFunc("PATCH /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Title *string `json:"title"`
+			Ask   *bool   `json:"ask"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || (body.Title == nil && body.Ask == nil) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {title?, ask?}"})
+			return
+		}
+		var st Status
+		var err error
+		if body.Title != nil {
+			if st, err = h.Rename(r.PathValue("id"), *body.Title); err != nil {
+				writeErr(w, err)
+				return
+			}
+		}
+		if body.Ask != nil {
+			if st, err = h.SetAsk(r.Context(), r.PathValue("id"), *body.Ask); err != nil {
+				writeErr(w, err)
+				return
+			}
+		}
+		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("GET /sessions/{id}/usage", func(w http.ResponseWriter, r *http.Request) {
+		u, err := h.SessionUsage(r.PathValue("id"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, u)
+	})
+	mux.HandleFunc("GET /seats/{seat}/archived", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"sessions": h.ArchivedSessions(r.PathValue("seat"))})
+	})
+	mux.HandleFunc("POST /sessions/{id}/restore", func(w http.ResponseWriter, r *http.Request) {
+		st, err := h.Restore(r.PathValue("id"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
 	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if err := h.Archive(r.PathValue("id")); err != nil {
+		del := h.Archive
+		if r.URL.Query().Get("purge") == "1" { // delete an archived session for good
+			del = h.Purge
+		}
+		if err := del(r.PathValue("id")); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -171,6 +219,8 @@ func writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, chat.ErrNotFound):
 		code, status = "not_found", http.StatusNotFound
+	case errors.Is(err, ErrConflict):
+		code, status = "conflict", http.StatusConflict
 	case errors.Is(err, ErrLimit):
 		code, status = "session_limit", http.StatusConflict
 	case errors.Is(err, chat.ErrBusy):

@@ -51,6 +51,9 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `POST /sessions/{id}/reset` `{attachment}` | new conversation and ACP session, continuing from the continuity files |
 | `DELETE /sessions/{id}` | stop and archive |
 | `GET /sessions/{id}/logs?lines=200` | agent stderr tail |
+| `PATCH /sessions/{id}` `{title?, ask?}` | rename; ask before tools (ACP mode `default`) instead of the seat's permission mode |
+| `GET /seats/{seat}/archived` · `POST /sessions/{id}/restore` · `DELETE /sessions/{id}?purge=1` | archived sessions: list, restore (one live per continuity seat, within max_sessions), delete for good |
+| `GET /sessions/{id}/usage` | cost (cumulative and last turn), context window, token totals, from the run records |
 | `GET /approvals` · `POST /approvals/answer` | every session's pending tool approvals; answer them in bulk |
 | `POST /seats/{seat}/send` `{text, session?}` | hand text to a seat as a turn (forward to agent) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |

@@ -59,6 +59,9 @@ type Record struct {
 	// host that restarts mid-turn picks the rest of it up.
 	ActivePrompt int64  `json:"active_prompt,omitempty"`
 	ActiveRun    string `json:"active_run,omitempty"`
+	// Ask runs the agent in its asking mode (ACP mode "default": it asks before tools, through
+	// the approvals queue) instead of the seat's permission mode.
+	Ask bool `json:"ask,omitempty"`
 	// HeldCards are the Surface cards this session's agent left open in the Cards window
 	// (card_ask returned "held"); their answers are delivered back as a turn (answers.go).
 	HeldCards []string `json:"held_cards,omitempty"`
@@ -337,7 +340,11 @@ func (s *session) start(rec Record) error {
 			s.h.log.Warn("set effort failed", "session", rec.ID, "err", err)
 		}
 	}
-	if pm := seat.PermissionMode; pm != "" && (sess.Modes == nil || sess.Modes.Current != pm) {
+	pm := seat.PermissionMode
+	if rec.Ask {
+		pm = askMode
+	}
+	if pm != "" && (sess.Modes == nil || sess.Modes.Current != pm) {
 		if _, err := c.Call(ctx, "session/set_mode", map[string]any{"sessionId": sess.SessionID, "modeId": pm}, nil); err != nil {
 			s.h.log.Warn("set mode failed", "session", rec.ID, "err", err)
 		}
