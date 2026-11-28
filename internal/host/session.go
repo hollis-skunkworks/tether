@@ -55,6 +55,9 @@ type Record struct {
 	AgentInfo json.RawMessage `json:"agent_info,omitempty"`
 	// ActivePrompt and ActiveRun name the turn in flight (its session/prompt request id), so a
 	// host that restarts mid-turn picks the rest of it up.
+	// SurfaceMCP, when set, is the Surface app this session's cards and tool calls go to (a dev
+	// copy of the app opened it), instead of the host's -surface-mcp.
+	SurfaceMCP   string `json:"surface_mcp,omitempty"`
 	ActivePrompt int64  `json:"active_prompt,omitempty"`
 	ActiveRun    string `json:"active_run,omitempty"`
 	// Ask runs the agent in its asking mode (ACP mode "default": it asks before tools, through
@@ -92,10 +95,11 @@ type session struct {
 
 	crashes []time.Time // recent unexpected exits, for the restart backoff
 
-	mcpToken string     // bearer the agent presents to this host's MCP proxy
-	mcpTools seatsTools // the Surface tools this session is granted
-	notice   bool       // send the Surface guidance in the next prompt (resumed, grant changed)
-	lastCost *float64   // the session's cumulative cost after its last turn (usage_update)
+	mcpToken   string     // bearer the agent presents to this host's MCP proxy
+	mcpTools   seatsTools // the Surface tools this session is granted
+	notice     bool       // send the Surface guidance in the next prompt (resumed, grant changed)
+	nameNotice bool       // tell the agent its display name in the next prompt (the owner renamed the seat)
+	lastCost   *float64   // the session's cumulative cost after its last turn (usage_update)
 }
 
 func newSession(h *Host, rec Record) *session {
@@ -324,7 +328,11 @@ func (s *session) start(rec Record) error {
 	}
 	params := map[string]any{"cwd": seat.Dir, "mcpServers": servers}
 	if token != "" {
-		params["systemPrompt"] = map[string]any{"mode": "append", "content": []map[string]any{{"type": "text", "text": guidanceText(tools)}}}
+		text := guidanceText(tools)
+		if line := nameLine(s.h.seatName(rec.Seat)); line != "" {
+			text += "\n" + line
+		}
+		params["systemPrompt"] = map[string]any{"mode": "append", "content": []map[string]any{{"type": "text", "text": text}}}
 	}
 	if prof.ClaudeMeta {
 		params["_meta"] = map[string]any{"claudeCode": map[string]any{"options": map[string]any{"strictMcpConfig": seat.StrictMCP}}}
@@ -503,6 +511,8 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	t.prevCost = s.lastCost
 	notice, tools := s.notice, s.mcpTools
 	s.notice = false
+	nameNotice := s.nameNotice
+	s.nameNotice = false
 	s.cur = t
 	if s.rec.Title == "" {
 		s.rec.Title = title(tn.Text)
@@ -514,6 +524,13 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	prompt := promptBlocks(seat, tn, cont)
 	if notice {
 		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] Your chat gained tools since this session started. " + guidanceText(tools)}}, prompt...)
+	}
+	if nameNotice {
+		line := nameLine(s.h.seatName(s.record().Seat))
+		if line == "" {
+			line = "The owner no longer has a name of their own for you here."
+		}
+		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] " + line}}, prompt...)
 	}
 	id, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {

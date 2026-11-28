@@ -75,6 +75,9 @@ type Config struct {
 
 // Host owns the sessions.
 type Host struct {
+	namesMu sync.Mutex
+	names   map[string]string // the owner's names for seats (names.go)
+
 	cfg      Config
 	log      *slog.Logger
 	svc      *chat.Service
@@ -125,6 +128,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, err
 	}
 	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}, grants: g}
+	h.loadSeatNames()
 	b, err := os.ReadFile(h.storePath())
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -259,6 +263,7 @@ func (h *Host) session(id string) *session {
 type SeatView struct {
 	Seat        string          `json:"seat"`
 	Name        string          `json:"name"`
+	DisplayName string          `json:"display_name,omitempty"`
 	Summary     string          `json:"summary,omitempty"`
 	Shape       string          `json:"shape"`
 	MaxSessions int             `json:"max_sessions"`
@@ -293,7 +298,7 @@ func (h *Host) Seats() ([]SeatView, error) {
 	h.mu.Unlock()
 	out := make([]SeatView, 0, len(all))
 	for _, st := range all {
-		v := SeatView{Seat: st.Seat, Name: st.Name, Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
+		v := SeatView{Seat: st.Seat, Name: st.Name, DisplayName: h.seatName(st.Seat), Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
 			Runtime: st.Runtime, Adapter: st.ACP.Adapter, Model: st.Model, Effort: st.Effort, Version: st.Version,
 			Lock: st.LockJSON, Error: st.Err, Dir: st.Dir, Sessions: []Status{}}
 		if mcp, err := st.MCPServers(); err == nil {
@@ -323,9 +328,17 @@ func (h *Host) Seats() ([]SeatView, error) {
 // ErrLimit is returned when a seat is at its session limit.
 var ErrLimit = errors.New("seat is at its session limit")
 
-// OpenSession returns the continuity seat's session, or creates a new one.
-// The agent is started in the background.
+// OpenSession returns the continuity seat's session, or creates a new one, on the host's own
+// Surface app.
 func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
+	return h.OpenSessionFor(ctx, seatID, "")
+}
+
+// OpenSessionFor is OpenSession for a new session whose cards and tool calls go to the given
+// Surface MCP endpoint (checkSurfaceTarget) instead of the host's; "" is the host's. An
+// existing continuity session keeps its own.
+// The agent is started in the background.
+func (h *Host) OpenSessionFor(ctx context.Context, seatID, surfaceMCP string) (Status, error) {
 	seat, ok := h.seat(seatID)
 	if !ok {
 		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
@@ -353,7 +366,7 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 		h.mu.Unlock()
 		return Status{}, ErrLimit
 	}
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: time.Now().UTC()})
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: time.Now().UTC(), SurfaceMCP: surfaceMCP})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()
 

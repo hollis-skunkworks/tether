@@ -116,7 +116,24 @@ type surfaceCard struct {
 	} `json:"outcome"`
 }
 
-func (h *Host) surfaceBase() string { return strings.TrimSuffix(h.cfg.SurfaceMCP, "/mcp") }
+// surfaceMCP is the Surface MCP endpoint a session's calls go to.
+func (s *session) surfaceMCP() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return firstNonEmptyStr(s.rec.SurfaceMCP, s.h.cfg.SurfaceMCP)
+}
+
+func firstNonEmptyStr(v ...string) string {
+	for _, x := range v {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}
+
+// surfaceBase is the Surface app a session's cards live in.
+func (s *session) surfaceBase() string { return strings.TrimSuffix(s.surfaceMCP(), "/mcp") }
 
 func (h *Host) answerLoop(stop chan struct{}) {
 	t := time.NewTicker(answerPoll)
@@ -153,7 +170,7 @@ func (h *Host) deliverAnswers(ctx context.Context) {
 		var ready []surfaceCard
 		var gone []string
 		for _, id := range rec.HeldCards {
-			c, err := h.fetchCard(ctx, id)
+			c, err := h.fetchCard(ctx, s.surfaceBase(), id)
 			switch {
 			case errors.Is(err, errNoCard):
 				gone = append(gone, id)
@@ -182,7 +199,7 @@ func (h *Host) deliverAnswers(ctx context.Context) {
 		ids := make([]string, 0, len(ready))
 		for _, c := range ready {
 			ids = append(ids, c.ID)
-			h.markDelivered(ctx, c.ID)
+			h.markDelivered(ctx, s.surfaceBase(), c.ID)
 		}
 		s.dropCards(ids)
 		h.log.Info("answers to held cards delivered", "session", rec.ID, "cards", len(ids))
@@ -191,9 +208,9 @@ func (h *Host) deliverAnswers(ctx context.Context) {
 
 var errNoCard = errors.New("no such card")
 
-func (h *Host) fetchCard(ctx context.Context, id string) (surfaceCard, error) {
+func (h *Host) fetchCard(ctx context.Context, base, id string) (surfaceCard, error) {
 	var c surfaceCard
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.surfaceBase()+"/api/cards/"+id, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/cards/"+id, nil)
 	if err != nil {
 		return c, err
 	}
@@ -212,8 +229,8 @@ func (h *Host) fetchCard(ctx context.Context, id string) (surfaceCard, error) {
 	return c, json.NewDecoder(resp.Body).Decode(&c)
 }
 
-func (h *Host) markDelivered(ctx context.Context, id string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.surfaceBase()+"/api/cards/"+id+"/delivered", nil)
+func (h *Host) markDelivered(ctx context.Context, base, id string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/cards/"+id+"/delivered", nil)
 	if err != nil {
 		return
 	}

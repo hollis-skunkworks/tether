@@ -349,10 +349,12 @@ func TestStandingGrantDoesNotCrossSeats(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, func() bool { return h.session(result.Session).status().State == StateWaiting })
-	pending, err := h.Approvals(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The session shows waiting a moment before its approval is listed: wait for the listing.
+	var pending []ApprovalView
+	eventually(t, func() bool {
+		pending, _ = h.Approvals(context.Background())
+		return len(pending) > 0
+	})
 	if len(pending) != 1 || pending[0].Seat != "skills" {
 		t.Fatalf("approval escaped seat scope: %+v", pending)
 	}

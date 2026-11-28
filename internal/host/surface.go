@@ -166,13 +166,18 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": message}})
 		return
 	}
-	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SurfaceMCP, bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.surfaceMCP(), bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	out.Header.Set("Content-Type", "application/json")
-	out.Header.Set("X-Surface-Agent", s.callerName())
+	// The agent's identity (standing approvals are kept under it) stays the seat's own name;
+	// the owner's name for it, when there is one, is how cards show it.
+	out.Header.Set("X-Surface-Agent", s.callerID())
+	if shown := s.callerName(); shown != s.callerID() {
+		out.Header.Set("X-Surface-Agent-Display", shown)
+	}
 	out.Header.Set("X-Surface-Reply-To", s.rec.ID)
 	if a := r.Header.Get("Accept"); a != "" {
 		out.Header.Set("Accept", a)
@@ -249,12 +254,28 @@ func filterToolListBy(data []byte, allows func(string) bool) []byte {
 	return out
 }
 
-// callerName is how the Surface app's approval cards name this session's agent.
-func (s *session) callerName() string {
+// callerID is this session's agent as the Surface app knows it: the seat's own name, which
+// does not change when the owner renames the seat.
+func (s *session) callerID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seat.Name != "" {
 		return s.seat.Name
 	}
 	return s.rec.Seat
+}
+
+// callerName is how the Surface app's cards name this session's agent: the owner's name for
+// the seat when there is one, else the seat's own.
+func (s *session) callerName() string {
+	s.mu.Lock()
+	seatID, name := s.rec.Seat, s.seat.Name
+	s.mu.Unlock()
+	if shown := s.h.seatName(seatID); shown != "" {
+		return shown
+	}
+	if name != "" {
+		return name
+	}
+	return seatID
 }

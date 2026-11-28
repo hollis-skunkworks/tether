@@ -102,8 +102,32 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		}
 		writeJSON(w, 202, result)
 	})
+	mux.HandleFunc("PATCH /seats/{seat}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DisplayName *string `json:"display_name"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || body.DisplayName == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {display_name}"})
+			return
+		}
+		if err := h.SetSeatName(r.PathValue("seat"), *body.DisplayName); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"seat": r.PathValue("seat"), "display_name": h.seatName(r.PathValue("seat"))})
+	})
 	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
-		st, err := h.OpenSession(r.Context(), r.PathValue("seat"))
+		// Optional body {surface_mcp}: a dev copy of the Surface app asks for its own sessions.
+		var body struct {
+			SurfaceMCP string `json:"surface_mcp"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
+		target, terr := checkSurfaceTarget(body.SurfaceMCP)
+		if terr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": terr.Error()})
+			return
+		}
+		st, err := h.OpenSessionFor(r.Context(), r.PathValue("seat"), target)
 		if err != nil {
 			writeErr(w, err)
 			return
