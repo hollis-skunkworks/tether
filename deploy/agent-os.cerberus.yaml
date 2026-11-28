@@ -1,7 +1,6 @@
 # seat-host on agent-os. Copy of the registered file at
 # agent-os:/srv/data/agent-system/seat-host/agent-os.cerberus.yaml (that one is what Cerberus reads).
-# The binary is an installed release under /srv/data/agent-system/bin/seat-host/<version>/,
-# with `current` pointing at the live one. Loopback only: Surface Desk runs on the same host.
+# The binary is installed by fleet-install (~/.local/share/fleet/releases/seat-host, symlink ~/.local/bin/seat-host). Loopback only: Surface Desk runs on the same host.
 kind: cerberus-project/v1
 owner: seat-host
 namespace: local
@@ -16,7 +15,7 @@ resources:
     connector: local
     config:
       command:
-        - /srv/data/agent-system/bin/seat-host/current/seat-host
+        - /home/chrispian/.local/bin/seat-host   # fleet-install (deploy.yaml, target linux-seat-host)
         - -addr
         - 127.0.0.1:8790
         - -boot-root
