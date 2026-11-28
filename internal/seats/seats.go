@@ -60,12 +60,35 @@ type Seat struct {
 	Err string `json:"error,omitempty"`
 }
 
-// MCPServer is one entry of ACP session/new mcpServers (stdio variant).
+// MCPServer is one entry of ACP session/new mcpServers: stdio (Command, Args, Env), or http /
+// sse (Type, URL, Headers), which ACP agents advertise in mcpCapabilities.
 type MCPServer struct {
 	Name    string   `json:"name"`
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
 	Env     []EnvVar `json:"env"`
+
+	Type    string   `json:"-"`
+	URL     string   `json:"-"`
+	Headers []EnvVar `json:"-"`
+}
+
+// MarshalJSON writes the ACP shape for the server's transport.
+func (m MCPServer) MarshalJSON() ([]byte, error) {
+	if m.Type == "http" || m.Type == "sse" {
+		h := m.Headers
+		if h == nil {
+			h = []EnvVar{}
+		}
+		return json.Marshal(struct {
+			Type    string   `json:"type"`
+			Name    string   `json:"name"`
+			URL     string   `json:"url"`
+			Headers []EnvVar `json:"headers"`
+		}{m.Type, m.Name, m.URL, h})
+	}
+	type stdio MCPServer
+	return json.Marshal(stdio(m))
 }
 
 // EnvVar is an ACP env entry.
@@ -173,6 +196,8 @@ func (s Seat) MCPServers() ([]MCPServer, error) {
 			Command string            `json:"command"`
 			Args    []string          `json:"args"`
 			Env     map[string]string `json:"env"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
 		} `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
@@ -185,6 +210,22 @@ func (s Seat) MCPServers() ([]MCPServer, error) {
 	sort.Strings(names)
 	for _, n := range names {
 		v := cfg.MCPServers[n]
+		if v.Type == "http" || v.Type == "sse" {
+			if v.URL == "" {
+				return nil, fmt.Errorf("%s: server %s: type %q needs a url", s.MCPConfig, n, v.Type)
+			}
+			srv := MCPServer{Name: n, Type: v.Type, URL: v.URL, Headers: []EnvVar{}}
+			hk := make([]string, 0, len(v.Headers))
+			for k := range v.Headers {
+				hk = append(hk, k)
+			}
+			sort.Strings(hk)
+			for _, k := range hk {
+				srv.Headers = append(srv.Headers, EnvVar{Name: k, Value: v.Headers[k]})
+			}
+			out = append(out, srv)
+			continue
+		}
 		if v.Type != "" && v.Type != "stdio" {
 			return nil, fmt.Errorf("%s: server %s: type %q not supported", s.MCPConfig, n, v.Type)
 		}
