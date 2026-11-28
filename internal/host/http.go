@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -42,6 +43,52 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		}
 		host, _ := os.Hostname()
 		writeJSON(w, 200, map[string]any{"host": host, "seats": v})
+	})
+	mux.HandleFunc("GET /approvals", func(w http.ResponseWriter, r *http.Request) {
+		v, err := h.Approvals(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"approvals": v})
+	})
+	mux.HandleFunc("POST /approvals/answer", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Approvals []ApprovalRef `json:"approvals"`
+			Decision  string        `json:"decision"`
+			Scope     string        `json:"scope"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || len(body.Approvals) == 0 ||
+			(body.Decision != "allow" && body.Decision != "deny") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request",
+				"message": `body: {approvals: [{conversation_id, approval_id}], decision: "allow"|"deny", scope?: "once"|"conversation"}`})
+			return
+		}
+		d := chat.Decision{Allow: body.Decision == "allow", Scope: chat.ScopeOnce}
+		if body.Scope == "conversation" {
+			d.Scope = chat.ScopeConversation
+		}
+		writeJSON(w, 200, map[string]any{"results": h.AnswerApprovals(r.Context(), body.Approvals, d)})
+	})
+	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text    string `json:"text"`
+			Session string `json:"session"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?}"})
+			return
+		}
+		session, run, err := h.SendToSeat(r.Context(), r.PathValue("seat"), body.Session, body.Text)
+		if errors.Is(err, chat.ErrBusy) {
+			writeJSON(w, http.StatusConflict, map[string]any{"code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": session})
+			return
+		}
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 202, map[string]any{"session": session, "run_id": run})
 	})
 	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
 		st, err := h.OpenSession(r.Context(), r.PathValue("seat"))

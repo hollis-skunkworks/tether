@@ -3,7 +3,7 @@ module github.com/hollis-skunkworks/seat-host
 go 1.26.11
 
 require (
-	github.com/hollis-labs/libs/agent/chat v0.1.0
+	github.com/hollis-labs/libs/agent/chat v0.2.0
 	github.com/hollis-labs/libs/ui/ui-go v0.4.0
 )
 
