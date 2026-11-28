@@ -68,20 +68,20 @@ go test -race ./...   # includes chattest.RunnerConformance against a fake ACP a
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-X github.com/hollis-skunkworks/seat-host/internal/host.Version=$V" ./cmd/seat-host
 ```
 
-## Deploy (agent-os, Cerberus)
+## Deploy (agent-os, Cerberus + fleet-install)
 
-Cerberus on agent-os manages the service: resource `seat-host`, a systemd user unit, auto start and auto restart. Its project file is `deploy/agent-os.cerberus.yaml`. The copy Cerberus reads is registered at `agent-os:/srv/data/agent-system/seat-host/agent-os.cerberus.yaml`.
-
-The service listens on loopback `127.0.0.1:8790` (Surface Desk runs on the same host). The bearer token is in `/srv/data/agent-system/secrets/seat-host-token`.
-
-agent-os has no Go toolchain, so build here and install a release:
+`build.yml` builds on build-1 (Substrate `go-app-build`; the hollis-skunkworks runner). `deploy.yaml` installs
+the release with fleet-install and reloads the Cerberus resource `seat-host` (project file `deploy/agent-os.cerberus.yaml`,
+registered from `agent-os:/srv/data/agent-system/seat-host/agent-os.cerberus.yaml`), which runs `~/.local/bin/seat-host`
+on loopback `127.0.0.1:8790` with the bearer token in `/srv/data/agent-system/secrets/seat-host-token`.
 
 ```sh
-V=0.0.1-$(git rev-parse --short HEAD)
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/hollis-skunkworks/seat-host/internal/host.Version=$V" -o seat-host ./cmd/seat-host
-ssh agent-os mkdir -p /srv/data/agent-system/bin/seat-host/$V
-scp seat-host agent-os:/srv/data/agent-system/bin/seat-host/$V/
-ssh agent-os "cd /srv/data/agent-system/bin/seat-host && ln -sfn $V current && ~/.local/bin/cerberus resource reload seat-host --ack"
+# on agent-os
+export PATH=$HOME/.local/bin:$PATH
+fleet-install deploy seat-host --run <build run id> --repo hollis-skunkworks/seat-host --target linux-seat-host --dry-run
+fleet-install deploy seat-host --run <build run id> --repo hollis-skunkworks/seat-host --target linux-seat-host
+fleet-install status seat-host --target linux-seat-host
 ```
 
-A restart ends any run that is in flight. Each session's ACP session resumes on its next turn.
+A restart ends any run in flight. Each session's ACP session resumes on its next turn.
+Runbook: Tesseract `project/hollis-labs/knowledge/runbooks/fleet-build-and-deploy-an-app`.

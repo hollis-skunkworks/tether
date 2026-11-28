@@ -1,0 +1,19 @@
+name: build
+# Builds bin/seat-host on the build runner and publishes the workflow artifact fleet-install
+# deploys (deploy.yaml rides in the tarball). Runbook: Tesseract
+# project/hollis-labs/knowledge/runbooks/fleet-build-and-deploy-an-app.
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }   # private repository: PRs may build
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  build:
+    uses: hollis-labs/substrate/.github/workflows/go-app-build.yml@75fb7cee446d865706c7c895fc6f7fe7e2306306
+    with:
+      app: seat-host
+      main_pkg: ./cmd/seat-host
+      test_cmd: "go vet ./... && go test -race -count=1 ./..."
+      targets: '["linux/amd64"]'
+      extra_files: deploy.yaml
+      ldflags_var: github.com/hollis-skunkworks/seat-host/internal/host.Version
