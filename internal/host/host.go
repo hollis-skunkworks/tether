@@ -21,6 +21,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
+	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
 
@@ -74,10 +75,11 @@ type Config struct {
 
 // Host owns the sessions.
 type Host struct {
-	cfg    Config
-	log    *slog.Logger
-	svc    *chat.Service
-	grants *grantStore
+	cfg      Config
+	log      *slog.Logger
+	svc      *chat.Service
+	grants   *grantStore
+	pipeline *pipeline.Processor
 
 	mu         sync.Mutex
 	sessions   map[string]*session
@@ -136,6 +138,10 @@ func New(cfg Config) (*Host, error) {
 		for _, r := range recs {
 			h.sessions[r.ID] = newSession(h, r)
 		}
+	}
+	h.pipeline, err = pipeline.New(filepath.Join(cfg.Root, "data", "pipeline.db"), h.log)
+	if err != nil {
+		return nil, err
 	}
 	return h, nil
 }
@@ -585,6 +591,11 @@ func (h *Host) Shutdown() {
 	}
 	wg.Wait()
 	h.background.Wait()
+	if h.pipeline != nil {
+		if err := h.pipeline.Close(); err != nil {
+			h.log.Error("pipeline close", "err", err)
+		}
+	}
 }
 
 func newID(seat string) string {

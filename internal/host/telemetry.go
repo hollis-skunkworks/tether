@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
 
 // RunRecord is one turn's telemetry, schema seathost.run/1 (design §8).
 type RunRecord struct {
+	Pipeline   pipeline.Stats  `json:"pipeline"`
 	Schema     string          `json:"schema"`
 	RunID      string          `json:"run_id"`
 	SessionID  string          `json:"session_id"`
@@ -85,6 +87,8 @@ func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, 
 	r.Host, _ = os.Hostname()
 	r.Backend, _ = json.Marshal(map[string]any{"kind": "acp", "adapter": seat.ACP.Adapter, "protocol": seat.ACP.Protocol, "agent": agentInfo})
 
+	r.Pipeline = t.pipeline.Stats()
+	r.Pipeline.AllowlistDenials = t.pipelineDenials.Load()
 	b, err := json.Marshal(r)
 	if err != nil {
 		return

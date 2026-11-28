@@ -7,6 +7,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
@@ -14,6 +15,7 @@ import (
 	acpdec "github.com/hollis-labs/libs/ui/ui-go/chatstream/adapter/acp"
 
 	"github.com/hollis-skunkworks/seat-host/internal/acp"
+	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 )
 
 // permReq is a session/request_permission the agent is waiting on.
@@ -41,10 +43,12 @@ type approvalRec struct {
 
 // turn is one session/prompt in flight. It is the chat.Run the Service pumps.
 type turn struct {
-	s     *session
-	runID string
-	conn  *acp.Conn
-	sid   string // ACP session id
+	s               *session
+	runID           string
+	conn            *acp.Conn
+	sid             string // ACP session id
+	pipeline        *pipeline.Trace
+	pipelineDenials atomic.Int64
 
 	decMu sync.Mutex
 	dec   chatstream.Decoder
@@ -106,9 +110,11 @@ func (t *turn) push(evs []chatstream.Event) {
 			continue // upstream frames the UI does not render; the log stays small
 		}
 		ev = t.normalize(ev)
+		t.pipeline.Push(ev)
 		t.q = append(t.q, ev)
 		if isTerminal(ev.Verb) {
 			t.ended = true
+			t.pipeline.Finish()
 			t.outcome = string(ev.Verb)
 			if ev.Message != "" {
 				t.errMsg = ev.Message
