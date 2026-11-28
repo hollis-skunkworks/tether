@@ -67,3 +67,21 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 go test -race ./...   # includes chattest.RunnerConformance against a fake ACP agent
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-X github.com/hollis-skunkworks/seat-host/internal/host.Version=$V" ./cmd/seat-host
 ```
+
+## Deploy (agent-os, Cerberus)
+
+Cerberus on agent-os manages the service: resource `seat-host`, a systemd user unit, auto start and auto restart. Its project file is `deploy/agent-os.cerberus.yaml`. The copy Cerberus reads is registered at `agent-os:/srv/data/agent-system/seat-host/agent-os.cerberus.yaml`.
+
+The service listens on loopback `127.0.0.1:8790` (Surface Desk runs on the same host). The bearer token is in `/srv/data/agent-system/secrets/seat-host-token`.
+
+agent-os has no Go toolchain, so build here and install a release:
+
+```sh
+V=0.0.1-$(git rev-parse --short HEAD)
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/hollis-skunkworks/seat-host/internal/host.Version=$V" -o seat-host ./cmd/seat-host
+ssh agent-os mkdir -p /srv/data/agent-system/bin/seat-host/$V
+scp seat-host agent-os:/srv/data/agent-system/bin/seat-host/$V/
+ssh agent-os "cd /srv/data/agent-system/bin/seat-host && ln -sfn $V current && ~/.local/bin/cerberus resource reload seat-host --ack"
+```
+
+A restart ends any run that is in flight. Each session's ACP session resumes on its next turn.
