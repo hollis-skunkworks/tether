@@ -112,8 +112,12 @@ func fakeAgent() {
 					<-cancels
 					reply(id, map[string]any{"stopReason": "cancelled"})
 				case strings.HasPrefix(text, "approve"):
+					toolName := "Write"
+					if text == "approve-unknown" {
+						toolName = ""
+					}
 					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Write file", "kind": "edit", "status": "pending",
-						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Write"}}})
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": toolName}}})
 					send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
 						"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t1", "title": "Write file"},
 						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})

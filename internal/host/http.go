@@ -28,6 +28,7 @@ import (
 // When token is non-empty every route but /health needs "Authorization: Bearer <token>".
 func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 	mux := http.NewServeMux()
+	h.pipelineRoutes(mux, token)
 	mux.Handle("/chat/v1/", http.StripPrefix("/chat/v1", chatHandler))
 	// The agents' view of the Surface app's MCP endpoint; authenticated per session, not by token.
 	mux.HandleFunc("POST /mcp/s/{id}", h.mcpProxy)

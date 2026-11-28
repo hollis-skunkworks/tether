@@ -192,7 +192,7 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 		case "session/request_permission":
 			if t != nil && m.HasID() {
 				t.addPerm(m)
-				if t.answerGranted(m) {
+				if t.denyContextTool(m) || t.answerGranted(m) {
 					return
 				}
 				t.feedLine(raw)
@@ -499,6 +499,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		return nil, errors.New("agent is not running")
 	}
 	t := newTurn(s, c, sid, tn.RunID, profileFor(seat.ACP.Adapter).Provider, seat.Model)
+	t.pipeline = s.h.pipeline.Start(s.rec.Seat, s.rec.ID, tn.RunID, true)
 	t.prevCost = s.lastCost
 	notice, tools := s.notice, s.mcpTools
 	s.notice = false
@@ -516,6 +517,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	}
 	id, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {
+		t.pipeline.Finish()
 		s.mu.Lock()
 		s.cur = nil
 		s.mu.Unlock()
@@ -537,6 +539,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
+	t.pipeline.Finish()
 	s.mu.Lock()
 	if s.cur == t {
 		s.cur = nil

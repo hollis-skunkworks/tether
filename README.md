@@ -64,6 +64,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 |---|---|
 | `<root>/data/sessions.json` | session records |
 | `<root>/data/chat.db` | agent/chat log and control (SQLite) |
+| `<root>/data/pipeline.db` | shadow decisions, feedback, cached policy and allowlist denials (SQLite) |
 | `<root>/telemetry/` | run records |
 | `<root>/logs/<seat>/<session>.log` | agent stderr |
 | `<root>/shims/<session>.sock`, `.journal` | each agent's shim: its socket and the journal of its output |
@@ -165,3 +166,163 @@ the tool name). Grants apply across the seat's sessions and survive host restart
 it does not cancel a call already allowed. A request without a stable tool identity or an
 `allow_once` option cannot receive a standing grant. Adapter-native permission modes can still
 bypass host approval requests; use the session's ask mode when approvals should pass through here.
+
+## Shadow message pipeline
+
+The outbound tap copies normalized events into a bounded inbox per run. A worker collects
+assistant text and records one delivery preview at `message.end` (or the terminal event).
+Approvals, errors, and successful Surface card calls also produce records. The worker uses
+`agent/desk` v0.1.0's pure `Policy.Decide` and `Layer`, with local output classification and
+`agent/steer` v0.1.0's shadow facet gates. It never submits to a delivery editor or changes chat
+events. Agent text is classifier data; it cannot change policy or context.
+
+Classification tries owner rules in order, then explicit approval/error/card hints and simple
+question, failure, progress, critical, and notice markers. Labels and probabilities are
+heuristics, not calibrated model scores. Delivery precedence is default < module < app < owner.
+A separate invariant overrides every layer: owner replies, questions, approvals, failures and
+critical output always preview `now`. Current seat turns, including replies to held cards and
+recovered turns, conservatively count as owner replies. Other background origins need explicit
+provenance before that assumption can be relaxed.
+
+The default mode is `shadow`; `off` cancels pending recording. `suggest` and `auto` are rejected.
+An off-to-shadow transition starts collecting on the next turn; an existing trace affected by
+off does not resume. The optional hard tool allowlist is independent of recording mode.
+
+The inbox holds 128 event projections; a message's transient text is bounded to 64 KiB.
+Overload or oversized messages drop decisions, never wire events. Any lost observation taints
+remaining decisions in that run rather than classifying incomplete text. Run telemetry now
+contains `pipeline.observed_messages`, `decisions`, `dropped_decisions`, `dropped_events`,
+`suppressed_decisions`, `actions`, `classify_us`, `allowlist_denials`, and
+`invariant_violations`. Telemetry waits for the worker outside the live event path.
+
+`<root>/data/pipeline.db` is a private SQLite store. It keeps the newest 50,000 decisions,
+50,000 feedback entries, and 50,000 allowlist denials. Pruning decisions also removes their
+feedback. Each decision stores at most 280 Unicode characters of output; full output remains
+in chat history. Reasoning, tool arguments, and tool results are not copied into this store.
+Policy persists independently of retention, and is loaded at host startup.
+
+### Surface integration contract (version 1)
+
+These routes require the host bearer token; without a configured token they return 503.
+Surface can proxy them under `/api/m/chat/h/` using its existing chat-host proxy. This is the
+seat-host implementation contract; agreement with the Manifold client developer is still pending.
+
+| Route | Contract |
+|---|---|
+| `GET /policy` | Cached full policy bundle, including `revision` |
+| `PUT /policy` | Replace the full bundle; send the current revision; return the incremented revision; stale writes return 409 |
+| `GET /policy/effective?seat=…&native=Write&external=remote_tool` | Context, mode, and enforcement status; repeat `native`, `external`, or `mcp` for tool names |
+| `GET /decisions` | `{decisions: […]}` newest first, including joined feedback and database `sequence` |
+| `GET /decisions/{id}` | One decision with its feedback history; 404 after retention expiry |
+| `POST /decisions/{id}/feedback` | Append owner feedback, return 201; never update policy |
+| `GET /decisions/export` | JSONL export of retained matching decisions, including feedback |
+| `GET /decisions/events` | Separate SSE notifications named `pipeline.decision`, resumable by sequence |
+| `GET /decisions/replay` | Per-facet agreement against the latest owner feedback on each retained decision |
+| `GET /denials?seat=…` | Newest 1,000 retained enforcement denials with tool, transport, seat, session, run, context, revision, time and reason |
+
+Decision list, export, replay, and SSE accept `seat`, `session`, `run`, `message`, `class`
+(kind), `since` and `until` (RFC3339 timestamps). List pagination uses `before`/`after`
+sequence cursors and `limit` (1–1000, default 100). Export and replay scan all matching retained
+records. SSE accepts `after` or `Last-Event-ID`, sends `{id, seat, session, run_id, message_id}`,
+and emits heartbeat comments. Fetch the decision by ID after a notification. SSE is a
+notification channel, not permanent history; reconnect gaps beyond retention require a list
+refresh. Clients must send the bearer token, e.g. with streaming `fetch`.
+
+Use a GET/edit/PUT round trip so omitted fields are not accidentally reset. A minimal initial
+bundle is:
+
+```json
+{
+  "version": 1,
+  "revision": 0,
+  "mode": "shadow",
+  "owner_rules": [],
+  "delivery": {"module": {}, "app": {}, "owner": {}},
+  "active_context": {
+    "profile": "focus",
+    "slots": ["engineering"],
+    "why": "pinned",
+    "clues": [],
+    "tools_only": null
+  }
+}
+```
+
+An owner classification rule has `name`, optional exact `seat` and `kind_hint`, optional
+case-insensitive literal `contains`, and required `kind`, `urgency`, `why`; `needs_owner` defaults to false.
+Kinds are `result|failure|question|progress|notice`; urgency is `low|normal|high|critical`.
+Hints are `assistant_text|approval|error|card|question`. Rules cannot remove the must-surface
+invariant. Each delivery layer uses desk's policy JSON: `rules: [{name, when, do}]`, optional
+`default`, `merge_window`, `hold_max`, `digest_every`, `digest_max`, `busy_max`, `quiet`.
+Durations are integer nanoseconds; urgency bounds in `when` are -1/0/1/2. Actions are
+`now|merge|hold|digest|file`. Later layers prepend rules and replace nonzero settings, matching
+desk's `Layer` semantics. Context is local policy state; no Nanite slots or prompts are changed.
+
+Decision records carry `version`, `id`, `at`, `mode`, seat/session/run/message IDs, `part_ids`,
+`text_excerpt`, `input` (hint, UTF-8 byte length, tool count, owner-reply provenance),
+`classified` (kind and urgency, confidence, judge, alternatives, shadow gate verdict),
+`needs_owner`, `context`, matched `policy` (layer, rule, revision, why), `would_do`,
+`must_surface`, `confidence`, `classify_us`, `applied: null`, and `feedback`.
+The transform is currently `none`; topic assignment and actual release scheduling are not
+implemented. `would_do.release` describes policy timing, not a scheduled release.
+
+No `pipeline.decision` data part is inserted into chat. The current chat store preserves
+unknown data parts and Surface's reducer ignores them safely, but chat's pump stops at the
+terminal event. An asynchronous classifier could miss that boundary; delaying it would break
+the shadow requirement. The separate lookup/SSE path avoids that race. Normal decisions have
+`correlation: "run"`. For shim recovery, chat assigns a new replay run ID without exposing it
+to the runner: `run_id` is empty, `source_run_id` identifies the original run, and
+`correlation: "session-message-time"` requires lookup by session/message/time. A client must
+not attach recovered decisions by source run or part ID alone.
+
+Example feedback:
+
+```json
+{"verdict":"wrong","reasons":["routine update"],"corrected":{"kind":"progress","urgency":"low"},"comment":"No action needed","scope":"log-only"}
+```
+
+The server supplies ID, time and `actor: "owner"`. Only absent or `log-only` scope is accepted;
+configuration scopes are rejected. Corrections support kind, urgency, action, transform and
+topic. Replay compares recorded labels with explicit corrections; a `right` verdict affirms
+uncorrected facets. `wrong` without a facet correction contributes no agreement sample for
+that facet. It does not reclassify excerpts, learn rules, or change thresholds. Full-message
+retesting belongs with chat history and a future explicit review workflow.
+
+### Optional context tool allowlist
+
+`active_context.tools_only: null` (or omitted) leaves tool behavior unchanged. An array enables
+hard checks; an empty array allows only the floor. Entries are exact names or Go `path.Match`
+globs. The floor is `card_ask`, `card_show`, `card_update`, `cite_resolve`, and the approval
+path. Seat grants and upstream owner approvals still apply.
+
+The Surface MCP proxy filters `tools/list` and refuses disallowed `tools/call`, including
+calls using a stale list. If an upstream list cannot be parsed as JSON, hard mode rejects
+the list rather than forwarding it unfiltered. Native tools are checked when ACP asks for permission, before
+standing grants. Unknown native identities are denied when enabled; display titles are never
+used as tool identities. A policy is evaluated at request admission; updates do not revoke
+already admitted requests. Tools that do not ask and other MCP servers cannot be enforced by
+this host. Effective-policy entries say `enforced` for this configured MCP proxy,
+`denied-on-ask` for native permission checks, and `advisory` otherwise. Its `allowed` field
+reports context policy only, not whether the tool exists or the seat has an upstream grant.
+Denials are logged with the exact evaluated revision; audit failures are surfaced in host logs.
+
+Typing heartbeat is a future contract only: proposed `PUT /policy/activity`
+`{seat, session, typing, ttl_ms}` for busy-state preview. No route is installed and effective
+policy reports `typing_heartbeat.supported: false`.
+
+### Verification and observation
+
+```sh
+go vet ./...
+go test -race -count=2 ./...
+golangci-lint run ./...
+go test ./internal/host -run '^$' -bench BenchmarkPipelinePush -benchmem
+```
+
+Tests cover fake-agent wire equivalence, first-match classification, layered dry decisions,
+must-surface overrides, bounded overload, off/re-enable behavior, restart persistence,
+retention, feedback isolation, SSE resume, and MCP/native enforcement. The push microbenchmark
+reports p95 tap-call latency, including overload; it is not a production wire-latency result.
+The design's seven-day acceptance window (complete decision coverage, p95 added wire latency
+below 5 ms, no altered events or invariant violations, and reviewed per-facet agreement) still
+requires deployment and observation. This change does not claim that operational evidence.

@@ -4,15 +4,19 @@ go 1.26.11
 
 require (
 	github.com/hollis-labs/libs/agent/chat v0.3.1
+	github.com/hollis-labs/libs/agent/desk v0.1.0
+	github.com/hollis-labs/libs/agent/steer v0.1.0
 	github.com/hollis-labs/libs/ui/ui-go v0.4.0
+	modernc.org/sqlite v1.60.1
 )
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/hollis-labs/libs/agent/core v0.5.0 // indirect
 	github.com/hollis-labs/libs/core/panics v0.1.0 // indirect
 	github.com/hollis-labs/libs/core/store v0.1.0 // indirect
-	github.com/hollis-labs/libs/core/util v0.6.0 // indirect
+	github.com/hollis-labs/libs/core/util v0.11.1 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/pgx/v5 v5.11.0 // indirect
@@ -30,5 +34,4 @@ require (
 	modernc.org/libc v1.78.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-	modernc.org/sqlite v1.60.1 // indirect
 )

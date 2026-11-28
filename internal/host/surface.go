@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
 
@@ -118,7 +120,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	token, tools := s.mcpToken, s.mcpTools
+	token, tools, current := s.mcpToken, s.mcpTools, s.cur
 	s.mu.Unlock()
 	if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -137,9 +139,31 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		} `json:"params"`
 	}
 	_ = json.Unmarshal(body, &req)
+	policy := pipeline.DefaultBundle()
+	if h.pipeline != nil {
+		policy = h.pipeline.Policy()
+	}
 	if req.Method == "tools/call" && !tools.allows(req.Params.Name) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID,
 			"error": map[string]any{"code": -32601, "message": "tool " + req.Params.Name + " is not granted to this seat"}})
+		return
+	}
+	if req.Method == "tools/call" && !policy.Allows(req.Params.Name) {
+		rec := s.record()
+		runID := ""
+		if current != nil {
+			runID = current.runID
+			current.recordPipelineDenial()
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		auditErr := h.pipeline.Deny(ctx, rec.Seat, rec.ID, runID, req.Params.Name, "mcp", policy)
+		cancel()
+		message := "tool " + req.Params.Name + " denied by active_context.tools_only"
+		if auditErr != nil {
+			h.log.Error("allowlist audit failed", "err", auditErr)
+			message += "; audit persistence failed"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": message}})
 		return
 	}
 	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SurfaceMCP, bytes.NewReader(body))
@@ -163,7 +187,14 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(resp.Body)
 	if req.Method == "tools/list" && resp.StatusCode == http.StatusOK {
-		data = filterToolList(data, tools)
+		filtered := filterToolListBy(data, func(name string) bool { return tools.allows(name) && policy.Allows(name) })
+		if filtered == nil && policy.ActiveContext.ToolsOnly != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32603, "message": "cannot safely filter upstream tool list"}})
+			return
+		}
+		if filtered != nil {
+			data = filtered
+		}
 	}
 	if req.Method == "tools/call" && req.Params.Name == "card_ask" && resp.StatusCode == http.StatusOK {
 		if ids := heldCardIDs(data); len(ids) > 0 {
@@ -171,6 +202,11 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Method == "tools/call" {
+		if current != nil && (req.Params.Name == "card_ask" || req.Params.Name == "card_show" || req.Params.Name == "card_update") && resp.StatusCode == http.StatusOK {
+			current.mu.Lock()
+			current.pipeline.Card(req.Params.Name)
+			current.mu.Unlock()
+		}
 		h.log.Info("surface tool call", "session", s.rec.ID, "tool", req.Params.Name, "ms", time.Since(started).Milliseconds(), "status", resp.StatusCode)
 	}
 	for k, v := range resp.Header {
@@ -183,24 +219,24 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func filterToolList(data []byte, tools seatsTools) []byte {
+func filterToolListBy(data []byte, allows func(string) bool) []byte {
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(data, &msg) != nil || msg["result"] == nil {
-		return data
+		return nil
 	}
 	var result map[string]json.RawMessage
 	if json.Unmarshal(msg["result"], &result) != nil {
-		return data
+		return nil
 	}
 	var list []map[string]json.RawMessage
 	if json.Unmarshal(result["tools"], &list) != nil {
-		return data
+		return nil
 	}
 	kept := list[:0]
 	for _, t := range list {
 		var name string
 		_ = json.Unmarshal(t["name"], &name)
-		if tools.allows(name) {
+		if allows(name) {
 			kept = append(kept, t)
 		}
 	}
@@ -208,7 +244,7 @@ func filterToolList(data []byte, tools seatsTools) []byte {
 	msg["result"], _ = json.Marshal(result)
 	out, err := json.Marshal(msg)
 	if err != nil {
-		return data
+		return nil
 	}
 	return out
 }
