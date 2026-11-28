@@ -393,6 +393,12 @@ func (t *turn) Events() iter.Seq2[chatstream.Event, error] {
 // Cancel implements chat.Run: session/cancel, and every pending permission
 // answered "cancelled" as ACP requires.
 func (t *turn) Cancel() {
+	if t.s != nil && t.s.h.detaching.Load() && t.conn.Shimmed() {
+		// The host is restarting: end the run here, not in the agent. Its reply is picked up
+		// after the restart, as a run of its own.
+		t.fail(errors.New("the seat host restarted; the agent's reply follows"))
+		return
+	}
 	t.mu.Lock()
 	if t.ended {
 		t.mu.Unlock()

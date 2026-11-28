@@ -9,11 +9,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/hollis-skunkworks/seat-host/internal/shim"
 )
 
 // TestMain doubles as a fake ACP agent: the test binary re-executed with
 // SEATHOST_FAKE_ACP=1 speaks just enough ACP v1 for the runner.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "-socket" { // the test binary as the shim
+		os.Exit(shim.Main(os.Args[1:]))
+	}
 	if os.Getenv("SEATHOST_FAKE_ACP") == "1" {
 		fakeAgent()
 		os.Exit(0)
@@ -112,6 +118,11 @@ func fakeAgent() {
 					update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
 					chunk(sid, "done")
 					update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 200, "size": 1000, "cost": map[string]any{"amount": 0.03, "currency": "USD"}})
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+				case strings.HasPrefix(text, "slow"):
+					chunk(sid, "part one")
+					time.Sleep(1500 * time.Millisecond)
+					chunk(sid, " part two")
 					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
 				case strings.HasPrefix(text, "echo-count"):
 					chunk(sid, fmt.Sprintf("blocks=%d", len(p.Prompt)))

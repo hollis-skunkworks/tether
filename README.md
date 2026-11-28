@@ -51,6 +51,8 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `POST /sessions/{id}/reset` `{attachment}` | new conversation and ACP session, continuing from the continuity files |
 | `DELETE /sessions/{id}` | stop and archive |
 | `GET /sessions/{id}/logs?lines=200` | agent stderr tail |
+| `GET /approvals` · `POST /approvals/answer` | every session's pending tool approvals; answer them in bulk |
+| `POST /seats/{seat}/send` `{text, session?}` | hand text to a seat as a turn (forward to agent) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |
 
 ## Data root
@@ -61,14 +63,23 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `<root>/data/chat.db` | agent/chat log and control (SQLite) |
 | `<root>/telemetry/` | run records |
 | `<root>/logs/<seat>/<session>.log` | agent stderr |
+| `<root>/shims/<session>.sock`, `.journal` | each agent's shim: its socket and the journal of its output |
 
 ## Limits (MVP)
 
 - One owner. The bearer token, plus the Tailscale network, is the boundary.
 - Claude only: adapter `claude`. Other ACP adapters plug into `-claude-acp`-style flags later.
 - There is no server-side turn queue. agent/chat answers `409 run_active`, and the client queues.
-- A run does not survive a seat-host restart: it ends with an error, and the ACP session resumes on the next turn.
-- No auto-restart. A crashed agent stays `crashed` until it is started again.
+- Agents outlive the host (`-agents-outlive-host`, default on). Each agent runs under a shim
+  (`seat-host shim`, package `internal/shim`) that owns its stdio and journals its output; on Linux with
+  `systemd-run` the shim gets a user scope of its own, outside the host's service cgroup. A restart or deploy
+  detaches instead of stopping; the next host reattaches, reads on from where the last one stopped, and a
+  turn that was in flight shows its reply as a run of its own when it arrives. Stop, restart, reset and
+  archive still end the agent.
+- An agent that exits on its own is restarted after 2s, 15s, then 60s; after a third crash within ten
+  minutes it stays `crashed` for a person to look at.
+- Chat logs are compacted hourly: finished runs' streaming deltas and raw `acp.*` activity events go
+  (libs `agent/chat` `Service.Compact`); what a client draws does not change.
 - fs and terminal client capabilities are not offered.
 
 ## Develop

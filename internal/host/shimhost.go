@@ -1,0 +1,156 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+
+	"github.com/hollis-skunkworks/seat-host/internal/acp"
+	"github.com/hollis-skunkworks/seat-host/internal/seats"
+)
+
+// Agents that outlive the host. With Config.Shim set, each agent runs under a shim (package
+// shim): the host speaks ACP to it over a unix socket, and on shutdown it lets go instead of
+// stopping it (Host.BeginShutdown, then Shutdown). The next host reattaches (SetService):
+// it reads the agent's output from where the last one stopped, and a turn that was in flight
+// is published as a run of its own when its reply arrives.
+
+// ShimRef is where an agent's shim is.
+type ShimRef struct {
+	Socket  string `json:"socket"`
+	Journal string `json:"journal"`
+	// Offset is how far into the journal the host has read and kept.
+	Offset int64 `json:"offset"`
+}
+
+func (h *Host) shimDir() string {
+	if h.cfg.ShimDir != "" {
+		return h.cfg.ShimDir
+	}
+	return filepath.Join(h.cfg.Root, "shims")
+}
+
+// spawnShim starts the agent under a shim and connects to it.
+func (s *session) spawnShim(rec Record, seat seats.Seat, cmd, env []string, logf *os.File, logPath string) (*acp.Conn, error) {
+	dir := s.h.shimDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	sock := filepath.Join(dir, rec.ID+".sock")
+	journal := filepath.Join(dir, rec.ID+".journal")
+	args := append([]string{}, s.h.cfg.ShimLauncher...)
+	args = append(args, s.h.cfg.Shim...)
+	args = append(args, "-socket", sock, "-journal", journal, "-log", logPath, "--")
+	args = append(args, cmd...)
+	x := exec.Command(args[0], args[1:]...)
+	x.Dir, x.Env, x.Stdout, x.Stderr = seat.Dir, env, logf, logf
+	x.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := x.Start(); err != nil {
+		return nil, fmt.Errorf("start shim: %w", err)
+	}
+	go func() { _ = x.Wait() }() // reaped if it is ours; a launcher hands it on
+	var c *acp.Conn
+	var err error
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, serr := os.Stat(sock); serr == nil {
+			if c, err = acp.Dial(sock, 0, nil, nil, nil); err == nil {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if c == nil {
+		_ = x.Process.Kill()
+		return nil, fmt.Errorf("the shim did not come up: %v", err)
+	}
+	s.mu.Lock()
+	s.rec.Shim = &ShimRef{Socket: sock, Journal: journal}
+	s.mu.Unlock()
+	return c, nil
+}
+
+// reattach connects to an agent that outlived the previous host. A turn that was in flight
+// is published as a run when the agent's reply comes.
+func (s *session) reattach() {
+	s.mu.Lock()
+	rec := s.rec
+	s.mu.Unlock()
+	if rec.Shim == nil || rec.Archived {
+		return
+	}
+	seat, _ := s.h.seat(rec.Seat)
+	var c *acp.Conn
+	ready := make(chan struct{})
+	onLine := func(m *acp.Message, raw []byte) { <-ready; s.handle(c)(m, raw) }
+	onOrphan := func(m *acp.Message, raw []byte) { <-ready; s.orphanResponse(c, seat, m, raw) }
+	c, err := acp.Dial(rec.Shim.Socket, rec.Shim.Offset, onLine, onOrphan, nil)
+	if err != nil {
+		s.h.log.Info("agent did not outlive the restart; it resumes on the next turn", "session", rec.ID, "err", err)
+		s.update(func(r *Record) { r.Shim, r.ActivePrompt, r.ActiveRun = nil, 0, "" })
+		return
+	}
+	var t *turn
+	s.mu.Lock()
+	now := time.Now()
+	s.conn, s.seat, s.agentInfo = c, seat, rec.AgentInfo
+	s.mcpToken, s.mcpTools = rec.MCPToken, seatsTools(rec.MCPTools)
+	s.startedAt, s.lastEvent = now, now
+	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
+		t = newTurn(s, c, rec.NativeRef, "", "claude-agent-acp", seat.Model)
+		t.prevCost = s.lastCost
+		s.cur = t
+	}
+	s.mu.Unlock()
+	go func() { <-c.Done(); s.exited(c) }()
+	close(ready)
+	s.h.log.Info("reattached to an agent that outlived the restart", "session", rec.ID, "pid", c.PID(), "turn_in_flight", t != nil)
+	if t != nil {
+		meta, _ := json.Marshal(map[string]any{"auto": "The rest of a reply the agent finished while the seat host restarted"})
+		go func() {
+			if err := s.h.svc.Observe(context.Background(), rec.ConversationID, chat.Turn{Meta: meta}, t); err != nil {
+				s.h.log.Warn("could not publish the turn in flight", "session", rec.ID, "err", err)
+				t.fail(err)
+			}
+		}()
+	}
+}
+
+// orphanResponse is a response to a request the previous host sent: the turn in flight ends.
+func (s *session) orphanResponse(c *acp.Conn, seat seats.Seat, m *acp.Message, raw []byte) {
+	s.mu.Lock()
+	t, want := s.cur, s.rec.ActivePrompt
+	s.mu.Unlock()
+	if t == nil || want == 0 || string(m.ID) != strconv.FormatInt(want, 10) {
+		return
+	}
+	t.finishWith(acp.Response{Msg: m, Raw: raw})
+	s.turnDone(t, c, seat)
+}
+
+// detach lets go of an agent under a shim, keeping where its output was read to. It reports
+// whether it did (false: the agent is a child, or not running, and is stopped instead).
+func (s *session) detach() bool {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c == nil || !c.Shimmed() {
+		return false
+	}
+	c.Detach()
+	s.mu.Lock()
+	if s.rec.Shim != nil {
+		s.rec.Shim.Offset = c.Offset()
+	}
+	s.mu.Unlock()
+	s.h.persist()
+	return true
+}

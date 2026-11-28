@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
@@ -45,6 +46,16 @@ type Config struct {
 	SurfaceName string
 	// SelfURL is this host's own base URL as the agents reach it (the proxy lives at /mcp/s/{id}).
 	SelfURL string
+	// Shim, when set, is the command that runs the shim (package shim), for example
+	// [seat-host shim]: each agent then runs under a shim and outlives this process, which
+	// reattaches to it when it starts again. Empty: agents are children of this process.
+	Shim []string
+	// ShimLauncher prefixes the shim command, to start it outside this process's service
+	// cgroup (for example systemd-run --user --scope --quiet --collect). Empty: run it directly.
+	ShimLauncher []string
+	// ShimDir holds the shims' sockets and journals. Default Root/shims. Keep it short: a unix
+	// socket path has a length limit.
+	ShimDir string
 }
 
 // Host owns the sessions.
@@ -59,6 +70,8 @@ type Host struct {
 
 	answersStop chan struct{}
 	answersOnce sync.Once
+
+	detaching atomic.Bool // shutting down with agents left running under their shims
 }
 
 // New loads persisted sessions. Call Attach with the chat Service before use.
@@ -90,12 +103,27 @@ func New(cfg Config) (*Host, error) {
 }
 
 // SetService wires the chat Service (it needs Agents from the host first).
-// With a Surface app configured it also starts delivering the answers to held cards.
+// With a Surface app configured it also starts delivering the answers to held cards. With
+// shims, it reattaches to the agents that outlived the last run of this host.
 func (h *Host) SetService(svc *chat.Service) {
 	h.svc = svc
-	if h.cfg.SurfaceMCP != "" && h.answersStop == nil {
+	if len(h.cfg.Shim) > 0 {
+		h.mu.Lock()
+		ss := make([]*session, 0, len(h.sessions))
+		for _, s := range h.sessions {
+			ss = append(ss, s)
+		}
+		h.mu.Unlock()
+		for _, s := range ss {
+			s.reattach()
+		}
+	}
+	if h.answersStop == nil {
 		h.answersStop = make(chan struct{})
-		go h.answerLoop(h.answersStop)
+		if h.cfg.SurfaceMCP != "" {
+			go h.answerLoop(h.answersStop)
+		}
+		go h.compactLoop(h.answersStop)
 	}
 }
 
@@ -111,7 +139,7 @@ func (h *Host) persist() {
 	sort.Slice(recs, func(i, j int) bool { return recs[i].CreatedAt.Before(recs[j].CreatedAt) })
 	b, _ := json.MarshalIndent(recs, "", "  ")
 	tmp := h.storePath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err == nil {
+	if err := os.WriteFile(tmp, b, 0o600); err == nil { // holds the sessions' MCP tokens
 		_ = os.Rename(tmp, h.storePath())
 	} else {
 		h.log.Error("persist sessions", "err", err)
@@ -337,6 +365,15 @@ func (h *Host) LogTail(id string, n int) ([]string, error) {
 }
 
 // Shutdown stops every agent.
+// BeginShutdown says the host is about to stop and leave agents running under their shims:
+// a run the chat Service cancels on its way out ends here only, not in the agent, whose reply
+// is picked up after the restart. Call it before closing the Service.
+func (h *Host) BeginShutdown() {
+	if len(h.cfg.Shim) > 0 {
+		h.detaching.Store(true)
+	}
+}
+
 func (h *Host) Shutdown() {
 	if h.answersStop != nil {
 		h.answersOnce.Do(func() { close(h.answersStop) })
@@ -350,7 +387,13 @@ func (h *Host) Shutdown() {
 	var wg sync.WaitGroup
 	for _, s := range ss {
 		wg.Add(1)
-		go func() { defer wg.Done(); s.stop() }()
+		go func() {
+			defer wg.Done()
+			if h.detaching.Load() && s.detach() {
+				return
+			}
+			s.stop()
+		}()
 	}
 	wg.Wait()
 }

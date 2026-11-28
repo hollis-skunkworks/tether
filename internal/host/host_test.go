@@ -244,6 +244,16 @@ func TestWire(t *testing.T) {
 		if ev.Verb == chatstream.VerbPartDelta && ev.Kind == "" {
 			got.WriteString(ev.Text)
 		}
+		// A run that finished before this stream subscribed is history: its deltas are left
+		// out and part.end carries the text.
+		if ev.Verb == chatstream.VerbPartEnd && len(ev.Final) > 0 {
+			var f struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(ev.Final, &f) == nil {
+				got.WriteString(f.Text)
+			}
+		}
 		if ev.Verb == chatstream.VerbRunFinish {
 			break
 		}

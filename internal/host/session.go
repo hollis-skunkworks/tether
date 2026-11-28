@@ -47,6 +47,18 @@ type Record struct {
 	// SurfaceDigest identifies the Surface tool grant (and guidance) the ACP session was last
 	// given; a change sends the guidance once in the next prompt of a resumed session.
 	SurfaceDigest string `json:"surface_digest,omitempty"`
+	// Shim is the agent's shim while it runs under one: what to reattach to after a restart.
+	Shim *ShimRef `json:"shim,omitempty"`
+	// MCPToken and MCPTools are the agent's grant at the Surface MCP proxy; kept so an agent
+	// that outlived a restart is still let in.
+	MCPToken string   `json:"mcp_token,omitempty"`
+	MCPTools []string `json:"mcp_tools,omitempty"`
+	// AgentInfo is what the agent said of itself at initialize.
+	AgentInfo json.RawMessage `json:"agent_info,omitempty"`
+	// ActivePrompt and ActiveRun name the turn in flight (its session/prompt request id), so a
+	// host that restarts mid-turn picks the rest of it up.
+	ActivePrompt int64  `json:"active_prompt,omitempty"`
+	ActiveRun    string `json:"active_run,omitempty"`
 	// HeldCards are the Surface cards this session's agent left open in the Cards window
 	// (card_ask returned "held"); their answers are delivered back as a turn (answers.go).
 	HeldCards []string `json:"held_cards,omitempty"`
@@ -72,6 +84,8 @@ type session struct {
 	cur       *turn
 	agentInfo json.RawMessage
 	replaced  chan string
+
+	crashes []time.Time // recent unexpected exits, for the restart backoff
 
 	mcpToken string     // bearer the agent presents to this host's MCP proxy
 	mcpTools seatsTools // the Surface tools this session is granted
@@ -240,7 +254,12 @@ func (s *session) start(rec Record) error {
 	}
 	_, _ = fmt.Fprintf(logf, "\n=== %s seat-host: starting %s for session %s\n", time.Now().UTC().Format(time.RFC3339), strings.Join(cmd, " "), rec.ID)
 
-	c, err := acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: logf}, nil)
+	var c *acp.Conn
+	if len(s.h.cfg.Shim) > 0 {
+		c, err = s.spawnShim(rec, seat, cmd, env, logf, logPath)
+	} else {
+		c, err = acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: logf}, nil)
+	}
 	if err != nil {
 		_ = logf.Close()
 		return err
@@ -334,6 +353,7 @@ func (s *session) start(rec Record) error {
 	s.conn, s.seat, s.agentInfo = c, seat, init.AgentInfo
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
+	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	conv := s.rec.ConversationID
 	s.mu.Unlock()
 	s.h.persist()
@@ -354,14 +374,58 @@ func (s *session) exited(c *acp.Conn) {
 		return
 	}
 	s.conn = nil
-	if !s.stopping {
+	if errors.Is(c.Err(), acp.ErrDetached) {
+		s.mu.Unlock()
+		return // the host is going; the agent goes on under its shim
+	}
+	s.rec.Shim = nil
+	unexpected := !s.stopping && !s.rec.Archived
+	var wait time.Duration
+	if unexpected {
 		s.crashed = true
 		if err := c.Err(); err != nil {
 			s.lastErr = err.Error()
 		}
+		wait = s.restartBackoff()
 	}
 	s.mu.Unlock()
+	s.h.persist()
 	s.h.log.Info("agent exited", "session", s.rec.ID, "err", c.Err())
+	if unexpected && wait > 0 && !s.h.detaching.Load() {
+		s.h.log.Info("restarting the agent", "session", s.rec.ID, "in", wait)
+		go func() {
+			time.Sleep(wait)
+			s.mu.Lock()
+			still := s.crashed && s.conn == nil && !s.rec.Archived
+			s.mu.Unlock()
+			if still {
+				_ = s.ensureRunning()
+			}
+		}()
+	}
+}
+
+// restartBackoff is how long to wait before restarting an agent that exited on its own: 2s,
+// then 15s, then 60s for the third crash within ten minutes; 0 (stay crashed, for a person to
+// look at) after that. Call with s.mu held.
+func (s *session) restartBackoff() time.Duration {
+	now := time.Now()
+	recent := s.crashes[:0]
+	for _, t := range s.crashes {
+		if now.Sub(t) < 10*time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	s.crashes = append(recent, now)
+	switch len(s.crashes) {
+	case 1:
+		return 2 * time.Second
+	case 2:
+		return 15 * time.Second
+	case 3:
+		return 60 * time.Second
+	}
+	return 0
 }
 
 // stop ends the agent process. The ACP session stays resumable.
@@ -417,32 +481,53 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	if notice {
 		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] Your chat gained tools since this session started. " + guidanceText(tools)}}, prompt...)
 	}
-	_, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
+	id, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {
 		s.mu.Lock()
 		s.cur = nil
 		s.mu.Unlock()
 		return nil, err
 	}
+	s.update(func(r *Record) { r.ActivePrompt, r.ActiveRun = id, tn.RunID })
 	go func() {
 		r, ok := <-ch
 		if ok {
 			t.finishWith(r)
-		} else {
+		} else if !errors.Is(c.Err(), acp.ErrDetached) {
 			t.fail(fmt.Errorf("agent exited during the turn: %v", c.Err()))
 		}
-		s.mu.Lock()
-		if s.cur == t {
-			s.cur = nil
-		}
-		if c := t.cumulativeCost(); c != nil {
-			s.lastCost = c
-		}
-		rec := s.rec
-		s.mu.Unlock()
-		s.h.writeRun(rec, seat, s.agentInfoCopy(), t)
+		s.turnDone(t, c, seat)
 	}()
 	return t, nil
+}
+
+// turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
+// the journal is kept.
+func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
+	s.mu.Lock()
+	if s.cur == t {
+		s.cur = nil
+	}
+	if cost := t.cumulativeCost(); cost != nil {
+		s.lastCost = cost
+	}
+	detached := errors.Is(c.Err(), acp.ErrDetached)
+	if !detached {
+		s.rec.ActivePrompt, s.rec.ActiveRun = 0, ""
+		if s.rec.Shim != nil && c.Shimmed() {
+			s.rec.Shim.Offset = c.Offset()
+		}
+	}
+	rec := s.rec
+	s.mu.Unlock()
+	if detached {
+		return // the turn goes on in the agent; the next host picks it up
+	}
+	s.h.persist()
+	if c.Shimmed() {
+		c.Ack(rec.Shim.Offset)
+	}
+	s.h.writeRun(rec, seat, s.agentInfoCopy(), t)
 }
 
 func (s *session) agentInfoCopy() json.RawMessage {

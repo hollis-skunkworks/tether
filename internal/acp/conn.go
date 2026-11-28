@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -65,11 +66,21 @@ type Spec struct {
 	Tap func(dir string, line []byte)
 }
 
-// Conn is a running agent.
+// Conn is a running agent: a child process (Start), or one a shim runs that survives this
+// process (Dial).
 type Conn struct {
-	cmd   *exec.Cmd
+	cmd   *exec.Cmd // nil for a shim
 	stdin io.WriteCloser
 	tap   func(string, []byte)
+	pid   int
+
+	// shim only
+	sock     net.Conn
+	offset   int64 // journal offset read to
+	exited   bool
+	code     int
+	detached bool
+	orphan   Handler
 
 	wmu sync.Mutex
 
@@ -101,9 +112,83 @@ func Start(spec Spec, h Handler) (*Conn, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("acp: start %s: %w", spec.Command[0], err)
 	}
-	c := &Conn{cmd: cmd, stdin: stdin, tap: spec.Tap, pending: map[int64]chan Response{}, handler: h, done: make(chan struct{})}
+	c := &Conn{cmd: cmd, stdin: stdin, tap: spec.Tap, pid: cmd.Process.Pid, pending: map[int64]chan Response{}, handler: h, done: make(chan struct{})}
 	go c.read(stdout)
 	return c, nil
+}
+
+// shimLine is a line of the shim protocol; "shim" must come first (package shim tells its
+// lines from the agent's by that prefix).
+type shimLine struct {
+	Shim   string `json:"shim"`
+	Offset int64  `json:"offset"`
+}
+
+// ErrDetached ends a Conn this process let go of with Detach: the agent goes on under its shim.
+var ErrDetached = errors.New("acp: detached from the agent's shim")
+
+// Dial connects to an agent a shim runs (package shim), reading its output from journal
+// offset `from` on (0: from the start). The handler may be nil and set later.
+func Dial(socket string, from int64, h, orphan Handler, tap func(string, []byte)) (*Conn, error) {
+	sc, err := net.DialTimeout("unix", socket, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("acp: dial shim: %w", err)
+	}
+	hello, _ := json.Marshal(shimLine{Shim: "hello", Offset: from})
+	if _, err := sc.Write(append(hello, '\n')); err != nil {
+		_ = sc.Close()
+		return nil, fmt.Errorf("acp: shim hello: %w", err)
+	}
+	br := bufio.NewReaderSize(sc, 1<<16)
+	_ = sc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	first, err := br.ReadBytes('\n')
+	_ = sc.SetReadDeadline(time.Time{})
+	var ans struct {
+		Shim string `json:"shim"`
+		PID  int    `json:"pid"`
+		Base int64  `json:"base"`
+	}
+	if err != nil || json.Unmarshal(first, &ans) != nil || ans.Shim != "hello" {
+		_ = sc.Close()
+		return nil, fmt.Errorf("acp: shim did not answer hello: %v", err)
+	}
+	c := &Conn{stdin: sc, sock: sc, tap: tap, pid: ans.PID, offset: max(from, ans.Base),
+		pending: map[int64]chan Response{}, handler: h, orphan: orphan, done: make(chan struct{})}
+	go c.read(br)
+	return c, nil
+}
+
+// SetOrphanHandler receives responses to requests this Conn did not send: after a Dial, the
+// answer to a request the previous seat host sent before it went away.
+func (c *Conn) SetOrphanHandler(h Handler) { c.mu.Lock(); c.orphan = h; c.mu.Unlock() }
+
+// Offset is how far into the shim's journal this Conn has read (0 for a child process).
+func (c *Conn) Offset() int64 { c.mu.Lock(); defer c.mu.Unlock(); return c.offset }
+
+// Ack tells the shim everything before offset is kept and may leave its journal.
+func (c *Conn) Ack(offset int64) {
+	if c.sock == nil {
+		return
+	}
+	b, _ := json.Marshal(shimLine{Shim: "ack", Offset: offset})
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, _ = c.sock.Write(append(b, '\n'))
+}
+
+// Shimmed reports whether the agent runs under a shim (and so outlives this process).
+func (c *Conn) Shimmed() bool { return c.sock != nil }
+
+// Detach lets go of a shim's agent without stopping it. A child process is unaffected.
+func (c *Conn) Detach() {
+	if c.sock == nil {
+		return
+	}
+	c.mu.Lock()
+	c.detached = true
+	c.mu.Unlock()
+	_ = c.sock.Close()
+	<-c.done
 }
 
 // SetHandler replaces the handler.
@@ -123,25 +208,58 @@ func (c *Conn) Err() error {
 }
 
 // PID is the agent's process id.
-func (c *Conn) PID() int { return c.cmd.Process.Pid }
+func (c *Conn) PID() int { return c.pid }
 
 func (c *Conn) read(r io.Reader) {
-	br := bufio.NewReaderSize(r, 1<<16)
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 1<<16)
+	}
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
-			c.dispatch(bytes.TrimRight(line, "\r\n"))
+			if c.sock != nil && bytes.HasPrefix(line, []byte(`{"shim":`)) {
+				var ctl struct {
+					Shim string `json:"shim"`
+					Code int    `json:"code"`
+				}
+				if json.Unmarshal(line, &ctl) == nil && ctl.Shim == "exited" {
+					c.mu.Lock()
+					c.exited, c.code = true, ctl.Code
+					c.mu.Unlock()
+				}
+			} else {
+				if c.sock != nil {
+					c.mu.Lock()
+					c.offset += int64(len(line))
+					c.mu.Unlock()
+				}
+				c.dispatch(bytes.TrimRight(line, "\r\n"))
+			}
 		}
 		if err != nil {
 			break
 		}
 	}
-	werr := c.cmd.Wait()
+	var werr error
+	if c.cmd != nil {
+		werr = c.cmd.Wait()
+		if werr == nil {
+			werr = errors.New("acp: agent exited")
+		} else {
+			werr = fmt.Errorf("acp: agent exited: %w", werr)
+		}
+	}
 	c.mu.Lock()
-	if werr == nil {
-		werr = errors.New("acp: agent exited")
-	} else {
-		werr = fmt.Errorf("acp: agent exited: %w", werr)
+	if c.cmd == nil {
+		switch {
+		case c.exited:
+			werr = fmt.Errorf("acp: agent exited: code %d", c.code)
+		case c.detached:
+			werr = ErrDetached
+		default:
+			werr = errors.New("acp: lost the connection to the agent's shim")
+		}
 	}
 	c.err = werr
 	for id, ch := range c.pending {
@@ -168,10 +286,13 @@ func (c *Conn) dispatch(line []byte) {
 		c.mu.Lock()
 		ch := c.pending[id]
 		delete(c.pending, id)
+		orphan := c.orphan
 		c.mu.Unlock()
 		if ch != nil {
 			ch <- Response{Msg: &m, Raw: append([]byte(nil), line...)}
 			close(ch)
+		} else if orphan != nil {
+			orphan(&m, append([]byte(nil), line...))
 		}
 		return
 	}
@@ -264,16 +385,18 @@ func (c *Conn) RespondError(id json.RawMessage, code int, msg string) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
 }
 
-// Close ends the agent: stdin is closed, then SIGTERM to its process group,
-// then SIGKILL after grace.
+// Close ends the agent: stdin is closed (a child), then SIGTERM to its process group, then
+// SIGKILL after grace. Under a shim, the shim then removes itself.
 func (c *Conn) Close(grace time.Duration) {
-	_ = c.stdin.Close()
-	select {
-	case <-c.done:
-		return
-	case <-time.After(200 * time.Millisecond):
+	if c.sock == nil {
+		_ = c.stdin.Close()
+		select {
+		case <-c.done:
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	pgid := -c.cmd.Process.Pid
+	pgid := -c.pid
 	_ = syscall.Kill(pgid, syscall.SIGTERM)
 	select {
 	case <-c.done:
