@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 )
@@ -195,6 +196,23 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 			}
 		}
 		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("GET /usage", func(w http.ResponseWriter, r *http.Request) {
+		var since time.Time
+		if v := r.URL.Query().Get("since"); v != "" {
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "since: an RFC 3339 time"})
+				return
+			}
+			since = t
+		}
+		seats, err := h.SeatsUsage(since)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"since": r.URL.Query().Get("since"), "seats": seats})
 	})
 	mux.HandleFunc("GET /sessions/{id}/usage", func(w http.ResponseWriter, r *http.Request) {
 		u, err := h.SessionUsage(r.PathValue("id"))
