@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -60,6 +61,9 @@ func fakeAgent() {
 			reply(m.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "fake-acp", "version": "0"},
 				"agentCapabilities": map[string]any{"loadSession": true}})
 		case "session/new":
+			if os.Getenv("SEATHOST_FAKE_MCP_PROBE") != "" {
+				probeMCP(m.Params)
+			}
 			if f := os.Getenv("SEATHOST_FAKE_PARAMS"); f != "" {
 				if fh, err := os.OpenFile(f, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 					_, _ = fh.Write(append(append([]byte(nil), m.Params...), '\n'))
@@ -123,6 +127,37 @@ func fakeAgent() {
 			if len(m.ID) > 0 && string(m.ID) == "900" { // permission answer
 				perms <- m.Result
 			}
+		}
+	}
+}
+
+// probeMCP plays an agent that connects to its HTTP MCP servers while session/new is pending, as
+// Claude does: it lists the tools of each and appends the outcome to SEATHOST_FAKE_MCP_PROBE.
+func probeMCP(params json.RawMessage) {
+	var p struct {
+		MCPServers []struct {
+			Type    string                         `json:"type"`
+			URL     string                         `json:"url"`
+			Headers []struct{ Name, Value string } `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	_ = json.Unmarshal(params, &p)
+	for _, srv := range p.MCPServers {
+		if srv.Type != "http" {
+			continue
+		}
+		req, _ := http.NewRequest("POST", srv.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		for _, h := range srv.Headers {
+			req.Header.Set(h.Name, h.Value)
+		}
+		status := "error"
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			status = fmt.Sprint(resp.StatusCode)
+			_ = resp.Body.Close()
+		}
+		if fh, err := os.OpenFile(os.Getenv("SEATHOST_FAKE_MCP_PROBE"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			_, _ = fmt.Fprintln(fh, status)
+			_ = fh.Close()
 		}
 	}
 }

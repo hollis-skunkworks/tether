@@ -267,6 +267,11 @@ func (s *session) start(rec Record) error {
 	if s.h.cfg.SurfaceMCP != "" {
 		tools, token = allowedTools(seat), newToken()
 		servers = append(servers, s.h.surfaceMCPServer(rec.ID, token))
+		// The agent connects to its MCP servers while session/new is in flight: the proxy must
+		// already accept this token.
+		s.mu.Lock()
+		s.mcpToken, s.mcpTools = token, tools
+		s.mu.Unlock()
 	}
 	params := map[string]any{"cwd": seat.Dir, "mcpServers": servers}
 	if token != "" {

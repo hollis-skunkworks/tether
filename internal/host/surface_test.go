@@ -181,3 +181,26 @@ func deref(f *float64) any {
 	}
 	return *f
 }
+
+// TestProxyAcceptsTheAgentDuringSessionNew: Claude connects to its MCP servers before session/new
+// returns; the proxy must already know the session's token.
+func TestProxyAcceptsTheAgentDuringSessionNew(t *testing.T) {
+	var calls []string
+	up := fakeSurfaceMCP(t, &calls)
+	defer up.Close()
+	h := testHost(t)
+	srv := httptest.NewServer(h.Handler(http.NotFoundHandler(), ""))
+	defer srv.Close()
+	h.cfg.SurfaceMCP, h.cfg.SurfaceName, h.cfg.SelfURL = up.URL, "basalisk", srv.URL
+	probe := filepath.Join(t.TempDir(), "probe")
+	t.Setenv("SEATHOST_FAKE_MCP_PROBE", probe)
+	s := newSession(h, Record{ID: newID("skills"), Seat: "skills", CreatedAt: time.Now()})
+	h.sessions[s.rec.ID] = s
+	if err := s.ensureRunning(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(probe)
+	if strings.TrimSpace(string(b)) != "200" {
+		t.Fatalf("the agent's MCP connection during session/new got %q, want 200", strings.TrimSpace(string(b)))
+	}
+}
