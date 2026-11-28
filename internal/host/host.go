@@ -59,17 +59,31 @@ type Config struct {
 	// ShimDir holds the shims' sockets and journals. Default Root/shims. Keep it short: a unix
 	// socket path has a length limit.
 	ShimDir string
+	// LogMaxBytes and LogBackups bound each agent stderr log. Zero uses defaults;
+	// negative disables rotation or backups respectively.
+	LogMaxBytes int64
+	LogBackups  int
+	// TelemetryCompressAfter compresses old complete days without deleting history.
+	// Zero uses seven days; negative disables compression.
+	TelemetryCompressAfter time.Duration
+	// StallAfter reports silence; cancellation and restart are opt-in.
+	StallAfter        time.Duration
+	StallCancelAfter  time.Duration
+	StallRestartAfter time.Duration
 }
 
 // Host owns the sessions.
 type Host struct {
-	cfg Config
-	log *slog.Logger
-	svc *chat.Service
+	cfg    Config
+	log    *slog.Logger
+	svc    *chat.Service
+	grants *grantStore
 
-	mu       sync.Mutex
-	sessions map[string]*session
-	telMu    sync.Mutex
+	mu         sync.Mutex
+	sessions   map[string]*session
+	telMu      sync.Mutex
+	persistMu  sync.Mutex
+	background sync.WaitGroup
 
 	answersStop chan struct{}
 	answersOnce sync.Once
@@ -81,6 +95,21 @@ type Host struct {
 
 // New loads persisted sessions. Call Attach with the chat Service before use.
 func New(cfg Config) (*Host, error) {
+	if cfg.StallAfter == 0 {
+		cfg.StallAfter = 2 * time.Minute
+	}
+	if cfg.TelemetryCompressAfter == 0 {
+		cfg.TelemetryCompressAfter = 7 * 24 * time.Hour
+	}
+	if cfg.StallAfter < 0 || cfg.StallCancelAfter < 0 || cfg.StallRestartAfter < 0 {
+		return nil, errors.New("stall thresholds cannot be negative")
+	}
+	if cfg.StallCancelAfter > 0 && cfg.StallCancelAfter < cfg.StallAfter {
+		return nil, errors.New("stall cancel threshold must be at least stall-after")
+	}
+	if cfg.StallRestartAfter > 0 && cfg.StallCancelAfter == 0 {
+		return nil, errors.New("stall restart requires stall cancellation")
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -89,7 +118,11 @@ func New(cfg Config) (*Host, error) {
 			return nil, err
 		}
 	}
-	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	g, err := loadGrants(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}, grants: g}
 	b, err := os.ReadFile(h.storePath())
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -126,17 +159,23 @@ func (h *Host) SetService(svc *chat.Service) {
 	if h.answersStop == nil {
 		h.answersStop = make(chan struct{})
 		if h.cfg.SurfaceMCP != "" {
-			go h.answerLoop(h.answersStop)
+			h.background.Add(1)
+			go func() { defer h.background.Done(); h.answerLoop(h.answersStop) }()
 		}
-		go h.compactLoop(h.answersStop)
+		h.background.Add(1)
+		go func() { defer h.background.Done(); h.maintenanceLoop(h.answersStop) }()
+		h.background.Add(1)
+		go func() { defer h.background.Done(); h.compactLoop(h.answersStop) }()
 	}
 }
 
 func (h *Host) storePath() string { return filepath.Join(h.cfg.Root, "data", "sessions.json") }
 
-func (h *Host) persist() {
+func (h *Host) persist() error {
+	h.persistMu.Lock()
+	defer h.persistMu.Unlock()
 	if h.closed.Load() {
-		return
+		return errors.New("host is closed")
 	}
 	h.mu.Lock()
 	recs := make([]Record, 0, len(h.sessions))
@@ -145,13 +184,18 @@ func (h *Host) persist() {
 	}
 	h.mu.Unlock()
 	sort.Slice(recs, func(i, j int) bool { return recs[i].CreatedAt.Before(recs[j].CreatedAt) })
-	b, _ := json.MarshalIndent(recs, "", "  ")
+	b, err := json.MarshalIndent(recs, "", "  ")
+	if err != nil {
+		return err
+	}
 	tmp := h.storePath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err == nil { // holds the sessions' MCP tokens
-		_ = os.Rename(tmp, h.storePath())
-	} else {
+	if err = os.WriteFile(tmp, b, 0o600); err == nil {
+		err = os.Rename(tmp, h.storePath())
+	}
+	if err != nil {
 		h.log.Error("persist sessions", "err", err)
 	}
+	return err
 }
 
 // Agents is chat.Config.Agents: a session id is the agent name.
@@ -325,6 +369,7 @@ func (h *Host) Start(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+	s.pauseQueue(false)
 	err := s.ensureRunning()
 	return s.status(), err
 }
@@ -335,6 +380,7 @@ func (h *Host) Stop(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+	s.pauseQueue(true)
 	s.stop()
 	return s.status(), nil
 }
@@ -345,7 +391,9 @@ func (h *Host) Restart(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+	s.pauseQueue(true)
 	s.stop()
+	s.pauseQueue(false)
 	err := s.ensureRunning()
 	return s.status(), err
 }
@@ -357,12 +405,18 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	v, err := h.svc.Reset(ctx, id, attachment)
 	if err != nil {
 		return s.status(), err
 	}
 	s.stop()
-	s.update(func(r *Record) { r.NativeRef, r.Continue, r.ConversationID, r.Title = "", true, v.ConversationID, "" })
+	s.update(func(r *Record) {
+		r.NativeRef, r.Continue, r.ConversationID, r.Title = "", true, v.ConversationID, ""
+		r.Queue = nil
+		r.QueuePaused = false
+	})
 	go func() { _ = s.ensureRunning() }()
 	return s.status(), nil
 }
@@ -373,6 +427,7 @@ func (h *Host) Archive(id string) error {
 	if s == nil {
 		return chat.ErrNotFound
 	}
+	s.pauseQueue(true)
 	s.stop()
 	s.update(func(r *Record) { r.Archived = true })
 	return nil
@@ -460,7 +515,7 @@ func (h *Host) Purge(id string) error {
 	h.mu.Lock()
 	delete(h.sessions, id)
 	h.mu.Unlock()
-	h.persist()
+	_ = h.persist()
 	return nil
 }
 
@@ -499,6 +554,7 @@ func (h *Host) LogTail(id string, n int) ([]string, error) {
 // a run the chat Service cancels on its way out ends here only, not in the agent, whose reply
 // is picked up after the restart. Call it before closing the Service.
 func (h *Host) BeginShutdown() {
+	h.closing.Store(true)
 	if len(h.cfg.Shim) > 0 {
 		h.detaching.Store(true)
 	}
@@ -528,6 +584,7 @@ func (h *Host) Shutdown() {
 		}()
 	}
 	wg.Wait()
+	h.background.Wait()
 }
 
 func newID(seat string) string {

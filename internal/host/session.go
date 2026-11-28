@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
 	"github.com/hollis-skunkworks/seat-host/internal/acp"
+	"github.com/hollis-skunkworks/seat-host/internal/rolling"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
 
@@ -27,10 +29,6 @@ const (
 	StateWaiting  = "waiting"
 	StateCrashed  = "crashed"
 )
-
-// StallAfter is how long an active run may go without an agent event before
-// it is reported as stalled.
-var StallAfter = 120 * time.Second
 
 // Record is what is persisted about a session.
 type Record struct {
@@ -64,7 +62,9 @@ type Record struct {
 	Ask bool `json:"ask,omitempty"`
 	// HeldCards are the Surface cards this session's agent left open in the Cards window
 	// (card_ask returned "held"); their answers are delivered back as a turn (answers.go).
-	HeldCards []string `json:"held_cards,omitempty"`
+	HeldCards   []string     `json:"held_cards,omitempty"`
+	Queue       []QueuedTurn `json:"queue"`
+	QueuePaused bool         `json:"queue_paused"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,
@@ -72,7 +72,9 @@ type Record struct {
 type session struct {
 	h *Host
 
-	startMu sync.Mutex // serializes start/stop
+	queueMu         sync.Mutex
+	maintenanceBusy atomic.Bool
+	startMu         sync.Mutex // serializes start/stop
 
 	mu        sync.Mutex
 	rec       Record
@@ -100,13 +102,23 @@ func newSession(h *Host, rec Record) *session {
 	return &session{h: h, rec: rec, replaced: make(chan string, 4)}
 }
 
-func (s *session) record() Record { s.mu.Lock(); defer s.mu.Unlock(); return s.rec }
+func (s *session) record() Record { s.mu.Lock(); defer s.mu.Unlock(); return s.recordLocked() }
+func (s *session) recordLocked() Record {
+	r := s.rec
+	r.Queue = append([]QueuedTurn{}, r.Queue...)
+	r.HeldCards = append([]string(nil), r.HeldCards...)
+	if r.Shim != nil {
+		ref := *r.Shim
+		r.Shim = &ref
+	}
+	return r
+}
 
 func (s *session) update(fn func(r *Record)) {
 	s.mu.Lock()
 	fn(&s.rec)
 	s.mu.Unlock()
-	s.h.persist()
+	_ = s.h.persist()
 }
 
 // Status is the session's externally visible state.
@@ -124,7 +136,7 @@ type Status struct {
 func (s *session) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Status{Record: s.rec, LastError: s.lastErr, Agent: s.agentInfo}
+	st := Status{Record: s.recordLocked(), LastError: s.lastErr, Agent: s.agentInfo}
 	if !s.startedAt.IsZero() && s.conn != nil {
 		t := s.startedAt
 		st.StartedAt = &t
@@ -146,7 +158,7 @@ func (s *session) status() Status {
 		switch {
 		case s.cur.pendingPerms() > 0:
 			st.State = StateWaiting
-		case time.Since(maxTime(s.lastEvent, s.cur.started)) > StallAfter:
+		case time.Since(maxTime(s.lastEvent, s.cur.started)) > s.h.cfg.StallAfter:
 			st.State = StateStalled
 		default:
 			st.State = StateRunning
@@ -180,6 +192,9 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 		case "session/request_permission":
 			if t != nil && m.HasID() {
 				t.addPerm(m)
+				if t.answerGranted(m) {
+					return
+				}
 				t.feedLine(raw)
 				return
 			}
@@ -212,7 +227,7 @@ func (s *session) ensureRunning() error {
 		return errors.New("the seat host is shutting down")
 	}
 	s.starting, s.crashed, s.lastErr = true, false, ""
-	rec := s.rec
+	rec := s.recordLocked()
 	s.mu.Unlock()
 
 	err := s.start(rec)
@@ -265,7 +280,7 @@ func (s *session) start(rec Record) error {
 	if len(s.h.cfg.Shim) > 0 {
 		c, err = s.spawnShim(rec, seat, cmd, env, logf, logPath)
 	} else {
-		c, err = acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: logf}, nil)
+		c, err = acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: &rolling.Writer{Path: logPath, MaxBytes: s.h.cfg.LogMaxBytes, Backups: s.h.cfg.LogBackups}}, nil)
 	}
 	if err != nil {
 		_ = logf.Close()
@@ -367,7 +382,7 @@ func (s *session) start(rec Record) error {
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	conv := s.rec.ConversationID
 	s.mu.Unlock()
-	s.h.persist()
+	_ = s.h.persist()
 	s.h.log.Info("session running", "session", rec.ID, "acp_session", sess.SessionID, "resumed", resumed, "pid", c.PID())
 	if replaced && conv != "" {
 		select {
@@ -400,7 +415,7 @@ func (s *session) exited(c *acp.Conn) {
 		wait = s.restartBackoff()
 	}
 	s.mu.Unlock()
-	s.h.persist()
+	_ = s.h.persist()
 	s.h.log.Info("agent exited", "session", s.rec.ID, "err", c.Err())
 	if unexpected && wait > 0 && !s.h.detaching.Load() {
 		s.h.log.Info("restarting the agent", "session", s.rec.ID, "in", wait)
@@ -486,7 +501,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	}
 	s.rec.Continue = false
 	s.mu.Unlock()
-	s.h.persist()
+	_ = s.h.persist()
 
 	prompt := promptBlocks(seat, tn, cont)
 	if notice {
@@ -529,13 +544,13 @@ func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
 			s.rec.Shim.Offset = c.Offset()
 		}
 	}
-	rec := s.rec
+	rec := s.recordLocked()
 	s.mu.Unlock()
 	if detached {
 		return // the turn goes on in the agent; the next host picks it up
 	}
-	s.h.persist()
-	if c.Shimmed() {
+	_ = s.h.persist()
+	if c.Shimmed() && rec.Shim != nil {
 		c.Ack(rec.Shim.Offset)
 	}
 	s.h.writeRun(rec, seat, s.agentInfoCopy(), t)

@@ -100,6 +100,9 @@ func Start(spec Spec, h Handler) (*Conn, error) {
 	}
 	cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
 	cmd.Dir, cmd.Env, cmd.Stderr = spec.Dir, spec.Env, spec.Stderr
+	// A tool descendant may retain stderr after the agent exits. Bound draining
+	// the rotating writer pipe so process shutdown still completes.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

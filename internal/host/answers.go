@@ -25,33 +25,55 @@ import (
 // answerPoll is how often held cards are checked.
 const answerPoll = 3 * time.Second
 
-// heldCardIDs reads a card_ask tools/call response: the ids when its result says "held".
+// heldCardIDs reads deferred cards, including structured timeout/error results.
 func heldCardIDs(data []byte) []string {
 	var msg struct {
 		Result struct {
+			IsError bool `json:"isError"`
 			Content []struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			Structured json.RawMessage `json:"structuredContent"`
 		} `json:"result"`
+		Error *struct {
+			Data json.RawMessage `json:"data"`
+		} `json:"error"`
 	}
-	if json.Unmarshal(data, &msg) != nil || len(msg.Result.Content) == 0 {
+	if json.Unmarshal(data, &msg) != nil {
 		return nil
 	}
-	var out struct {
-		ID     string   `json:"id"`
-		IDs    []string `json:"ids"`
-		Status string   `json:"status"`
+	var candidates []json.RawMessage
+	candidates = append(candidates, msg.Result.Structured)
+	for _, c := range msg.Result.Content {
+		candidates = append(candidates, json.RawMessage(c.Text))
 	}
-	if json.Unmarshal([]byte(msg.Result.Content[0].Text), &out) != nil || out.Status != "held" {
-		return nil
+	failed := msg.Result.IsError || msg.Error != nil
+	if msg.Error != nil {
+		candidates = append(candidates, msg.Error.Data)
 	}
-	if len(out.IDs) > 0 {
-		return out.IDs
+	var ids []string
+	for _, raw := range candidates {
+		var out struct {
+			ID     string   `json:"id"`
+			IDs    []string `json:"ids"`
+			Status string   `json:"status"`
+		}
+		if json.Unmarshal(raw, &out) != nil {
+			continue
+		}
+		if out.Status != "held" && out.Status != "abandoned" && out.Status != "expired" && (!failed || out.Status != "") {
+			continue
+		}
+		if out.ID != "" {
+			out.IDs = append(out.IDs, out.ID)
+		}
+		for _, id := range out.IDs {
+			if id != "" && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
 	}
-	if out.ID != "" {
-		return []string{out.ID}
-	}
-	return nil
+	return ids
 }
 
 func (s *session) holdCards(ids []string) {
@@ -111,6 +133,8 @@ func (h *Host) answerLoop(stop chan struct{}) {
 
 // deliverAnswers checks every session's held cards once.
 func (h *Host) deliverAnswers(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	h.mu.Lock()
 	ss := make([]*session, 0, len(h.sessions))
 	for _, s := range h.sessions {
@@ -220,7 +244,10 @@ func (h *Host) submitAnswers(ctx context.Context, s *session, cards []surfaceCar
 		title = fmt.Sprintf("Answers to %d cards", len(cards))
 	}
 	meta, _ := json.Marshal(map[string]any{"auto": true, "errand": "late-answer", "title": title})
-	_, err := h.svc.Submit(ctx, conv, chat.Turn{Text: answersText(cards), Meta: meta})
+	if conv != rec.ConversationID {
+		s.update(func(r *Record) { r.ConversationID = conv })
+	}
+	_, err := s.submitOrQueue(ctx, chat.Turn{Text: answersText(cards), Meta: meta}, true)
 	return err
 }
 

@@ -13,7 +13,7 @@ Design: Chrispian's Notes `realignment/designs/agent-chat-module.md`. Status: MV
   - After `session/new` it sets the launch effort and mode.
 - **Seat shapes.** A `continuity` seat has one session; opening it again returns the same session. A `concurrent` seat allows up to `max_sessions`.
 - **Resume.** A restart resumes the ACP session (`session/resume`). If resume fails, a fresh session starts with the seat's continuity files (`state/progress.md`, `state/worklist.json`) attached to the first prompt.
-- **Health states:** `stopped`, `starting`, `idle`, `running`, `stalled` (no agent event for 120 s), `waiting` (on an approval) and `crashed`. Each session also reports its last error and keeps an agent stderr log.
+- **Health states:** `stopped`, `starting`, `idle`, `running`, `stalled` (no agent event for `-stall-after`, default 120 s), `waiting` (on an approval) and `crashed`. Each session also reports its last error and keeps an agent stderr log.
 - **Telemetry.** Each turn appends one `seathost.run/1` record to `<root>/telemetry/YYYY-MM-DD.jsonl`. A record carries usage (including cache read and write), per-model usage, context and cost, TTFT, duration, outcome, tools, approvals, and the seat's full `seat.lock`.
 
 ## Surface tools (cards, cite, and per-seat extras)
@@ -55,7 +55,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `GET /seats/{seat}/archived` · `POST /sessions/{id}/restore` · `DELETE /sessions/{id}?purge=1` | archived sessions: list, restore (one live per continuity seat, within max_sessions), delete for good |
 | `GET /sessions/{id}/usage` | cost (cumulative and last turn), context window, token totals, from the run records |
 | `GET /approvals` · `POST /approvals/answer` | every session's pending tool approvals; answer them in bulk |
-| `POST /seats/{seat}/send` `{text, session?}` | hand text to a seat as a turn (forward to agent) |
+| `POST /seats/{seat}/send` `{text, session?, queue?}` | hand text to a seat as a turn (forward to agent) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |
 
 ## Data root
@@ -72,7 +72,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 
 - One owner. The bearer token, plus the Tailscale network, is the boundary.
 - Claude only: adapter `claude`. Other ACP adapters plug into `-claude-acp`-style flags later.
-- There is no server-side turn queue. agent/chat answers `409 run_active`, and the client queues.
+- The send-to-seat route offers a durable server-side turn queue with `queue: true`; the chat wire still answers `409 run_active`.
 - Agents outlive the host (`-agents-outlive-host`, default on). Each agent runs under a shim
   (`seat-host shim`, package `internal/shim`) that owns its stdio and journals its output; on Linux with
   `systemd-run` the shim gets a user scope of its own, outside the host's service cgroup. A restart or deploy
@@ -107,5 +107,58 @@ fleet-install deploy seat-host --run <build run id> --repo hollis-skunkworks/sea
 fleet-install status seat-host --target linux-seat-host
 ```
 
-A restart ends any run in flight. Each session's ACP session resumes on its next turn.
+With shims enabled, a restart reattaches to running agents and publishes the remainder of an in-flight reply as a new run. Without shims, the ACP session resumes on its next turn.
 Runbook: Tesseract `project/hollis-labs/knowledge/runbooks/fleet-build-and-deploy-an-app`.
+
+## Reliability controls
+
+Agent stderr rotates in the writing process (the shim when enabled), including while the host is
+away. `-log-max-bytes` defaults to 10485760 (10 MiB); `-log-backups` defaults to 3. A negative size
+disables rotation; a negative backup count keeps only the current log. These settings apply to
+new agent processes: already running shims retain their original binary and settings until the
+session is restarted. The logs endpoint reads the current file; backups are `.log.1`, `.log.2`, etc.
+
+Telemetry retains all history. The hourly maintenance pass compresses completed UTC days older
+than `-telemetry-compress-after` (default `168h`) to `.jsonl.gz`; a negative duration disables
+compression. Session usage reads both formats without double-counting interrupted compression.
+Consumers reading telemetry directly must also support gzip. New context records contain only
+`used`, `size`, and `cost` (`amount`, `currency`); provider metadata is excluded. Existing records
+are compressed unchanged. Back up the data root before deploying these storage changes.
+
+`POST /seats/{seat}/send` accepts `queue: true` to enqueue text when busy. Without it, busy requests
+still return 409. A queued response is HTTP 202 with `{session, queued: true, queue_id}`; immediate
+submission returns `{session, queued: false, run_id}`. Up to 100 pending turns per session are
+persisted in `sessions.json` and drained FIFO. `/sessions/{id}` includes `queue` and `queue_paused`.
+`DELETE /sessions/{id}/queue/{queue_id}` removes pending input. Stop pauses the queue; start/restart
+resumes it. Archive preserves it paused; reset clears it. Submission errors pause the queue and
+remain visible as the item's `last_error`; start retries. A direct send can still resume a stopped
+session with an empty queue. Other chat-wire submissions retain the chat service's 409 semantics.
+Queue delivery is at least once: an abrupt process failure after chat admission but before saving
+the dequeue can replay the accepted item. Queued text can contain sensitive input and shares the
+session file's owner-only permissions.
+
+Held and timed-out card answers use the same queue. Surface must return a card identity even on
+`card_ask` timeout: a JSON text content block or `structuredContent` containing
+`{"id":"<card-id>","status":"abandoned"}` with `isError: true`, or the same object in JSON-RPC
+`error.data`. `ids` is supported for batches; `held` and `expired` statuses are also tracked.
+Without an identity in the response the host cannot discover that card. Already submitted cards
+are not tracked again. No Surface changes are included in this repository.
+
+`-stall-after` defaults to `2m`: status becomes `stalled` and the host logs one warning per turn.
+Automatic intervention is disabled by default. Set `-stall-cancel-after` (for example `15m`) to
+cancel after that much silence, and `-stall-restart-after` (for example `1m`) to restart an agent
+that still owns the cancelled turn after that grace period. Cancellation requires a threshold
+at least as long as `-stall-after`; restart requires cancellation. Waiting for tool approval is
+exempt. Quiet tools can be legitimate long-running work, so enable cancellation deliberately.
+A successful cancellation leaves the agent ready for its next turn; the cancelled prompt is
+never automatically replayed.
+
+Standing approvals are stored in `data/grants.json`, keyed by seat and stable provider tool name.
+`POST /approvals/answer` accepts `scope: "always"`; each pending approval exposes `always` as well
+as `standing`. Surface can offer an Always button when `always` is true. `GET /grants` returns
+`{grants: [{seat, tool, created_at}]}`; `DELETE /seats/{seat}/grants/{tool}` revokes one (URL-encode
+the tool name). Grants apply across the seat's sessions and survive host restarts. The host sends
+`allow_once` to the adapter for each granted request, so revocation applies to subsequent requests;
+it does not cancel a call already allowed. A request without a stable tool identity or an
+`allow_once` option cannot receive a standing grant. Adapter-native permission modes can still
+bypass host approval requests; use the session's ask mode when approvals should pass through here.

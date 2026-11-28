@@ -44,6 +44,16 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		host, _ := os.Hostname()
 		writeJSON(w, 200, map[string]any{"host": host, "seats": v})
 	})
+	mux.HandleFunc("GET /grants", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"grants": h.ToolGrants()})
+	})
+	mux.HandleFunc("DELETE /seats/{seat}/grants/{tool}", func(w http.ResponseWriter, r *http.Request) {
+		if err := h.RevokeToolGrant(r.PathValue("seat"), r.PathValue("tool")); err != nil {
+			writeErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /approvals", func(w http.ResponseWriter, r *http.Request) {
 		v, err := h.Approvals(r.Context())
 		if err != nil {
@@ -59,14 +69,14 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 			Scope     string        `json:"scope"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || len(body.Approvals) == 0 ||
-			(body.Decision != "allow" && body.Decision != "deny") {
+			(body.Decision != "allow" && body.Decision != "deny") || (body.Scope != "" && body.Scope != "once" && body.Scope != "conversation" && body.Scope != "always") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request",
-				"message": `body: {approvals: [{conversation_id, approval_id}], decision: "allow"|"deny", scope?: "once"|"conversation"}`})
+				"message": `body: {approvals: [{conversation_id, approval_id}], decision: "allow"|"deny", scope?: "once"|"conversation"|"always"}`})
 			return
 		}
 		d := chat.Decision{Allow: body.Decision == "allow", Scope: chat.ScopeOnce}
-		if body.Scope == "conversation" {
-			d.Scope = chat.ScopeConversation
+		if body.Scope != "" {
+			d.Scope = chat.Scope(body.Scope)
 		}
 		writeJSON(w, 200, map[string]any{"results": h.AnswerApprovals(r.Context(), body.Approvals, d)})
 	})
@@ -74,21 +84,22 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		var body struct {
 			Text    string `json:"text"`
 			Session string `json:"session"`
+			Queue   bool   `json:"queue"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?}"})
 			return
 		}
-		session, run, err := h.SendToSeat(r.Context(), r.PathValue("seat"), body.Session, body.Text)
+		result, err := h.SendToSeatQueued(r.Context(), r.PathValue("seat"), body.Session, body.Text, body.Queue)
 		if errors.Is(err, chat.ErrBusy) {
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": session})
+			writeJSON(w, http.StatusConflict, map[string]any{"code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": result.Session})
 			return
 		}
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 202, map[string]any{"session": session, "run_id": run})
+		writeJSON(w, 202, result)
 	})
 	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
 		st, err := h.OpenSession(r.Context(), r.PathValue("seat"))
@@ -97,6 +108,13 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 			return
 		}
 		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("DELETE /sessions/{id}/queue/{queue}", func(w http.ResponseWriter, r *http.Request) {
+		if err := h.DeleteQueued(r.PathValue("id"), r.PathValue("queue")); err != nil {
+			writeErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		st, err := h.Status(r.PathValue("id"))

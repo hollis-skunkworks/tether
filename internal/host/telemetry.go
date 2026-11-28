@@ -107,3 +107,20 @@ func nullIfEmpty(b json.RawMessage) json.RawMessage {
 	}
 	return b
 }
+
+// usageContext deliberately excludes provider metadata, including subagent reports.
+func usageContext(raw json.RawMessage) json.RawMessage {
+	var u struct {
+		Used *int64 `json:"used,omitempty"`
+		Size *int64 `json:"size,omitempty"`
+		Cost *struct {
+			Amount   float64 `json:"amount"`
+			Currency string  `json:"currency"`
+		} `json:"cost,omitempty"`
+	}
+	if json.Unmarshal(raw, &u) != nil {
+		return nil
+	}
+	b, _ := json.Marshal(u)
+	return b
+}

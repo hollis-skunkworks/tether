@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"sort"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
@@ -61,12 +59,17 @@ type Usage struct {
 // SessionUsage reads the telemetry for one session.
 func (h *Host) SessionUsage(id string) (Usage, error) {
 	var u Usage
-	files, _ := filepath.Glob(filepath.Join(h.cfg.Root, "telemetry", "*.jsonl"))
+	h.telMu.Lock()
+	defer h.telMu.Unlock()
+	files, err := h.telemetryFiles()
+	if err != nil {
+		return u, err
+	}
 	sort.Strings(files)
 	for _, f := range files {
-		fh, err := os.Open(f)
+		fh, err := openTelemetry(f)
 		if err != nil {
-			continue
+			return u, err
 		}
 		sc := bufio.NewScanner(fh)
 		sc.Buffer(make([]byte, 1<<20), 1<<26)
@@ -107,7 +110,14 @@ func (h *Host) SessionUsage(id string) (Usage, error) {
 				u.Cost, u.Currency = &c, r.Context.Cost.Currency
 			}
 		}
-		_ = fh.Close()
+		scanErr := sc.Err()
+		closeErr := fh.Close()
+		if scanErr != nil {
+			return u, scanErr
+		}
+		if closeErr != nil {
+			return u, closeErr
+		}
 	}
 	return u, nil
 }

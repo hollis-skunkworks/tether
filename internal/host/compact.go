@@ -23,6 +23,9 @@ func (h *Host) compactLoop(stop chan struct{}) {
 			return
 		case <-t.C:
 			h.compactAll(context.Background())
+			if err := h.compressTelemetry(time.Now()); err != nil {
+				h.log.Warn("compress telemetry", "err", err)
+			}
 			t.Reset(compactEvery)
 		}
 	}

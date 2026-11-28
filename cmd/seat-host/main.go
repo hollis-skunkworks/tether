@@ -37,6 +37,12 @@ func main() {
 	surfaceName := flag.String("surface-name", "surface", "the MCP server name the agents see for the Surface app")
 	maxConcurrent := flag.Int("max-concurrent", 10, "live sessions a concurrent seat may have (overrides launch.json max_sessions; 0: use launch.json)")
 	outlive := flag.Bool("agents-outlive-host", true, "run each agent under a shim so it keeps running while the host restarts (Linux with systemd-run: outside the host's service cgroup)")
+	logMax := flag.Int64("log-max-bytes", 10<<20, "stderr log cap in bytes; negative disables rotation")
+	logBackups := flag.Int("log-backups", 3, "rotated stderr logs per session; negative keeps none")
+	telemetryAge := flag.Duration("telemetry-compress-after", 7*24*time.Hour, "compress older telemetry, preserving history; negative disables")
+	stallAfter := flag.Duration("stall-after", 2*time.Minute, "silence before reporting a stalled run")
+	stallCancel := flag.Duration("stall-cancel-after", 0, "silence before cancellation; 0 disables")
+	stallRestart := flag.Duration("stall-restart-after", 0, "grace after stall cancellation before restarting an unresponsive agent; 0 disables")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -55,13 +61,13 @@ func main() {
 			}
 		}
 	}
-	if err := run(log, *addr, *bootRoot, *root, *claude, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent); err != nil {
+	if err := run(log, *addr, *bootRoot, *root, *claude, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent, host.Config{LogMaxBytes: *logMax, LogBackups: *logBackups, TelemetryCompressAfter: *telemetryAge, StallAfter: *stallAfter, StallCancelAfter: *stallCancel, StallRestartAfter: *stallRestart}); err != nil {
 		log.Error("seat-host", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int) error {
+func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int, reliability host.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -71,7 +77,9 @@ func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, 
 	}
 	h, err := host.New(host.Config{BootRoot: bootRoot, Root: root, Adapters: adapters, Logger: log,
 		SurfaceMCP: surfaceMCP, SurfaceName: surfaceName, SelfURL: "http://" + addr,
-		Shim: shimCmd, ShimLauncher: launcher, MaxConcurrent: maxConcurrent})
+		Shim: shimCmd, ShimLauncher: launcher, MaxConcurrent: maxConcurrent,
+		LogMaxBytes: reliability.LogMaxBytes, LogBackups: reliability.LogBackups, TelemetryCompressAfter: reliability.TelemetryCompressAfter,
+		StallAfter: reliability.StallAfter, StallCancelAfter: reliability.StallCancelAfter, StallRestartAfter: reliability.StallRestartAfter})
 	if err != nil {
 		return err
 	}
@@ -80,7 +88,7 @@ func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, 
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: st, Logger: log})
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: st, Logger: log, Grants: h})
 	if err != nil {
 		return err
 	}
