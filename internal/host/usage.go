@@ -11,9 +11,6 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 )
 
-// askMode is the ACP session mode in which a Claude agent asks before using tools.
-const askMode = "default"
-
 // SetAsk switches a session between asking before tools and the seat's own permission mode,
 // at once when the agent runs, and for every later start.
 func (h *Host) SetAsk(ctx context.Context, id string, ask bool) (Status, error) {
@@ -27,8 +24,8 @@ func (h *Host) SetAsk(ctx context.Context, id string, ask bool) (Status, error) 
 	s.mu.Unlock()
 	if c != nil && sid != "" {
 		mode := seat.PermissionMode
-		if ask {
-			mode = askMode
+		if p := profileFor(seat.ACP.Adapter); ask && p.AskMode != "" {
+			mode = p.AskMode
 		}
 		if mode != "" {
 			if _, err := c.Call(ctx, "session/set_mode", map[string]any{"sessionId": sid, "modeId": mode}, nil); err != nil {

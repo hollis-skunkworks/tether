@@ -244,6 +244,8 @@ func (s *session) start(rec Record) error {
 	if err != nil {
 		return err
 	}
+	prof := profileFor(seat.ACP.Adapter)
+	env = withProfileEnv(env, prof)
 	if s.h.cfg.SurfaceMCP != "" {
 		env = withDefaultEnv(env, "MCP_TOOL_TIMEOUT", SurfaceToolTimeout)
 	}
@@ -309,7 +311,7 @@ func (s *session) start(rec Record) error {
 	if token != "" {
 		params["systemPrompt"] = map[string]any{"mode": "append", "content": []map[string]any{{"type": "text", "text": guidanceText(tools)}}}
 	}
-	if seat.ACP.Adapter == "claude" {
+	if prof.ClaudeMeta {
 		params["_meta"] = map[string]any{"claudeCode": map[string]any{"options": map[string]any{"strictMcpConfig": seat.StrictMCP}}}
 	}
 	var sess struct {
@@ -339,14 +341,19 @@ func (s *session) start(rec Record) error {
 			return fail(fmt.Errorf("session/new: %w", err))
 		}
 	}
-	if seat.Effort != "" {
-		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": "effort", "value": seat.Effort}, nil); err != nil {
+	if seat.Model != "" && prof.ModelOption != "" {
+		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.ModelOption, "value": seat.Model}, nil); err != nil {
+			s.h.log.Warn("set model failed", "session", rec.ID, "err", err)
+		}
+	}
+	if seat.Effort != "" && prof.EffortOption != "" {
+		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.EffortOption, "value": seat.Effort}, nil); err != nil {
 			s.h.log.Warn("set effort failed", "session", rec.ID, "err", err)
 		}
 	}
 	pm := seat.PermissionMode
-	if rec.Ask {
-		pm = askMode
+	if rec.Ask && prof.AskMode != "" {
+		pm = prof.AskMode
 	}
 	if pm != "" && (sess.Modes == nil || sess.Modes.Current != pm) {
 		if _, err := c.Call(ctx, "session/set_mode", map[string]any{"sessionId": sess.SessionID, "modeId": pm}, nil); err != nil {
@@ -476,7 +483,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		s.mu.Unlock()
 		return nil, errors.New("agent is not running")
 	}
-	t := newTurn(s, c, sid, tn.RunID, "claude-agent-acp", seat.Model)
+	t := newTurn(s, c, sid, tn.RunID, profileFor(seat.ACP.Adapter).Provider, seat.Model)
 	t.prevCost = s.lastCost
 	notice, tools := s.notice, s.mcpTools
 	s.notice = false
