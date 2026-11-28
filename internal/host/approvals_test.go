@@ -165,3 +165,22 @@ func TestUsageAndAsk(t *testing.T) {
 		t.Fatalf("ask: %+v %v", got, err)
 	}
 }
+
+// The host's MaxConcurrent overrides a concurrent seat's max_sessions; continuity keeps one.
+func TestMaxConcurrent(t *testing.T) {
+	h := testHost(t)
+	h.cfg.MaxConcurrent = 10
+	v, err := h.Seats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range v {
+		want := 10
+		if s.Shape == "continuity" {
+			want = 1
+		}
+		if s.MaxSessions != want {
+			t.Fatalf("%s: max %d, want %d", s.Seat, s.MaxSessions, want)
+		}
+	}
+}

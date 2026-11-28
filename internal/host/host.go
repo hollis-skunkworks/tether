@@ -53,6 +53,9 @@ type Config struct {
 	// ShimLauncher prefixes the shim command, to start it outside this process's service
 	// cgroup (for example systemd-run --user --scope --quiet --collect). Empty: run it directly.
 	ShimLauncher []string
+	// MaxConcurrent, when above zero, is how many live sessions a concurrent seat may have,
+	// whatever its launch.json says (the owner's choice for the whole host).
+	MaxConcurrent int
 	// ShimDir holds the shims' sockets and journals. Default Root/shims. Keep it short: a unix
 	// socket path has a length limit.
 	ShimDir string
@@ -162,8 +165,24 @@ func (h *Host) Agents(_ context.Context, name string) (chat.Agent, error) {
 	return chat.Agent{Owner: Owner, Scope: rec.Seat, Kind: kind, Runner: s}, nil
 }
 
-func (h *Host) seat(id string) (seats.Seat, bool) {
+// scan reads the seats, with the host's own limits applied.
+func (h *Host) scan() ([]seats.Seat, error) {
 	all, err := seats.Scan(h.cfg.BootRoot)
+	if err != nil {
+		return nil, err
+	}
+	if h.cfg.MaxConcurrent > 0 {
+		for i := range all {
+			if all[i].Shape != seats.Continuity {
+				all[i].MaxSessions = h.cfg.MaxConcurrent
+			}
+		}
+	}
+	return all, nil
+}
+
+func (h *Host) seat(id string) (seats.Seat, bool) {
+	all, err := h.scan()
 	if err != nil {
 		return seats.Seat{}, false
 	}
@@ -207,7 +226,7 @@ type SeatView struct {
 
 // Seats lists every seat and its live (non-archived) sessions.
 func (h *Host) Seats() ([]SeatView, error) {
-	all, err := seats.Scan(h.cfg.BootRoot)
+	all, err := h.scan()
 	if err != nil {
 		return nil, err
 	}
