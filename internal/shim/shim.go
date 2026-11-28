@@ -28,12 +28,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/hollis-skunkworks/seat-host/internal/rolling"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Control is a shim protocol line.
@@ -67,6 +69,8 @@ func Main(args []string) int {
 	socket := fs.String("socket", "", "unix socket to listen on")
 	journal := fs.String("journal", "", "journal file of the agent's output")
 	logPath := fs.String("log", "", "file for the agent's stderr")
+	logMax := fs.Int64("log-max-bytes", rolling.DefaultMaxBytes, "stderr log size cap; negative disables")
+	logBackups := fs.Int("log-backups", rolling.DefaultBackups, "stderr log backups")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -75,7 +79,7 @@ func Main(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: seat-host shim -socket S -journal J [-log L] -- command args...")
 		return 2
 	}
-	s, err := start(*socket, *journal, *logPath, cmdArgs)
+	s, err := start(*socket, *journal, *logPath, cmdArgs, *logMax, *logBackups)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "shim:", err)
 		return 1
@@ -97,7 +101,7 @@ type server struct {
 	client  net.Conn
 }
 
-func start(socket, journal, logPath string, args []string) (*server, error) {
+func start(socket, journal, logPath string, args []string, logMax int64, logBackups int) (*server, error) {
 	_ = os.Remove(socket)
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
@@ -109,11 +113,10 @@ func start(socket, journal, logPath string, args []string) (*server, error) {
 		return nil, err
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.WaitDelay = 2 * time.Second // bound stderr draining after the agent exits
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if logPath != "" {
-		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
-			cmd.Stderr = lf
-		}
+		cmd.Stderr = &rolling.Writer{Path: logPath, MaxBytes: logMax, Backups: logBackups}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

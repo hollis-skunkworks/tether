@@ -1,0 +1,135 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+)
+
+const maxQueuedTurns = 100
+
+// QueuedTurn is durable pending input. Failed submissions remain visible for retry.
+type QueuedTurn struct {
+	ID        string          `json:"id"`
+	Text      string          `json:"text"`
+	Meta      json.RawMessage `json:"meta,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	LastError string          `json:"last_error,omitempty"`
+}
+
+type SendResult struct {
+	Session string `json:"session"`
+	RunID   string `json:"run_id,omitempty"`
+	QueueID string `json:"queue_id,omitempty"`
+	Queued  bool   `json:"queued"`
+}
+
+func (s *session) submitOrQueue(ctx context.Context, tn chat.Turn, queue bool) (SendResult, error) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	rec := s.record()
+	out := SendResult{Session: rec.ID}
+	if s.h.closing.Load() {
+		return out, errors.New("the seat host is shutting down")
+	}
+	if rec.Archived {
+		return out, ErrConflict
+	}
+	if strings.TrimSpace(tn.Text) == "" {
+		return out, errors.New("text is empty")
+	}
+	if len(rec.Queue) == 0 && (!rec.QueuePaused || !queue) {
+		r, err := s.h.svc.Submit(ctx, rec.ConversationID, tn)
+		if err == nil {
+			out.RunID = r.RunID
+			return out, nil
+		}
+		if !errors.Is(err, chat.ErrBusy) {
+			return out, err
+		}
+	}
+	if !queue {
+		return out, chat.ErrBusy
+	}
+	if len(rec.Queue) >= maxQueuedTurns {
+		return out, ErrLimit
+	}
+	item := QueuedTurn{ID: newID("queued"), Text: tn.Text, Meta: tn.Meta, CreatedAt: time.Now().UTC()}
+	s.mu.Lock()
+	s.rec.Queue = append(s.rec.Queue, item)
+	s.mu.Unlock()
+	if err := s.h.persist(); err != nil {
+		s.mu.Lock()
+		s.rec.Queue = s.rec.Queue[:len(s.rec.Queue)-1]
+		s.mu.Unlock()
+		return out, err
+	}
+	out.QueueID, out.Queued = item.ID, true
+	return out, nil
+}
+
+// drainQueue uses the chat service's admission check, not just the ACP status:
+// finishing the protocol turn can precede releasing the chat run slot.
+func (s *session) drainQueue(ctx context.Context) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	rec := s.record()
+	if len(rec.Queue) == 0 || rec.QueuePaused || rec.Archived || s.h.closing.Load() {
+		return
+	}
+	item := rec.Queue[0]
+	_, err := s.h.svc.Submit(ctx, rec.ConversationID, chat.Turn{Text: item.Text, Meta: item.Meta})
+	if errors.Is(err, chat.ErrBusy) {
+		return
+	}
+	s.mu.Lock()
+	if err == nil {
+		s.rec.Queue = s.rec.Queue[1:]
+	} else {
+		s.rec.Queue[0].LastError = err.Error()
+		s.rec.QueuePaused = true
+	}
+	s.mu.Unlock()
+	_ = s.h.persist()
+}
+
+func (s *session) pauseQueue(paused bool) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.update(func(r *Record) { r.QueuePaused = paused })
+}
+
+// DeleteQueued removes pending input, never an already submitted turn.
+func (h *Host) DeleteQueued(id, queueID string) error {
+	s := h.session(id)
+	if s == nil {
+		return chat.ErrNotFound
+	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.mu.Lock()
+	old := append([]QueuedTurn(nil), s.rec.Queue...)
+	found := false
+	for i, q := range s.rec.Queue {
+		if q.ID == queueID {
+			s.rec.Queue = append(s.rec.Queue[:i], s.rec.Queue[i+1:]...)
+			found = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		return chat.ErrNotFound
+	}
+	if err := h.persist(); err != nil {
+		s.mu.Lock()
+		s.rec.Queue = old
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}

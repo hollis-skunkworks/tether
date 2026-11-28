@@ -28,6 +28,7 @@ type ApprovalView struct {
 	Description    string          `json:"description,omitempty"`
 	Input          json.RawMessage `json:"input,omitempty"`
 	// Standing: "this session" (and "always") answers are on offer.
+	Always    bool       `json:"always"`
 	Standing  bool       `json:"standing"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	Seq       uint64     `json:"seq"`
@@ -66,7 +67,7 @@ func (h *Host) Approvals(ctx context.Context) ([]ApprovalView, error) {
 			out = append(out, ApprovalView{
 				Session: rec.ID, Seat: rec.Seat, SeatName: name, Title: rec.Title, ConversationID: rec.ConversationID,
 				ApprovalID: p.ApprovalID, RunID: p.RunID, Tool: d.Tool, Description: d.Description, Input: d.Input,
-				Standing: d.Standing == nil || *d.Standing, ExpiresAt: p.ExpiresAt, Seq: p.Seq,
+				Always: v.Capabilities.Always && (d.Standing == nil || *d.Standing), Standing: d.Standing == nil || *d.Standing, ExpiresAt: p.ExpiresAt, Seq: p.Seq,
 			})
 		}
 	}
@@ -150,13 +151,19 @@ func (h *Host) AnswerApprovals(ctx context.Context, refs []ApprovalRef, d chat.D
 // recently active live session, else a new one. It is how the owner forwards something (a
 // cite, a message) to an agent from elsewhere. It returns the session and the run.
 func (h *Host) SendToSeat(ctx context.Context, seatID, sessionID, text string) (string, string, error) {
+	result, err := h.SendToSeatQueued(ctx, seatID, sessionID, text, false)
+	return result.Session, result.RunID, err
+}
+
+// SendToSeatQueued opts into durable queuing when the target is busy.
+func (h *Host) SendToSeatQueued(ctx context.Context, seatID, sessionID, text string, queue bool) (SendResult, error) {
 	if h.svc == nil {
-		return "", "", errors.New("no chat service")
+		return SendResult{}, errors.New("no chat service")
 	}
 	var target *session
 	if sessionID != "" {
 		if target = h.session(sessionID); target == nil || target.record().Seat != seatID {
-			return "", "", fmt.Errorf("%w: session %s of seat %s", chat.ErrNotFound, sessionID, seatID)
+			return SendResult{}, fmt.Errorf("%w: session %s of seat %s", chat.ErrNotFound, sessionID, seatID)
 		}
 	} else {
 		var latest time.Time
@@ -179,7 +186,7 @@ func (h *Host) SendToSeat(ctx context.Context, seatID, sessionID, text string) (
 	if target == nil {
 		st, err := h.OpenSession(ctx, seatID)
 		if err != nil {
-			return "", "", err
+			return SendResult{}, err
 		}
 		target = h.session(st.ID)
 	}
@@ -188,14 +195,13 @@ func (h *Host) SendToSeat(ctx context.Context, seatID, sessionID, text string) (
 	if conv == "" {
 		v, err := h.svc.EnsureConversation(ctx, rec.ID)
 		if err != nil {
-			return "", "", err
+			return SendResult{}, err
 		}
 		conv = v.ConversationID
 	}
 	meta, _ := json.Marshal(map[string]any{"forwarded": true})
-	r, err := h.svc.Submit(ctx, conv, chat.Turn{Text: text, Meta: meta})
-	if err != nil {
-		return rec.ID, "", err
+	if conv != rec.ConversationID {
+		target.update(func(r *Record) { r.ConversationID = conv })
 	}
-	return rec.ID, r.RunID, nil
+	return target.submitOrQueue(ctx, chat.Turn{Text: text, Meta: meta}, queue)
 }

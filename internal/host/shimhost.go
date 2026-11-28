@@ -48,7 +48,7 @@ func (s *session) spawnShim(rec Record, seat seats.Seat, cmd, env []string, logf
 	journal := filepath.Join(dir, rec.ID+".journal")
 	args := append([]string{}, s.h.cfg.ShimLauncher...)
 	args = append(args, s.h.cfg.Shim...)
-	args = append(args, "-socket", sock, "-journal", journal, "-log", logPath, "--")
+	args = append(args, "-socket", sock, "-journal", journal, "-log", logPath, "-log-max-bytes", strconv.FormatInt(s.h.cfg.LogMaxBytes, 10), "-log-backups", strconv.Itoa(s.h.cfg.LogBackups), "--")
 	args = append(args, cmd...)
 	x := exec.Command(args[0], args[1:]...)
 	x.Dir, x.Env, x.Stdout, x.Stderr = seat.Dir, env, logf, logf
@@ -151,6 +151,6 @@ func (s *session) detach() bool {
 		s.rec.Shim.Offset = c.Offset()
 	}
 	s.mu.Unlock()
-	s.h.persist()
+	_ = s.h.persist()
 	return true
 }

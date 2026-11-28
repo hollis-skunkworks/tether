@@ -57,18 +57,20 @@ type turn struct {
 	perms    map[string]permReq
 
 	// telemetry
-	started    time.Time
-	firstToken time.Time
-	outcome    string
-	stopReason string
-	errMsg     string
-	usage      json.RawMessage // prompt result usage (adapter's own counts)
-	quota      json.RawMessage // prompt result _meta.quota
-	usageUpd   json.RawMessage // last usage_update
-	tools      map[string]*toolRec
-	toolOrder  []string
-	approvals  []*approvalRec
-	cancelled  bool
+	started          time.Time
+	firstToken       time.Time
+	outcome          string
+	stopReason       string
+	errMsg           string
+	usage            json.RawMessage // prompt result usage (adapter's own counts)
+	quota            json.RawMessage // prompt result _meta.quota
+	usageUpd         json.RawMessage // last usage_update
+	tools            map[string]*toolRec
+	toolOrder        []string
+	approvals        []*approvalRec
+	cancelled        bool
+	stallWarned      bool
+	stallCancelledAt time.Time
 
 	prevCost *float64 // the session's cumulative cost before this turn, when known
 
@@ -121,6 +123,8 @@ func (t *turn) push(evs []chatstream.Event) {
 // text of a tool_result. Called with t.mu held.
 func (t *turn) normalize(ev chatstream.Event) chatstream.Event {
 	switch ev.Verb {
+	case chatstream.VerbApprovalRequest:
+		ev = t.approvalDescriptor(ev)
 	case chatstream.VerbPartStart:
 		t.partKinds[ev.PartID] = ev.Kind
 	case chatstream.VerbPartDelta:
@@ -236,7 +240,7 @@ func (t *turn) observeUpdate(params json.RawMessage) {
 			Update json.RawMessage `json:"update"`
 		}
 		if json.Unmarshal(params, &w) == nil {
-			t.usageUpd = w.Update
+			t.usageUpd = usageContext(w.Update)
 		}
 	}
 }
@@ -444,7 +448,7 @@ func (t *turn) Answer(_ context.Context, approvalID string, d chat.Decision) err
 	want := []string{"reject_once", "reject_always"}
 	if d.Allow {
 		want = []string{"allow_once", "allow_always"}
-		if d.Scope == chat.ScopeConversation || d.Scope == chat.ScopeAlways {
+		if d.Scope == chat.ScopeConversation {
 			want = []string{"allow_always", "allow_once"}
 		}
 	}

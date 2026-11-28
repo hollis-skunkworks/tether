@@ -104,6 +104,9 @@ func fakeAgent() {
 			id, sid := m.ID, p.SessionID
 			go func() {
 				switch {
+				case strings.HasPrefix(text, "deaf"):
+					chunk(sid, "working without cancellation support")
+					select {}
 				case strings.HasPrefix(text, "long"):
 					chunk(sid, "working")
 					<-cancels
