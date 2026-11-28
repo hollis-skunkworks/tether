@@ -204,3 +204,12 @@ func TestProxyAcceptsTheAgentDuringSessionNew(t *testing.T) {
 		t.Fatalf("the agent's MCP connection during session/new got %q, want 200", strings.TrimSpace(string(b)))
 	}
 }
+
+func TestWithDefaultEnv(t *testing.T) {
+	if got := withDefaultEnv([]string{"A=1"}, "MCP_TOOL_TIMEOUT", "660000"); strings.Join(got, ",") != "A=1,MCP_TOOL_TIMEOUT=660000" {
+		t.Fatalf("added: %v", got)
+	}
+	if got := withDefaultEnv([]string{"MCP_TOOL_TIMEOUT=5"}, "MCP_TOOL_TIMEOUT", "660000"); strings.Join(got, ",") != "MCP_TOOL_TIMEOUT=5" {
+		t.Fatalf("a seat's own value must win: %v", got)
+	}
+}

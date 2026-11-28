@@ -220,6 +220,9 @@ func (s *session) start(rec Record) error {
 	if err != nil {
 		return err
 	}
+	if s.h.cfg.SurfaceMCP != "" {
+		env = withDefaultEnv(env, "MCP_TOOL_TIMEOUT", SurfaceToolTimeout)
+	}
 	mcp, err := seat.MCPServers()
 	if err != nil {
 		return err

@@ -24,6 +24,22 @@ import (
 // surface_tools (names or path.Match globs).
 var DefaultSurfaceTools = []string{"card_show", "card_ask", "card_update", "cite_resolve", "align_*", "droppad_*"}
 
+// SurfaceToolTimeout is the agent's MCP tool-call limit (MCP_TOOL_TIMEOUT, ms) when it has the
+// Surface tools: a write tool waits for the owner's answer on an approval card, up to ten
+// minutes in the Surface app, so the agent must wait a little longer than that. A seat's
+// launch.json env wins.
+const SurfaceToolTimeout = "660000"
+
+// withDefaultEnv sets key=value unless env already has key.
+func withDefaultEnv(env []string, key, value string) []string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, key+"=") {
+			return env
+		}
+	}
+	return append(env, key+"="+value)
+}
+
 // surfaceGuidance is appended to the agent's system prompt (and sent once in the next prompt
 // of a resumed session whose grant changed): what the chat it is in can do.
 const surfaceGuidance = `You are chatting with Chrispian in Basalisk's Agent chat. Beyond plain text you have (tools: %[1]s):
