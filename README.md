@@ -45,7 +45,8 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 |---|---|
 | `GET /health` | ok, host, version (no auth) |
 | `GET /seats` | seats with their live sessions and states |
-| `POST /seats/{seat}/sessions` | open a session (continuity: get-or-create) |
+| `POST /seats/{seat}/sessions` `{surface_mcp?}` | open a session (continuity: get-or-create). `surface_mcp`, a loopback http URL, sends a new session's cards and tool calls to that Surface app (a dev copy) instead of `-surface-mcp` |
+| `PATCH /seats/{seat}` `{display_name}` | the owner's name for the seat (display only): cards name it so, and its agents are told (at start, or in their next prompt); `""` drops it. Listed as `display_name` in `/seats` |
 | `GET /sessions/{id}` | status |
 | `POST /sessions/{id}/start` · `stop` · `restart` | lifecycle |
 | `POST /sessions/{id}/reset` `{attachment}` | new conversation and ACP session, continuing from the continuity files |

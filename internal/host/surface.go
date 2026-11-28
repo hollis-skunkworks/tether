@@ -166,7 +166,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": message}})
 		return
 	}
-	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.cfg.SurfaceMCP, bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.surfaceMCP(), bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -249,12 +249,17 @@ func filterToolListBy(data []byte, allows func(string) bool) []byte {
 	return out
 }
 
-// callerName is how the Surface app's approval cards name this session's agent.
+// callerName is how the Surface app's cards name this session's agent: the owner's name for
+// the seat when there is one, else the seat's own.
 func (s *session) callerName() string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.seat.Name != "" {
-		return s.seat.Name
+	seatID, name := s.rec.Seat, s.seat.Name
+	s.mu.Unlock()
+	if shown := s.h.seatName(seatID); shown != "" {
+		return shown
 	}
-	return s.rec.Seat
+	if name != "" {
+		return name
+	}
+	return seatID
 }
