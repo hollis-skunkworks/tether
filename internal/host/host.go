@@ -75,6 +75,8 @@ type Host struct {
 	answersOnce sync.Once
 
 	detaching atomic.Bool // shutting down with agents left running under their shims
+	closing   atomic.Bool // Shutdown began: no agent starts any more
+	closed    atomic.Bool // Shutdown ended: nothing more is written
 }
 
 // New loads persisted sessions. Call Attach with the chat Service before use.
@@ -133,6 +135,9 @@ func (h *Host) SetService(svc *chat.Service) {
 func (h *Host) storePath() string { return filepath.Join(h.cfg.Root, "data", "sessions.json") }
 
 func (h *Host) persist() {
+	if h.closed.Load() {
+		return
+	}
 	h.mu.Lock()
 	recs := make([]Record, 0, len(h.sessions))
 	for _, s := range h.sessions {
@@ -500,6 +505,8 @@ func (h *Host) BeginShutdown() {
 }
 
 func (h *Host) Shutdown() {
+	h.closing.Store(true)
+	defer h.closed.Store(true)
 	if h.answersStop != nil {
 		h.answersOnce.Do(func() { close(h.answersStop) })
 	}

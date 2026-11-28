@@ -207,6 +207,10 @@ func (s *session) ensureRunning() error {
 		s.mu.Unlock()
 		return errors.New("session is archived")
 	}
+	if s.h.closing.Load() {
+		s.mu.Unlock()
+		return errors.New("the seat host is shutting down")
+	}
 	s.starting, s.crashed, s.lastErr = true, false, ""
 	rec := s.rec
 	s.mu.Unlock()
