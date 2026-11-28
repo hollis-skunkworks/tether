@@ -1,0 +1,97 @@
+// Command seat-host runs agent seats over ACP and serves them on the
+// libs/agent/chat wire. See README.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+	"github.com/hollis-labs/libs/agent/chat/sqlitestore"
+
+	"github.com/hollis-skunkworks/seat-host/internal/host"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8790", "listen address")
+	bootRoot := flag.String("boot-root", "/srv/data/agent-system/boot", "directory of rendered seat boot dirs")
+	root := flag.String("root", "/srv/data/agent-system/seat-host", "data root (data/, telemetry/, logs/)")
+	claude := flag.String("claude-acp", "", "path to the claude-agent-acp binary (adapter \"claude\")")
+	tokenFile := flag.String("token-file", "", "file holding the bearer token clients must send (empty: no auth)")
+	flag.Parse()
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if err := run(log, *addr, *bootRoot, *root, *claude, *tokenFile); err != nil {
+		log.Error("seat-host", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	adapters := map[string][]string{}
+	if claude != "" {
+		adapters["claude"] = []string{claude}
+	}
+	h, err := host.New(host.Config{BootRoot: bootRoot, Root: root, Adapters: adapters, Logger: log})
+	if err != nil {
+		return err
+	}
+	st, err := sqlitestore.Open(ctx, root+"/data/chat.db")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: st, Logger: log})
+	if err != nil {
+		return err
+	}
+	h.SetService(svc)
+	// One owner; the bearer token (when set) is the boundary.
+	ch, err := chat.NewHandler(svc, func(context.Context, string, chat.Permission) error { return nil })
+	if err != nil {
+		return err
+	}
+	token := ""
+	if tokenFile != "" {
+		b, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return err
+		}
+		token = strings.TrimSpace(string(b))
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: h.Handler(ch, token), ReadHeaderTimeout: 10 * time.Second}
+	log.Info("seat-host listening", "addr", ln.Addr().String(), "boot_root", bootRoot, "root", root, "version", host.Version, "auth", token != "")
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(ln) }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = svc.Close(shut)
+	_ = srv.Close()
+	h.Shutdown()
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}

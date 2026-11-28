@@ -1,0 +1,198 @@
+// Package seats discovers seats from rendered boot dirs: every directory under
+// the boot root that holds a launch.json (schema seat-launch/0), as written by
+// hollis-skunkworks/agent-system's render.
+package seats
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Shapes.
+const (
+	Continuity = "continuity"
+	Concurrent = "concurrent"
+)
+
+// Launch is launch.json (seat-launch/0).
+type Launch struct {
+	Schema      string `json:"schema"`
+	Seat        string `json:"seat"`
+	Name        string `json:"name"`
+	Summary     string `json:"summary"`
+	Version     string `json:"version"`
+	Shape       string `json:"shape"`
+	MaxSessions int    `json:"max_sessions"`
+	Runtime     string `json:"runtime"`
+	ACP         struct {
+		Adapter  string `json:"adapter"`
+		Protocol int    `json:"protocol"`
+	} `json:"acp"`
+	Env            map[string]string `json:"env"`
+	EnvFiles       map[string]string `json:"env_files"`
+	MCPConfig      string            `json:"mcp_config"`
+	StrictMCP      bool              `json:"strict_mcp"`
+	Model          string            `json:"model"`
+	Effort         string            `json:"effort"`
+	PermissionMode string            `json:"permission_mode"`
+	HomeSettings   string            `json:"home_settings"`
+	Continuity     struct {
+		Progress string `json:"progress"`
+		Worklist string `json:"worklist"`
+	} `json:"continuity"`
+	Lock string `json:"lock"`
+}
+
+// Seat is one discovered seat.
+type Seat struct {
+	Launch
+	Dir string `json:"dir"`
+	// Lock is seat.lock as written by the render, verbatim.
+	LockJSON json.RawMessage `json:"-"`
+	// Err is set when the boot dir is present but unusable.
+	Err string `json:"error,omitempty"`
+}
+
+// MCPServer is one entry of ACP session/new mcpServers (stdio variant).
+type MCPServer struct {
+	Name    string   `json:"name"`
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+	Env     []EnvVar `json:"env"`
+}
+
+// EnvVar is an ACP env entry.
+type EnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// Scan reads every boot dir under root.
+func Scan(root string) ([]Seat, error) {
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var out []Seat
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		if _, err := os.Stat(filepath.Join(dir, "launch.json")); err != nil {
+			continue
+		}
+		out = append(out, Load(dir))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seat < out[j].Seat })
+	return out, nil
+}
+
+// Load reads one boot dir. Problems are reported in Seat.Err, not as an error.
+func Load(dir string) Seat {
+	s := Seat{Dir: dir}
+	b, err := os.ReadFile(filepath.Join(dir, "launch.json"))
+	if err != nil {
+		s.Seat, s.Err = filepath.Base(dir), err.Error()
+		return s
+	}
+	if err := json.Unmarshal(b, &s.Launch); err != nil {
+		s.Seat, s.Err = filepath.Base(dir), "launch.json: "+err.Error()
+		return s
+	}
+	if s.Seat == "" {
+		s.Seat = filepath.Base(dir)
+	}
+	if s.Name == "" {
+		s.Name = s.Seat
+	}
+	switch {
+	case !strings.HasPrefix(s.Schema, "seat-launch/"):
+		s.Err = "unknown schema " + s.Schema
+	case s.Shape != Continuity && s.Shape != Concurrent:
+		s.Err = "unknown shape " + s.Shape
+	}
+	if s.Shape == Continuity || s.MaxSessions < 1 {
+		if s.Shape == Continuity {
+			s.MaxSessions = 1
+		} else {
+			s.MaxSessions = 4
+		}
+	}
+	if s.Lock != "" {
+		if lb, err := os.ReadFile(filepath.Join(dir, s.Lock)); err == nil && json.Valid(lb) {
+			s.LockJSON = lb
+		}
+	}
+	return s
+}
+
+// Environ is the agent's environment: base, then launch env, then env_files
+// (each file's trimmed contents).
+func (s Seat) Environ(base []string) ([]string, error) {
+	env := append([]string(nil), base...)
+	keys := make([]string, 0, len(s.Env))
+	for k := range s.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+s.Env[k])
+	}
+	for k, f := range s.EnvFiles {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("env_files %s: %w", k, err)
+		}
+		env = append(env, k+"="+strings.TrimSpace(string(b)))
+	}
+	return env, nil
+}
+
+// MCPServers reads the seat's MCP config (Claude .mcp.json shape) into ACP
+// mcpServers. Only stdio servers are supported.
+func (s Seat) MCPServers() ([]MCPServer, error) {
+	out := []MCPServer{}
+	if s.MCPConfig == "" {
+		return out, nil
+	}
+	b, err := os.ReadFile(filepath.Join(s.Dir, s.MCPConfig))
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.MCPConfig, err)
+	}
+	names := make([]string, 0, len(cfg.MCPServers))
+	for n := range cfg.MCPServers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		v := cfg.MCPServers[n]
+		if v.Type != "" && v.Type != "stdio" {
+			return nil, fmt.Errorf("%s: server %s: type %q not supported", s.MCPConfig, n, v.Type)
+		}
+		srv := MCPServer{Name: n, Command: v.Command, Args: v.Args, Env: []EnvVar{}}
+		if srv.Args == nil {
+			srv.Args = []string{}
+		}
+		for k, val := range v.Env {
+			srv.Env = append(srv.Env, EnvVar{Name: k, Value: val})
+		}
+		out = append(out, srv)
+	}
+	return out, nil
+}

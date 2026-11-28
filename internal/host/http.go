@@ -1,0 +1,133 @@
+package host
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+)
+
+// Handler serves the seat routes and mounts the chat wire at /chat/v1/.
+//
+//	GET    /health
+//	GET    /seats                          seats with their live sessions
+//	POST   /seats/{seat}/sessions          open (continuity: get-or-create; concurrent: new)
+//	GET    /sessions/{id}                  status
+//	POST   /sessions/{id}/start|stop|restart
+//	POST   /sessions/{id}/reset            body {attachment}: fresh session from the continuity files
+//	DELETE /sessions/{id}                  stop and archive
+//	GET    /sessions/{id}/logs?lines=200   agent stderr tail
+//	*      /chat/v1/...                    libs/agent/chat wire; the agent name is the session id
+//
+// When token is non-empty every route but /health needs "Authorization: Bearer <token>".
+func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/chat/v1/", http.StripPrefix("/chat/v1", chatHandler))
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		host, _ := os.Hostname()
+		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version})
+	})
+	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
+		v, err := h.Seats()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		host, _ := os.Hostname()
+		writeJSON(w, 200, map[string]any{"host": host, "seats": v})
+	})
+	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
+		st, err := h.OpenSession(r.Context(), r.PathValue("seat"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		st, err := h.Status(r.PathValue("id"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
+	for name, fn := range map[string]func(string) (Status, error){"start": h.Start, "stop": h.Stop, "restart": h.Restart} {
+		mux.HandleFunc("POST /sessions/{id}/"+name, func(w http.ResponseWriter, r *http.Request) {
+			st, err := fn(r.PathValue("id"))
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"code": "agent_error", "message": err.Error(), "status": st})
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+	}
+	mux.HandleFunc("POST /sessions/{id}/reset", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Attachment string `json:"attachment"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		st, err := h.Reset(r.Context(), r.PathValue("id"), body.Attachment)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := h.Archive(r.PathValue("id")); err != nil {
+			writeErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /sessions/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+		if n <= 0 || n > 5000 {
+			n = 200
+		}
+		lines, err := h.LogTail(r.PathValue("id"), n)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"lines": lines})
+	})
+	if token == "" {
+		return mux
+	}
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "unauthorized", "message": "bearer token required"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	code, status := "error", http.StatusInternalServerError
+	switch {
+	case errors.Is(err, chat.ErrNotFound):
+		code, status = "not_found", http.StatusNotFound
+	case errors.Is(err, ErrLimit):
+		code, status = "session_limit", http.StatusConflict
+	case errors.Is(err, chat.ErrBusy):
+		code, status = "run_active", http.StatusConflict
+	case strings.Contains(err.Error(), "lease"):
+		code, status = "lease", http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
+}

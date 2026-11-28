@@ -1,0 +1,342 @@
+// Package host is the seat host: it discovers seats from rendered boot dirs,
+// runs one agent process per chat session over ACP, and serves every session
+// as an agent/chat conversation (libs/agent/chat, chatstream/v1).
+package host
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+
+	"github.com/hollis-skunkworks/seat-host/internal/seats"
+)
+
+// Version is the seat host's version, set at build time.
+var Version = "dev"
+
+// Owner is the single owner every conversation reports.
+const Owner = "chrispian"
+
+// Config is the host's configuration.
+type Config struct {
+	// BootRoot holds one rendered boot dir per seat.
+	BootRoot string
+	// Root is the host's data root: data/, telemetry/ and logs/ below it.
+	Root string
+	// Adapters maps launch.json acp.adapter to the command that runs it.
+	Adapters map[string][]string
+	Logger   *slog.Logger
+}
+
+// Host owns the sessions.
+type Host struct {
+	cfg Config
+	log *slog.Logger
+	svc *chat.Service
+
+	mu       sync.Mutex
+	sessions map[string]*session
+	telMu    sync.Mutex
+}
+
+// New loads persisted sessions. Call Attach with the chat Service before use.
+func New(cfg Config) (*Host, error) {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	for _, d := range []string{"data", "telemetry", "logs"} {
+		if err := os.MkdirAll(filepath.Join(cfg.Root, d), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	b, err := os.ReadFile(h.storePath())
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		var recs []Record
+		if err := json.Unmarshal(b, &recs); err != nil {
+			return nil, fmt.Errorf("%s: %w", h.storePath(), err)
+		}
+		for _, r := range recs {
+			h.sessions[r.ID] = newSession(h, r)
+		}
+	}
+	return h, nil
+}
+
+// SetService wires the chat Service (it needs Agents from the host first).
+func (h *Host) SetService(svc *chat.Service) { h.svc = svc }
+
+func (h *Host) storePath() string { return filepath.Join(h.cfg.Root, "data", "sessions.json") }
+
+func (h *Host) persist() {
+	h.mu.Lock()
+	recs := make([]Record, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		recs = append(recs, s.record())
+	}
+	h.mu.Unlock()
+	sort.Slice(recs, func(i, j int) bool { return recs[i].CreatedAt.Before(recs[j].CreatedAt) })
+	b, _ := json.MarshalIndent(recs, "", "  ")
+	tmp := h.storePath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err == nil {
+		_ = os.Rename(tmp, h.storePath())
+	} else {
+		h.log.Error("persist sessions", "err", err)
+	}
+}
+
+// Agents is chat.Config.Agents: a session id is the agent name.
+func (h *Host) Agents(_ context.Context, name string) (chat.Agent, error) {
+	h.mu.Lock()
+	s := h.sessions[name]
+	h.mu.Unlock()
+	if s == nil {
+		return chat.Agent{}, fmt.Errorf("%w: agent %s", chat.ErrNotFound, name)
+	}
+	rec := s.record()
+	kind := seats.Concurrent
+	if seat, ok := h.seat(rec.Seat); ok {
+		kind = seat.Shape
+	}
+	return chat.Agent{Owner: Owner, Scope: rec.Seat, Kind: kind, Runner: s}, nil
+}
+
+func (h *Host) seat(id string) (seats.Seat, bool) {
+	all, err := seats.Scan(h.cfg.BootRoot)
+	if err != nil {
+		return seats.Seat{}, false
+	}
+	for _, s := range all {
+		if s.Seat == id {
+			return s, true
+		}
+	}
+	return seats.Seat{}, false
+}
+
+func (h *Host) session(id string) *session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sessions[id]
+}
+
+// SeatView is one seat with its sessions.
+type SeatView struct {
+	Seat        string          `json:"seat"`
+	Name        string          `json:"name"`
+	Summary     string          `json:"summary,omitempty"`
+	Shape       string          `json:"shape"`
+	MaxSessions int             `json:"max_sessions"`
+	Runtime     string          `json:"runtime"`
+	Adapter     string          `json:"adapter"`
+	Model       string          `json:"model,omitempty"`
+	Effort      string          `json:"effort,omitempty"`
+	Version     string          `json:"version,omitempty"`
+	Lock        json.RawMessage `json:"lock,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	Sessions    []Status        `json:"sessions"`
+}
+
+// Seats lists every seat and its live (non-archived) sessions.
+func (h *Host) Seats() ([]SeatView, error) {
+	all, err := seats.Scan(h.cfg.BootRoot)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	ss := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		ss = append(ss, s)
+	}
+	h.mu.Unlock()
+	out := make([]SeatView, 0, len(all))
+	for _, st := range all {
+		v := SeatView{Seat: st.Seat, Name: st.Name, Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
+			Runtime: st.Runtime, Adapter: st.ACP.Adapter, Model: st.Model, Effort: st.Effort, Version: st.Version,
+			Lock: st.LockJSON, Error: st.Err, Sessions: []Status{}}
+		for _, s := range ss {
+			if r := s.record(); r.Seat == st.Seat && !r.Archived {
+				v.Sessions = append(v.Sessions, s.status())
+			}
+		}
+		sort.Slice(v.Sessions, func(i, j int) bool { return v.Sessions[i].CreatedAt.Before(v.Sessions[j].CreatedAt) })
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// ErrLimit is returned when a seat is at its session limit.
+var ErrLimit = errors.New("seat is at its session limit")
+
+// OpenSession returns the continuity seat's session, or creates a new one.
+// The agent is started in the background.
+func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
+	seat, ok := h.seat(seatID)
+	if !ok {
+		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
+	}
+	if seat.Err != "" {
+		return Status{}, fmt.Errorf("seat %s: %s", seatID, seat.Err)
+	}
+	h.mu.Lock()
+	live := 0
+	var existing *session
+	for _, s := range h.sessions {
+		if r := s.record(); r.Seat == seatID && !r.Archived {
+			live++
+			if existing == nil || r.CreatedAt.Before(existing.record().CreatedAt) {
+				existing = s
+			}
+		}
+	}
+	if seat.Shape == seats.Continuity && existing != nil {
+		h.mu.Unlock()
+		go func() { _ = existing.ensureRunning() }()
+		return existing.status(), nil
+	}
+	if live >= seat.MaxSessions {
+		h.mu.Unlock()
+		return Status{}, ErrLimit
+	}
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: time.Now().UTC()})
+	h.sessions[s.rec.ID] = s
+	h.mu.Unlock()
+
+	v, err := h.svc.EnsureConversation(ctx, s.rec.ID)
+	if err != nil {
+		h.mu.Lock()
+		delete(h.sessions, s.rec.ID)
+		h.mu.Unlock()
+		return Status{}, err
+	}
+	s.update(func(r *Record) { r.ConversationID = v.ConversationID })
+	go func() { _ = s.ensureRunning() }()
+	return s.status(), nil
+}
+
+// Start starts a session's agent and waits for it.
+func (h *Host) Start(id string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	err := s.ensureRunning()
+	return s.status(), err
+}
+
+// Stop stops a session's agent; the session stays resumable.
+func (h *Host) Stop(id string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	s.stop()
+	return s.status(), nil
+}
+
+// Restart stops then resumes a session's agent.
+func (h *Host) Restart(id string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	s.stop()
+	err := s.ensureRunning()
+	return s.status(), err
+}
+
+// Reset ends the session's conversation and ACP session and starts fresh,
+// continuing from the seat's continuity files.
+func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	v, err := h.svc.Reset(ctx, id, attachment)
+	if err != nil {
+		return s.status(), err
+	}
+	s.stop()
+	s.update(func(r *Record) { r.NativeRef, r.Continue, r.ConversationID, r.Title = "", true, v.ConversationID, "" })
+	go func() { _ = s.ensureRunning() }()
+	return s.status(), nil
+}
+
+// Archive stops a session and hides it.
+func (h *Host) Archive(id string) error {
+	s := h.session(id)
+	if s == nil {
+		return chat.ErrNotFound
+	}
+	s.stop()
+	s.update(func(r *Record) { r.Archived = true })
+	return nil
+}
+
+// Status reports one session.
+func (h *Host) Status(id string) (Status, error) {
+	s := h.session(id)
+	if s == nil {
+		return Status{}, chat.ErrNotFound
+	}
+	return s.status(), nil
+}
+
+// LogTail returns the last n lines of a session's agent log.
+func (h *Host) LogTail(id string, n int) ([]string, error) {
+	s := h.session(id)
+	if s == nil {
+		return nil, chat.ErrNotFound
+	}
+	r := s.record()
+	b, err := os.ReadFile(filepath.Join(h.cfg.Root, "logs", r.Seat, r.ID+".log"))
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines, nil
+}
+
+// Shutdown stops every agent.
+func (h *Host) Shutdown() {
+	h.mu.Lock()
+	ss := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		ss = append(ss, s)
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, s := range ss {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.stop() }()
+	}
+	wg.Wait()
+}
+
+func newID(seat string) string {
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s.%s%x", seat, strconv.FormatInt(time.Now().UnixMilli(), 36), b)
+}
