@@ -47,6 +47,9 @@ type Record struct {
 	// SurfaceDigest identifies the Surface tool grant (and guidance) the ACP session was last
 	// given; a change sends the guidance once in the next prompt of a resumed session.
 	SurfaceDigest string `json:"surface_digest,omitempty"`
+	// HeldCards are the Surface cards this session's agent left open in the Cards window
+	// (card_ask returned "held"); their answers are delivered back as a turn (answers.go).
+	HeldCards []string `json:"held_cards,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,

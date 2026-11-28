@@ -148,6 +148,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Header.Set("Content-Type", "application/json")
 	out.Header.Set("X-Surface-Agent", s.callerName())
+	out.Header.Set("X-Surface-Reply-To", s.rec.ID)
 	if a := r.Header.Get("Accept"); a != "" {
 		out.Header.Set("Accept", a)
 	}
@@ -162,6 +163,11 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	data, _ := io.ReadAll(resp.Body)
 	if req.Method == "tools/list" && resp.StatusCode == http.StatusOK {
 		data = filterToolList(data, tools)
+	}
+	if req.Method == "tools/call" && req.Params.Name == "card_ask" && resp.StatusCode == http.StatusOK {
+		if ids := heldCardIDs(data); len(ids) > 0 {
+			s.holdCards(ids)
+		}
 	}
 	if req.Method == "tools/call" {
 		h.log.Info("surface tool call", "session", s.rec.ID, "tool", req.Params.Name, "ms", time.Since(started).Milliseconds(), "status", resp.StatusCode)

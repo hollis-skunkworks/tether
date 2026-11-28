@@ -56,6 +56,9 @@ type Host struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	telMu    sync.Mutex
+
+	answersStop chan struct{}
+	answersOnce sync.Once
 }
 
 // New loads persisted sessions. Call Attach with the chat Service before use.
@@ -87,7 +90,14 @@ func New(cfg Config) (*Host, error) {
 }
 
 // SetService wires the chat Service (it needs Agents from the host first).
-func (h *Host) SetService(svc *chat.Service) { h.svc = svc }
+// With a Surface app configured it also starts delivering the answers to held cards.
+func (h *Host) SetService(svc *chat.Service) {
+	h.svc = svc
+	if h.cfg.SurfaceMCP != "" && h.answersStop == nil {
+		h.answersStop = make(chan struct{})
+		go h.answerLoop(h.answersStop)
+	}
+}
 
 func (h *Host) storePath() string { return filepath.Join(h.cfg.Root, "data", "sessions.json") }
 
@@ -328,6 +338,9 @@ func (h *Host) LogTail(id string, n int) ([]string, error) {
 
 // Shutdown stops every agent.
 func (h *Host) Shutdown() {
+	if h.answersStop != nil {
+		h.answersOnce.Do(func() { close(h.answersStop) })
+	}
 	h.mu.Lock()
 	ss := make([]*session, 0, len(h.sessions))
 	for _, s := range h.sessions {
