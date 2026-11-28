@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,6 +33,8 @@ func main() {
 	bootRoot := flag.String("boot-root", "/srv/data/agent-system/boot", "directory of rendered seat boot dirs")
 	root := flag.String("root", "/srv/data/agent-system/seat-host", "data root (data/, telemetry/, logs/)")
 	claude := flag.String("claude-acp", "", "path to the claude-agent-acp binary (adapter \"claude\")")
+	var more adapterFlags
+	flag.Var(&more, "adapter", "another ACP adapter, as name=command args… (repeatable), e.g. codex=\"/usr/bin/node /opt/codex-acp/dist/index.js\"")
 	tokenFile := flag.String("token-file", "", "file holding the bearer token clients must send (empty: no auth)")
 	surfaceMCP := flag.String("surface-mcp", "", "the Surface app's MCP endpoint (e.g. http://127.0.0.1:8190/mcp); grants every session cards and cite plus its seat's surface_tools")
 	surfaceName := flag.String("surface-name", "surface", "the MCP server name the agents see for the Surface app")
@@ -61,19 +64,22 @@ func main() {
 			}
 		}
 	}
-	if err := run(log, *addr, *bootRoot, *root, *claude, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent, host.Config{LogMaxBytes: *logMax, LogBackups: *logBackups, TelemetryCompressAfter: *telemetryAge, StallAfter: *stallAfter, StallCancelAfter: *stallCancel, StallRestartAfter: *stallRestart}); err != nil {
+	if err := run(log, *addr, *bootRoot, *root, *claude, more, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent, host.Config{LogMaxBytes: *logMax, LogBackups: *logBackups, TelemetryCompressAfter: *telemetryAge, StallAfter: *stallAfter, StallCancelAfter: *stallCancel, StallRestartAfter: *stallRestart}); err != nil {
 		log.Error("seat-host", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int, reliability host.Config) error {
+func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlags, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int, reliability host.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	adapters := map[string][]string{}
 	if claude != "" {
 		adapters["claude"] = []string{claude}
+	}
+	for name, cmd := range more {
+		adapters[name] = cmd
 	}
 	h, err := host.New(host.Config{BootRoot: bootRoot, Root: root, Adapters: adapters, Logger: log,
 		SurfaceMCP: surfaceMCP, SurfaceName: surfaceName, SelfURL: "http://" + addr,
@@ -129,5 +135,23 @@ func run(log *slog.Logger, addr, bootRoot, root, claude, tokenFile, surfaceMCP, 
 	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
+	return nil
+}
+
+// adapterFlags is the repeatable -adapter name=command flag.
+type adapterFlags map[string][]string
+
+func (a *adapterFlags) String() string { return fmt.Sprint(map[string][]string(*a)) }
+
+func (a *adapterFlags) Set(v string) error {
+	name, cmd, ok := strings.Cut(v, "=")
+	fields := strings.Fields(cmd)
+	if !ok || strings.TrimSpace(name) == "" || len(fields) == 0 {
+		return fmt.Errorf("-adapter wants name=command args…, got %q", v)
+	}
+	if *a == nil {
+		*a = adapterFlags{}
+	}
+	(*a)[strings.TrimSpace(name)] = fields
 	return nil
 }

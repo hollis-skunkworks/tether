@@ -71,7 +71,10 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 ## Limits (MVP)
 
 - One owner. The bearer token, plus the Tailscale network, is the boundary.
-- Claude only: adapter `claude`. Other ACP adapters plug into `-claude-acp`-style flags later.
+- Adapters: `claude` (`-claude-acp`, claude-agent-acp) and `codex` (`-adapter codex="<node> <codex-acp>/dist/index.js"`,
+  agentclientprotocol/codex-acp, signed in with the account in `CODEX_HOME`). Any other ACP agent plugs in with
+  `-adapter name=command…` and is driven as plain ACP. Per-adapter differences (option ids for model and effort,
+  the asking mode, environment) are in `internal/host/adapters.go`.
 - The send-to-seat route offers a durable server-side turn queue with `queue: true`; the chat wire still answers `409 run_active`.
 - Agents outlive the host (`-agents-outlive-host`, default on). Each agent runs under a shim
   (`seat-host shim`, package `internal/shim`) that owns its stdio and journals its output; on Linux with
