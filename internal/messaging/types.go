@@ -73,6 +73,9 @@ type Message struct {
 	Origin string `json:"origin,omitempty"`
 	Key    string `json:"key,omitempty"`
 	PeerID string `json:"peer_id,omitempty"`
+	// FirstTry is when the first attempt to hand the message to another host was made: no attempt
+	// is made once the replay window has passed since then.
+	FirstTry time.Time `json:"first_try,omitempty"`
 }
 
 // SeatInfo is a seat as the Directory describes it.
@@ -185,6 +188,7 @@ type Config struct {
 	RetryMillis  int `json:"retry_millis"`   // wait after a delivery error
 	PeerPerHour  int `json:"peer_per_hour"`  // inbound from one peer host, all its seats together
 	PeerPerDay   int `json:"peer_per_day"`
+	ReplayHours  int `json:"replay_hours"` // replay window W: a key is never sent after W, and its record is kept W+1h
 }
 
 func (c Config) withDefaults() Config {
@@ -206,6 +210,7 @@ func (c Config) withDefaults() Config {
 	d(&c.RetryMillis, 5000)
 	d(&c.PeerPerHour, 30)
 	d(&c.PeerPerDay, 120)
+	d(&c.ReplayHours, 24)
 	return c
 }
 

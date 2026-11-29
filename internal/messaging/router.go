@@ -108,9 +108,29 @@ func refuse(m *Message, reason string) Result {
 	return Result{ID: m.ID, Status: StatusRefused, Reason: reason}
 }
 
+// ErrNotSaved: a message from another host could not be saved durably, so it was neither
+// accepted nor delivered. The sending host should retry with the same key.
+var ErrNotSaved = errors.New("messages: not saved")
+
 // Send applies the guards, logs the message and tries to deliver it at once. It never answers
-// without a status: delivered, queued, held or refused (with a reason).
+// without a status: delivered, queued, held or refused (with a reason). (A failed save is
+// logged; the answer stands.)
 func (r *Router) Send(ctx context.Context, req Request) Result {
+	res, _ := r.send(ctx, req, false)
+	return res
+}
+
+// Receive is Send for a message from another host (req.Key set). If the message and its key
+// cannot be saved, it is dropped from memory, not delivered, and ErrNotSaved is returned: the
+// sender's retry with the same key is then evaluated afresh.
+func (r *Router) Receive(ctx context.Context, req Request) (Result, error) {
+	if req.Key == "" {
+		return Result{}, errors.New("messages: Receive needs the sending host's key")
+	}
+	return r.send(ctx, req, true)
+}
+
+func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, error) {
 	now := r.now()
 	req.To = r.normalize(req.To)
 	m := &Message{ID: newID("msg"), From: req.From.Seat, FromDisplay: req.From.Display, To: req.To, Text: req.Text,
@@ -126,23 +146,33 @@ func (r *Router) Send(ctx context.Context, req Request) Result {
 	if o := r.byKeyLocked(req); o != nil { // a replay from the sending host: answer, never deliver again
 		res := Result{ID: o.ID, Status: o.Status, Reason: o.Reason}
 		r.mu.Unlock()
-		return res
+		return res, nil
 	}
 	res := r.guardLocked(m, req, to, found, now)
 	r.msgs = append(r.msgs, m)
 	r.capRefusedLocked()
 	err := r.saveLocked()
-	r.mu.Unlock()
 	if err != nil {
 		r.log.Error("messages: save", "err", err)
+		if mustSave {
+			for i, o := range r.msgs {
+				if o == m {
+					r.msgs = append(r.msgs[:i], r.msgs[i+1:]...)
+					break
+				}
+			}
+			r.mu.Unlock()
+			return Result{}, ErrNotSaved
+		}
 	}
+	r.mu.Unlock()
 	if res.Status == StatusRefused {
-		return res
+		return res, nil
 	}
 	r.deliverTarget(ctx, m.To)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason}
+	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason}, nil
 }
 
 // guardLocked fills m (hop, chain, kind) and returns a refusal, or a queued result.
@@ -230,23 +260,37 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	return Result{ID: m.ID, Status: StatusQueued}
 }
 
-const maxRefusedEntries = 500
+const (
+	maxRefusedEntries = 500
+	maxKeyedRefused   = 5000
+)
 
 // capRefusedLocked drops the oldest refused entries beyond maxRefusedEntries.
+// Refused entries from another host (keyed) are counted apart: they are kept for the replay
+// window, under a cap of their own so a misbehaving peer cannot grow the log without bound.
+// Dropping one cannot cause a duplicate: a refused message was never delivered.
 func (r *Router) capRefusedLocked() {
-	n := 0
+	n, k := 0, 0
 	for _, m := range r.msgs {
 		if m.Status == StatusRefused {
-			n++
+			if m.Key == "" {
+				n++
+			} else {
+				k++
+			}
 		}
 	}
-	if n <= maxRefusedEntries {
+	if n <= maxRefusedEntries && k <= maxKeyedRefused {
 		return
 	}
 	kept := r.msgs[:0]
 	for _, m := range r.msgs {
-		if m.Status == StatusRefused && n > maxRefusedEntries {
+		if m.Status == StatusRefused && m.Key == "" && n > maxRefusedEntries {
 			n--
+			continue
+		}
+		if m.Status == StatusRefused && m.Key != "" && k > maxKeyedRefused {
+			k--
 			continue
 		}
 		kept = append(kept, m)
@@ -514,15 +558,21 @@ func (r *Router) Tick(ctx context.Context) {
 	changed := false
 	kept := r.msgs[:0]
 	for _, m := range r.msgs {
+		if r.replayEndedLocked(m, now) {
+			changed = true
+		}
 		if waiting(m) && m.Batch == "" && now.Sub(m.Created) > time.Duration(r.cfg.HoldHours)*time.Hour {
 			m.Status, m.Reason = StatusExpired, "expired"
 			changed = true
 		}
-		if !waiting(m) && now.Sub(m.Created) > time.Duration(r.cfg.RetainDays)*24*time.Hour {
+		// A record of a message from another host answers that host's replays: it is kept for
+		// the replay window and an hour more, whatever the pruning below says.
+		replayRecord := m.Key != "" && now.Sub(m.Created) < r.replayWindow()+time.Hour
+		if !replayRecord && !waiting(m) && now.Sub(m.Created) > time.Duration(r.cfg.RetainDays)*24*time.Hour {
 			changed = true
 			continue
 		}
-		if m.Status == StatusRefused && now.Sub(m.Created) > time.Duration(r.cfg.RefusedHours)*time.Hour {
+		if !replayRecord && m.Status == StatusRefused && now.Sub(m.Created) > time.Duration(r.cfg.RefusedHours)*time.Hour {
 			changed = true
 			continue
 		}

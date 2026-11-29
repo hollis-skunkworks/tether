@@ -42,6 +42,24 @@ type Remote interface {
 // SetRemote turns federation on. Without it, an address with '@' is just an unknown seat.
 func (r *Router) SetRemote(rm Remote) { r.remote = rm }
 
+func (r *Router) replayWindow() time.Duration { return time.Duration(r.cfg.ReplayHours) * time.Hour }
+
+// replayEndedLocked settles a message still waiting to go to another host once the replay window
+// has passed since its first attempt: unknown if an attempt may have landed (a batch key is set),
+// refused peer_unreachable if none can have. It reports whether it settled m.
+func (r *Router) replayEndedLocked(m *Message, now time.Time) bool {
+	if !waiting(m) || r.remoteInstance(m.To) == "" || m.FirstTry.IsZero() || now.Sub(m.FirstTry) < r.replayWindow() {
+		return false
+	}
+	if m.Batch != "" {
+		m.Status, m.Reason = StatusUnknown, ReasonDeliveryError
+	} else {
+		refuse(m, ReasonPeerUnreachable)
+	}
+	m.LastError = firstNonEmpty(m.LastError, "replay window ended")
+	return true
+}
+
 // SplitAddr splits seat@instance; a bare seat id has no instance.
 func SplitAddr(addr string) (seat, instance string) {
 	seat, instance, _ = strings.Cut(addr, "@")
@@ -92,6 +110,16 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 	if m == nil || m.NextTry.After(now) {
 		r.mu.Unlock()
 		return
+	}
+	if r.replayEndedLocked(m, now) { // never send a key past the window the peer remembers it for
+		if err := r.saveLocked(); err != nil {
+			r.log.Error("messages: save", "err", err)
+		}
+		r.mu.Unlock()
+		return
+	}
+	if m.FirstTry.IsZero() {
+		m.FirstTry = now // durable with the key, before the attempt
 	}
 	fresh := m.Batch == ""
 	if fresh {

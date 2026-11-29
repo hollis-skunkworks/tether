@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -44,8 +45,11 @@ func (l *link) Forward(ctx context.Context, inst string, e Envelope) (Result, er
 	if down {
 		return Result{}, fmt.Errorf("%w: connection refused", ErrUnreachable)
 	}
-	res := peer.Send(ctx, Request{From: Caller{Seat: e.From + "@" + l.self, Display: e.From + "@" + l.self}, To: e.To, Text: e.Text, Ref: e.Ref,
+	res, err := peer.Receive(ctx, Request{From: Caller{Seat: e.From + "@" + l.self, Display: e.From + "@" + l.self}, To: e.To, Text: e.Text, Ref: e.Ref,
 		ReplyTo: e.ReplyTo, Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain})
+	if err != nil {
+		return Result{}, err
+	}
 	if lost {
 		return Result{}, errors.New("answer lost")
 	}
@@ -346,5 +350,138 @@ func TestListFilterNormalisesOwnInstance(t *testing.T) {
 	local, qualified := alpha.r.List(Filter{Seat: "a"}), alpha.r.List(Filter{Seat: "a@alpha"})
 	if len(local) != 2 || len(qualified) != 2 || len(alpha.r.List(Filter{Seat: "b@alpha"})) != 1 || len(alpha.r.List(Filter{Seat: "b@beta"})) != 1 {
 		t.Fatalf("%d %d", len(local), len(qualified))
+	}
+}
+
+// A message from another host that could not be saved is neither accepted nor delivered; the
+// sender keeps it and its key, and its retry lands exactly once.
+func TestReceiveNotSavedIsNotAccepted(t *testing.T) {
+	alpha, beta := fedPair(t)
+	alpha.r.cfg.MaxAttempts = 100
+	block := beta.r.path + ".tmp"
+	if err := os.MkdirAll(block, 0o755); err != nil { // the atomic write's temp file cannot be created
+		t.Fatal(err)
+	}
+	res := send(alpha.r, "a", "", "b@beta", "must land exactly once")
+	if res.Status != StatusQueued {
+		t.Fatalf("%+v", res)
+	}
+	if res, err := beta.r.Receive(context.Background(), Request{From: Caller{Seat: "x@alpha"}, To: "b", Text: "direct", Key: "kd"}); !errors.Is(err, ErrNotSaved) || res.Status != "" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if n := len(beta.r.List(Filter{})); n != 0 || len(beta.del.batches) != 0 {
+		t.Fatalf("receiver kept %d, delivered %d", n, len(beta.del.batches))
+	}
+	m := alpha.r.List(Filter{})[0]
+	key := m.Batch
+	if key == "" || !waiting(&m) || m.Errors != 1 {
+		t.Fatalf("the sender must keep it and its key: %+v", m)
+	}
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Millisecond)
+	tick(alpha.r)
+	tick(alpha.r)
+	in := beta.r.List(Filter{})
+	if got := alpha.r.List(Filter{})[0]; got.Status != StatusDelivered || len(in) != 1 || in[0].Key != key || len(beta.del.batches) != 1 {
+		t.Fatalf("sender %+v; receiver %+v; batches %d", got, in, len(beta.del.batches))
+	}
+}
+
+// The sender never sends a key once the replay window has passed since its first attempt.
+func TestSenderStopsAtTheReplayWindow(t *testing.T) {
+	alpha, _ := fedPair(t)
+	alpha.r.cfg.MaxAttempts = 1000000 // only the window ends these
+	t0 := time.Now()
+	clock := t0
+	alpha.r.SetClock(func() time.Time { return clock })
+	calls := func() int { alpha.l.mu.Lock(); defer alpha.l.mu.Unlock(); return alpha.l.calls }
+
+	// Nothing ever landed (connection refused): refused peer_unreachable.
+	alpha.l.down = true
+	unreached := send(alpha.r, "a", "", "b@beta", "the peer is down for a day")
+	// Every answer lost (it may have landed): its key is kept, so it would sit until hold_hours.
+	alpha.l.mu.Lock()
+	alpha.l.down, alpha.l.lose = false, 1000000
+	alpha.l.mu.Unlock()
+	maybe := send(alpha.r, "a", "", "c@beta", "the answers never come back")
+	if unreached.Status != StatusQueued || maybe.Status != StatusQueued {
+		t.Fatalf("%+v %+v", unreached, maybe)
+	}
+	alpha.l.mu.Lock()
+	alpha.l.down = true
+	alpha.l.mu.Unlock()
+	// Just inside the window both are still retried.
+	clock = t0.Add(24*time.Hour - time.Minute)
+	before := calls()
+	tick(alpha.r)
+	if calls() != before+2 {
+		t.Fatalf("not retried inside the window: %d -> %d", before, calls())
+	}
+	// Past it, nothing is sent again, whichever way it is reached (a send to the same peer, a tick).
+	clock = t0.Add(24*time.Hour + time.Minute)
+	before = calls()
+	if res := send(alpha.r, "a", "", "b@beta", "a new one to the same seat"); res.Status != StatusQueued {
+		t.Fatalf("%+v", res)
+	}
+	if got := alpha.r.List(Filter{Seat: "b@beta"})[0]; got.ID != unreached.ID || got.Status != StatusRefused || got.Reason != ReasonPeerUnreachable {
+		t.Fatalf("settled by the send path: %+v", got)
+	}
+	tick(alpha.r)
+	if got := alpha.r.List(Filter{Seat: "c@beta"})[0]; got.ID != maybe.ID || got.Status != StatusUnknown || got.Reason != ReasonDeliveryError || got.Batch == "" {
+		t.Fatalf("may have landed: %+v", got)
+	}
+	// Only the new message was attempted (once by the tick); the two old keys never again.
+	if calls() != before+1 {
+		t.Fatalf("calls %d -> %d", before, calls())
+	}
+}
+
+// The receiver keeps every keyed record, refused ones too, for W+1h whatever the pruning says,
+// and answers a replay from it.
+func TestReceiverKeepsKeysForTheReplayWindow(t *testing.T) {
+	_, beta := fedPair(t)
+	t0 := time.Now()
+	clock := t0
+	beta.r.SetClock(func() time.Time { return clock })
+	in := func(key, to string) Result {
+		res, err := beta.r.Receive(context.Background(), Request{From: Caller{Seat: "a@alpha"}, To: to, Text: "keyed " + key, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	delivered, refused := in("k-ok", "b"), in("k-no", "nobody")
+	if delivered.Status != StatusDelivered || refused.Reason != ReasonUnknownSeat {
+		t.Fatalf("%+v %+v", delivered, refused)
+	}
+	local := send(beta.r, "a", "", "b", "a local message, pruned as usual")
+	beta.r.cfg.RetainDays, beta.r.cfg.RefusedHours = 0, 0 // prune everything prunable at once
+	for i := 0; i < maxRefusedEntries+50; i++ {           // and push the refused cap
+		send(beta.r, "a", "", "a", "self sends are refused")
+	}
+	clock = t0.Add(2 * time.Hour)
+	beta.r.Tick(context.Background())
+	ids := map[string]bool{}
+	for _, m := range beta.r.List(Filter{}) {
+		ids[m.ID] = true
+	}
+	if !ids[delivered.ID] || !ids[refused.ID] || ids[local.ID] {
+		t.Fatalf("delivered kept %v, refused kept %v, local kept %v", ids[delivered.ID], ids[refused.ID], ids[local.ID])
+	}
+	batches := len(beta.del.batches)
+	if r1, r2 := in("k-ok", "b"), in("k-no", "b"); r1 != delivered || r2 != refused || len(beta.del.batches) != batches {
+		t.Fatalf("replays: %+v %+v, batches %d -> %d", r1, r2, batches, len(beta.del.batches))
+	}
+	clock = t0.Add(24*time.Hour + 59*time.Minute)
+	beta.r.Tick(context.Background())
+	if len(beta.r.List(Filter{Seat: "a@alpha"})) != 2 {
+		t.Fatal("pruned inside W+1h")
+	}
+	clock = t0.Add(25*time.Hour + time.Minute)
+	beta.r.Tick(context.Background())
+	if n := len(beta.r.List(Filter{Seat: "a@alpha"})); n != 0 {
+		t.Fatalf("still %d after W+1h", n)
 	}
 }

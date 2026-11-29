@@ -212,7 +212,7 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   reference; answers like "yes" or "done" are content), `max_text_bytes` 4096 (`too_long`: put long content in a
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
   refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
-  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`, and for messages from peer hosts `peer_per_hour` 30 and `peer_per_day` 120 (see Seat messaging between hosts).
+  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`, and for messages between hosts `peer_per_hour` 30, `peer_per_day` 120 and `replay_hours` 24 (see Seat messaging between hosts).
   `reply_to` must name a message addressed to the sender. The numbers are starting
   values, not measured.
 - **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
@@ -297,11 +297,26 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
   log keeps that status and the peer's message id (`peer_id`) and stops tracking it: later
   delivery on the peer shows in the peer's `GET /messages`, not the sender's.
 - **Unreachable peer.** The message waits as `queued` and is retried every `retry_millis` with the
-  same idempotency key (the batch id). After `max_attempts` failures it is `refused
-  peer_unreachable` if no attempt can have reached the peer, otherwise `unknown` (like a local
-  delivery error). A slow or unreachable peer does not hold up local delivery.
-- **Exactly once across hosts.** The receiver remembers each sender's key: a retry (a lost answer,
-  a restart) is answered with that message's status on the receiver and is not delivered again.
+  same idempotency key (the batch id). After `max_attempts` failures, or once the replay window
+  has passed since its first attempt (below), it is `refused peer_unreachable` if no attempt can
+  have reached the peer, otherwise `unknown` (like a local delivery error). A slow or unreachable
+  peer does not hold up local delivery.
+- **At most once, within a replay window W** (`replay_hours`, default 24, in `messaging.json`).
+  Within W a message to a peer is delivered at most once, and retried until it lands or W ends
+  (or `max_attempts` runs out). The receiver keeps the record of every message from a peer
+  (instance and key, with its id and status; refused ones too) for at least W + 1 hour, whatever
+  `retain_days`, `refused_hours` and the 500 refused-entry cap say, and answers a retry with the same
+  key from it instead of delivering again. The sender never sends a key once W has passed since the
+  message's first attempt: it settles as `unknown` (an attempt may have landed) or `refused
+  peer_unreachable` (none can have). So a late retry can never duplicate a message; delivery after
+  W is not guaranteed. Each host measures W on its own clock (durations only, so clock skew
+  between hosts does not matter; the extra hour covers time in flight). Give both hosts the same
+  `replay_hours` (or the receiver a larger one). Refused records from peers have a cap of their own
+  (5000); dropping one cannot cause a duplicate, since a refused message was never delivered.
+- **Durable before accepted.** The receiver answers only once the message and its key are saved.
+  If its log cannot be written it answers `503 not_saved` and keeps nothing; the sender treats
+  that as an unknown outcome and retries with the same key. (A local send whose save fails still
+  answers as before; the failure is logged.)
 - **Receiving.** The sender's instance is the one whose token authenticated the request; the body
   cannot name it (a `from` with `@` is refused). The message is logged as from `seat@instance` and
   framed as `[Message from <seat>@<instance> (seat <seat>@<instance>, <id>) …]`, with the chat label

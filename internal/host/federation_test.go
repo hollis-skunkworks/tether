@@ -764,3 +764,39 @@ func TestFederationOwnerFilterOwnInstance(t *testing.T) {
 		t.Fatalf("%v", c)
 	}
 }
+
+// A message beta cannot save is answered 503 not_saved, never accepted or delivered; alpha keeps
+// it with its key and, once beta can save again, it lands exactly once.
+func TestFederationNotSavedIsRetriedAndLandsOnce(t *testing.T) {
+	alpha, beta := fedPair(t)
+	a, b := alpha.warm("a"), beta.warm("b")
+	block := filepath.Join(beta.root, "data", "messages.json.tmp")
+	if err := os.MkdirAll(block, 0o755); err != nil { // beta's atomic save cannot create its temp file
+		t.Fatal(err)
+	}
+	code, body := peerCall(t, "POST", beta.pl.url()+"/peer/messages", tokAlphaToBeta, `{"key":"k-raw","from":"x","to":"b","text":"a raw one"}`)
+	if code != 503 || !strings.Contains(body, `"not_saved"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if got := alpha.send(a.ID, "b@beta", "this must land exactly once", nil); status(got) != "queued" {
+		t.Fatalf("%v", got)
+	}
+	m := alpha.h.Messages().List(messaging.Filter{})[0]
+	if m.Batch == "" || m.Errors == 0 || m.Status != "queued" {
+		t.Fatalf("the sender must keep it with its key: %+v", m)
+	}
+	time.Sleep(400 * time.Millisecond) // retries keep failing
+	if n := len(beta.h.Messages().List(messaging.Filter{})); n != 0 || len(beta.peerTurns(b)) != 0 {
+		t.Fatalf("beta kept %d", n)
+	}
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return alpha.h.Messages().List(messaging.Filter{})[0].Status == "delivered" })
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 1 })
+	time.Sleep(500 * time.Millisecond)
+	in := beta.h.Messages().List(messaging.Filter{})
+	if len(beta.peerTurns(b)) != 1 || len(in) != 1 || in[0].Key != m.Batch {
+		t.Fatalf("turns %d, receiver log %+v", len(beta.peerTurns(b)), in)
+	}
+}

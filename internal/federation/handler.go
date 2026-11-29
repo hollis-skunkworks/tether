@@ -45,11 +45,16 @@ func Handler(p *Peers, router *messaging.Router, dir messaging.Directory) http.H
 		// The peer controls no part of the label: the name the recipient sees (framing and
 		// meta.auto) is the authenticated seat@instance; any display name in the body is ignored.
 		from := e.From + "@" + instance
-		res := router.Send(context.WithoutCancel(r.Context()), messaging.Request{
+		res, err := router.Receive(context.WithoutCancel(r.Context()), messaging.Request{
 			From: messaging.Caller{Seat: from, Display: from},
 			To:   e.To, Text: e.Text, Ref: e.Ref, ReplyTo: e.ReplyTo,
 			Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain,
 		})
+		if err != nil {
+			// Not saved, so not accepted: the sender retries with the same key.
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "not_saved", "message": "the message could not be saved; retry with the same key"})
+			return
+		}
 		writeJSON(w, http.StatusOK, res)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

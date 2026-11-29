@@ -14,6 +14,11 @@
   peer, any role; the same file twice counts) fails at start; `list_seats` gains `peers` (instance, reachable, reason `not_allowed` or
   `unreachable`) and an unavailable peer logs a warning; `GET /messages?seat=x@<own instance>`
   matches the local seat.
+- Federation delivery is at most once within a replay window (`replay_hours`, default 24): the
+  receiver keeps every peer message's key record (refused ones included) for W + 1 h and answers
+  replays from it; the sender never sends a key after W and settles it `unknown` or `refused
+  peer_unreachable`. A peer message the receiver cannot save is answered `503 not_saved` (not
+  accepted, not delivered) and retried by the sender with the same key.
 
 ## v0.1.0 — 2026-11-29
 
