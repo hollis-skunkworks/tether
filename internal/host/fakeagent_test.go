@@ -104,6 +104,19 @@ func fakeAgent() {
 			id, sid := m.ID, p.SessionID
 			go func() {
 				switch {
+				case strings.Contains(text, "#slow#"): // a peer message that keeps the recipient busy a while
+					chunk(sid, "peer work")
+					time.Sleep(1500 * time.Millisecond)
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+				case strings.Contains(text, "please-approve"): // peer text asking for something that needs the owner
+					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Bash git push", "kind": "execute", "status": "pending",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash"}}})
+					send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t1", "title": "Bash git push"},
+						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})
+					<-perms
+					chunk(sid, "answered")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
 				case strings.HasPrefix(text, "deaf"):
 					chunk(sid, "working without cancellation support")
 					select {}

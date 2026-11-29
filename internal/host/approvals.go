@@ -157,6 +157,27 @@ func (h *Host) SendToSeat(ctx context.Context, seatID, sessionID, text string) (
 
 // SendToSeatQueued opts into durable queuing when the target is busy.
 func (h *Host) SendToSeatQueued(ctx context.Context, seatID, sessionID, text string, queue bool) (SendResult, error) {
+	return h.SendToSeatOpts(ctx, seatID, SendOpts{Text: text, Session: sessionID, Queue: queue, Start: true})
+}
+
+// ErrNoOpenSession is returned by a send with Start false when the seat has no open session.
+var ErrNoOpenSession = errors.New("the seat has no open session")
+
+// SendOpts is a send to a seat. Start false refuses (ErrNoOpenSession) instead of opening a
+// session. RequestID makes a retried send land once. Meta, when set, replaces the default
+// {"forwarded":true} turn meta.
+type SendOpts struct {
+	Text      string
+	Session   string
+	Queue     bool
+	Start     bool
+	RequestID string
+	Meta      json.RawMessage
+}
+
+// SendToSeatOpts is SendToSeatQueued with the options above.
+func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (SendResult, error) {
+	sessionID, text, queue := o.Session, o.Text, o.Queue
 	if h.svc == nil {
 		return SendResult{}, errors.New("no chat service")
 	}
@@ -166,7 +187,10 @@ func (h *Host) SendToSeatQueued(ctx context.Context, seatID, sessionID, text str
 			return SendResult{}, fmt.Errorf("%w: session %s of seat %s", chat.ErrNotFound, sessionID, seatID)
 		}
 	} else {
+		// The most recently active live session; for a peer send (start false) an idle one comes
+		// first, so the seat's reported state ("idle") and its delivery agree.
 		var latest time.Time
+		targetIdle := false
 		h.mu.Lock()
 		for _, s := range h.sessions {
 			r := s.record()
@@ -174,14 +198,23 @@ func (h *Host) SendToSeatQueued(ctx context.Context, seatID, sessionID, text str
 				continue
 			}
 			at := r.CreatedAt
-			if st := s.status(); st.LastEventAt != nil && st.LastEventAt.After(at) {
+			st := s.status()
+			if st.LastEventAt != nil && st.LastEventAt.After(at) {
 				at = *st.LastEventAt
 			}
-			if target == nil || at.After(latest) {
-				target, latest = s, at
+			idle := sessionIdle(st)
+			better := target == nil || at.After(latest)
+			if !o.Start && target != nil && idle != targetIdle {
+				better = idle
+			}
+			if better {
+				target, latest, targetIdle = s, at, idle
 			}
 		}
 		h.mu.Unlock()
+	}
+	if target == nil && !o.Start {
+		return SendResult{}, ErrNoOpenSession
 	}
 	if target == nil {
 		st, err := h.OpenSession(ctx, seatID)
@@ -199,9 +232,12 @@ func (h *Host) SendToSeatQueued(ctx context.Context, seatID, sessionID, text str
 		}
 		conv = v.ConversationID
 	}
-	meta, _ := json.Marshal(map[string]any{"forwarded": true})
+	meta := o.Meta
+	if len(meta) == 0 {
+		meta, _ = json.Marshal(map[string]any{"forwarded": true})
+	}
 	if conv != rec.ConversationID {
 		target.update(func(r *Record) { r.ConversationID = conv })
 	}
-	return target.submitOrQueue(ctx, chat.Turn{Text: text, Meta: meta}, queue)
+	return target.submitOrQueueKeyed(ctx, chat.Turn{Text: text, Meta: meta}, queue, o.RequestID)
 }

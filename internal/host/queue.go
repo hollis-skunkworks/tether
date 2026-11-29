@@ -26,13 +26,38 @@ type SendResult struct {
 	RunID   string `json:"run_id,omitempty"`
 	QueueID string `json:"queue_id,omitempty"`
 	Queued  bool   `json:"queued"`
+	// Duplicate: client_request_id was already accepted; this is the first answer, replayed.
+	Duplicate bool `json:"duplicate,omitempty"`
 }
 
+// SendKey remembers an accepted client_request_id so a retried send lands once, across restarts.
+type SendKey struct {
+	Key    string     `json:"key"`
+	Result SendResult `json:"result"`
+}
+
+const maxSendKeys = 64
+
 func (s *session) submitOrQueue(ctx context.Context, tn chat.Turn, queue bool) (SendResult, error) {
+	return s.submitOrQueueKeyed(ctx, tn, queue, "")
+}
+
+// submitOrQueueKeyed is submitOrQueue with an idempotency key: a key already accepted answers
+// with its first result and delivers nothing.
+func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bool, key string) (SendResult, error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	rec := s.record()
 	out := SendResult{Session: rec.ID}
+	if key != "" {
+		for _, k := range rec.SendKeys {
+			if k.Key == key {
+				first := k.Result
+				first.Duplicate = true
+				return first, nil
+			}
+		}
+	}
 	if s.h.closing.Load() {
 		return out, errors.New("the seat host is shutting down")
 	}
@@ -46,6 +71,7 @@ func (s *session) submitOrQueue(ctx context.Context, tn chat.Turn, queue bool) (
 		r, err := s.h.svc.Submit(ctx, rec.ConversationID, tn)
 		if err == nil {
 			out.RunID = r.RunID
+			s.rememberKey(key, out)
 			return out, nil
 		}
 		if !errors.Is(err, chat.ErrBusy) {
@@ -69,7 +95,21 @@ func (s *session) submitOrQueue(ctx context.Context, tn chat.Turn, queue bool) (
 		return out, err
 	}
 	out.QueueID, out.Queued = item.ID, true
+	s.rememberKey(key, out)
 	return out, nil
+}
+
+// rememberKey records an accepted idempotency key (persisted with the session).
+func (s *session) rememberKey(key string, res SendResult) {
+	if key == "" {
+		return
+	}
+	s.update(func(r *Record) {
+		r.SendKeys = append(r.SendKeys, SendKey{Key: key, Result: res})
+		if n := len(r.SendKeys); n > maxSendKeys {
+			r.SendKeys = append([]SendKey(nil), r.SendKeys[n-maxSendKeys:]...)
+		}
+	})
 }
 
 // drainQueue uses the chat service's admission check, not just the ACP status:

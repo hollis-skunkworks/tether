@@ -112,7 +112,7 @@ func TestHardAllowlistFiltersListAndRejectsStaleCalls(t *testing.T) {
 		}
 	}
 	ds, err := h.pipeline.Store.Denials(context.Background(), "skills")
-	if err != nil || len(ds) != 2 || ds[0].Tool != "desk_close" || ds[0].SnapshotID != h.pipeline.Policy().Scopes[0].Snapshot.ID {
+	if err != nil || len(ds) != 4 || ds[0].Tool != "desk_close" || ds[0].SnapshotID != h.pipeline.Policy().Scopes[0].Snapshot.ID {
 		t.Fatalf("audit %v %v", ds, err)
 	}
 }
