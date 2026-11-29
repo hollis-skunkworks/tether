@@ -255,7 +255,9 @@ unavailable. No events are appended to completed chat runs.
 Normal decisions preserve the actual conversation and run IDs. In shim recovery,
 `agent/chat v0.3.1` assigns its published run ID after the host tap, without exposing it
 back to the runner. These decisions use `correlation: "recovered"`, `run_id: null` and
-`source_run_id`; join by session/conversation/message, never by source run alone.
+`source_run_id`. A recovered attachment needs a unique session/conversation/message match
+with compatible observation time; if several runs share that ID, show it in the Pipeline
+log rather than attaching it to an arbitrary message. Never join by source run alone.
 ACP can reuse synthetic message IDs across runs. Conflicting recovered provenance emits
 a `tainted` gap instead of overwriting or mis-deduplicating a decision. Replay uses the
 known run ID as well; an ambiguous recovered lookup is not replayable.
