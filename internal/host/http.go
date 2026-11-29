@@ -24,6 +24,8 @@ import (
 //	POST   /sessions/{id}/reset            body {attachment}: fresh session from the continuity files
 //	DELETE /sessions/{id}                  stop and archive
 //	GET    /sessions/{id}/logs?lines=200   agent stderr tail
+//	GET    /agencies                       the Agency > Division > Cell structure (org.go)
+//	POST|PATCH|DELETE /agencies, /divisions, /cells   change it (org.go)
 //	*      /chat/v1/...                    libs/agent/chat wire; the agent name is the session id
 //
 // When token is non-empty every route but /health needs "Authorization: Bearer <token>".
@@ -38,7 +40,7 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version})
 	})
 	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
-		v, err := h.Seats()
+		v, err := h.seatsWithKind()
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -111,6 +113,7 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		writeJSON(w, 202, result)
 	})
 	h.messageRoutes(mux)
+	h.orgRoutes(mux)
 	mux.HandleFunc("PATCH /seats/{seat}", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			DisplayName *string `json:"display_name"`
