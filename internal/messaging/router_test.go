@@ -15,10 +15,80 @@ import (
 	"time"
 )
 
+// fakeDir is the host as the router sees it. By default each seat has one open, assigned session
+// "<seat>.1". set overrides a seat's state for all its sessions (idle, busy, no_session); live
+// gives a seat other sessions, and sess sets one session's Target answer (idle, busy or a held
+// reason such as session_unassigned).
 type fakeDir struct {
 	mu    sync.Mutex
 	seats map[string]SeatInfo
 	over  map[string]string
+	live  map[string][]string // seat -> open sessions (default: <seat>.1)
+	sess  map[string]string   // session -> Target answer
+}
+
+func (d *fakeDir) liveLocked(seat string) []string {
+	if d.over[seat] == StateNoSession {
+		return nil
+	}
+	if l, ok := d.live[seat]; ok {
+		return l
+	}
+	return []string{seat + ".1"}
+}
+
+func (d *fakeDir) Target(seat, session string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	found := false
+	for _, s := range d.liveLocked(seat) {
+		found = found || s == session
+	}
+	if st := d.sess[session]; st != "" && (found || st == ReasonSessionClosed) {
+		return st
+	}
+	if !found {
+		return ReasonUnknownSession
+	}
+	if d.over[seat] == StateBusy {
+		return TargetBusy
+	}
+	return TargetIdle
+}
+
+func (d *fakeDir) Resolve(seat string) (string, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := d.liveLocked(seat)
+	switch {
+	case len(l) == 0:
+		return "", ReasonNoOpenSession
+	case len(l) > 1:
+		return "", ReasonAmbiguous
+	case d.sess[l[0]] == ReasonUnassigned:
+		return "", ReasonUnassigned
+	}
+	return l[0], ""
+}
+
+// sessions gives a seat its open sessions.
+func (d *fakeDir) sessions(seat string, ids ...string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.live == nil {
+		d.live = map[string][]string{}
+	}
+	d.live[seat] = ids
+}
+
+// setSession sets one session's Target answer ("" clears it).
+func (d *fakeDir) setSession(id, st string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sess == nil {
+		d.sess = map[string]string{}
+	}
+	d.sess[id] = st
 }
 
 func (d *fakeDir) Seat(a string) (SeatInfo, bool) {
@@ -35,16 +105,6 @@ func (d *fakeDir) Seats() []SeatInfo {
 		out = append(out, s)
 	}
 	return out
-}
-
-// State is what the host would report: idle unless a test says otherwise.
-func (d *fakeDir) State(a string) string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if st := d.over[a]; st != "" {
-		return st
-	}
-	return StateIdle
 }
 
 func (d *fakeDir) set(a, st string) {
@@ -64,6 +124,7 @@ type fakeDel struct {
 	batches []Batch
 	seen    map[string]bool // idempotency keys that landed
 	run     int
+	reason  string // Outcome.Reason for a result other than delivered
 }
 
 func (d *fakeDel) Deliver(_ context.Context, b Batch) (Outcome, error) {
@@ -77,11 +138,11 @@ func (d *fakeDel) Deliver(_ context.Context, b Batch) (Outcome, error) {
 	if d.err != nil {
 		return Outcome{}, d.err
 	}
-	if res != OutDelivered {
-		return Outcome{Result: res}, nil
-	}
-	if d.seen[b.ID] { // a retry of a landed batch is a no-op, as the host's client_request_id makes it
+	if d.seen[b.ID] { // a retry of a landed batch is a no-op, as the host's batch key makes it (checked first)
 		return Outcome{Result: OutDelivered, RunID: "dup"}, nil
+	}
+	if res != OutDelivered {
+		return Outcome{Result: res, Reason: d.reason}, nil
 	}
 	d.seen[b.ID] = true
 	d.run++

@@ -169,6 +169,7 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 		m.Batch, m.PeerID = "", res.ID
 	default: // delivered, queued or held at the peer: it is the peer's now
 		m.Status, m.Reason, m.PeerID, m.Batch, m.LastError, m.Errors = res.Status, res.Reason, res.ID, "", "", 0
+		m.ToSession, m.Detail = res.Session, res.Detail // the peer's session, as it reported it (for the record)
 		if m.PeerID == "" {
 			m.PeerID = "?"
 		}
