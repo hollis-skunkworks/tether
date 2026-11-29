@@ -46,7 +46,14 @@ func main() {
 	stallAfter := flag.Duration("stall-after", 2*time.Minute, "silence before reporting a stalled run")
 	stallCancel := flag.Duration("stall-cancel-after", 0, "silence before cancellation; 0 disables")
 	stallRestart := flag.Duration("stall-restart-after", 0, "grace after stall cancellation before restarting an unresponsive agent; 0 disables")
+	instance := flag.String("instance", "", "this host's instance name for seat messaging between hosts (seat@instance); empty: federation off. Peers are read from <root>/data/peers.json")
+	peerAddr := flag.String("peer-addr", "", "listen address for the peer-only routes (e.g. a tailnet IP:port); needs -instance. Empty: no peer listener")
 	flag.Parse()
+	if *peerAddr != "" && *instance == "" {
+		log0 := slog.New(slog.NewTextHandler(os.Stderr, nil))
+		log0.Error("seat-host", "err", "-peer-addr needs -instance")
+		os.Exit(2)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	var shimCmd, launcher []string
@@ -64,13 +71,13 @@ func main() {
 			}
 		}
 	}
-	if err := run(log, *addr, *bootRoot, *root, *claude, more, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent, host.Config{LogMaxBytes: *logMax, LogBackups: *logBackups, TelemetryCompressAfter: *telemetryAge, StallAfter: *stallAfter, StallCancelAfter: *stallCancel, StallRestartAfter: *stallRestart}); err != nil {
+	if err := run(log, *addr, *bootRoot, *root, *claude, more, *tokenFile, *surfaceMCP, *surfaceName, shimCmd, launcher, *maxConcurrent, host.Config{LogMaxBytes: *logMax, LogBackups: *logBackups, TelemetryCompressAfter: *telemetryAge, StallAfter: *stallAfter, StallCancelAfter: *stallCancel, StallRestartAfter: *stallRestart, Instance: *instance}, *peerAddr); err != nil {
 		log.Error("seat-host", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlags, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int, reliability host.Config) error {
+func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlags, tokenFile, surfaceMCP, surfaceName string, shimCmd, launcher []string, maxConcurrent int, reliability host.Config, peerAddr string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -85,7 +92,8 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 		SurfaceMCP: surfaceMCP, SurfaceName: surfaceName, SelfURL: "http://" + addr,
 		Shim: shimCmd, ShimLauncher: launcher, MaxConcurrent: maxConcurrent,
 		LogMaxBytes: reliability.LogMaxBytes, LogBackups: reliability.LogBackups, TelemetryCompressAfter: reliability.TelemetryCompressAfter,
-		StallAfter: reliability.StallAfter, StallCancelAfter: reliability.StallCancelAfter, StallRestartAfter: reliability.StallRestartAfter})
+		StallAfter: reliability.StallAfter, StallCancelAfter: reliability.StallCancelAfter, StallRestartAfter: reliability.StallRestartAfter,
+		Instance: reliability.Instance})
 	if err != nil {
 		return err
 	}
@@ -120,8 +128,21 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 	}
 	srv := &http.Server{Handler: h.Handler(ch, token), ReadHeaderTimeout: 10 * time.Second}
 	log.Info("seat-host listening", "addr", ln.Addr().String(), "boot_root", bootRoot, "root", root, "version", host.Version, "auth", token != "")
-	failed := make(chan error, 1)
+	failed := make(chan error, 2)
 	go func() { failed <- srv.Serve(ln) }()
+	// The peer listener serves only the peer routes, with the peers' own tokens; the owner's
+	// routes and token stay on -addr.
+	var peerSrv *http.Server
+	if peerAddr != "" {
+		pln, err := net.Listen("tcp", peerAddr)
+		if err != nil {
+			_ = srv.Close()
+			return err
+		}
+		peerSrv = &http.Server{Handler: h.PeerHandler(), ReadHeaderTimeout: 10 * time.Second}
+		log.Info("seat-host peer listener", "addr", pln.Addr().String(), "instance", reliability.Instance, "peers", h.Federation().Instances())
+		go func() { failed <- peerSrv.Serve(pln) }()
+	}
 	select {
 	case err := <-failed:
 		return err
@@ -132,6 +153,9 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 	h.BeginShutdown() // agents under shims keep running; their turns are picked up after
 	_ = svc.Close(shut)
 	_ = srv.Close()
+	if peerSrv != nil {
+		_ = peerSrv.Close()
+	}
 	h.Shutdown()
 	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		return err

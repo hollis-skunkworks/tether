@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Seat messaging between seat hosts (experimental POC): `send_to_seat` to `seat@instance`, with
+  `-instance`, a peer-only listener `-peer-addr` (`GET /peer/seats`, `POST /peer/messages`) and a static,
+  mutual peer list in `<root>/data/peers.json` with one token file per direction. Same statuses as local
+  sends; new refusal reasons `unknown_peer`, `peer_not_allowed`, `peer_unreachable`, `peer_rejected`.
+  Idempotent retries across hosts, hop limit and `reply_to` across hosts, peers' seats in `list_seats`.
+  Without `-instance` nothing changes. New package `internal/federation`.
+
 ## v0.1.0 — 2026-11-29
 
 First tagged seat-host release, including the existing ACP seat lifecycle, shim recovery,

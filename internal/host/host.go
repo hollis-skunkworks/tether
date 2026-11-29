@@ -21,6 +21,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
+	"github.com/hollis-skunkworks/seat-host/internal/federation"
 	"github.com/hollis-skunkworks/seat-host/internal/messaging"
 	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
@@ -72,6 +73,9 @@ type Config struct {
 	StallAfter        time.Duration
 	StallCancelAfter  time.Duration
 	StallRestartAfter time.Duration
+	// Instance is this host's name to other seat hosts (seat@instance). Empty: federation off,
+	// and an address with '@' is just an unknown seat. Peers are read from Root/data/peers.json.
+	Instance string
 }
 
 // Host owns the sessions.
@@ -85,6 +89,7 @@ type Host struct {
 	grants   *grantStore
 	pipeline *pipeline.Processor
 	msg      *messaging.Router
+	fed      *federation.Peers // nil: federation off
 
 	mu         sync.Mutex
 	sessions   map[string]*session

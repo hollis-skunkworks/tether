@@ -68,6 +68,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `<root>/data/sessions.json` | session records |
 | `<root>/data/messages.json` | the durable seat-to-seat message log (`internal/messaging`) |
 | `<root>/data/messaging.json` | optional guard settings (see Seat messaging); absent means defaults |
+| `<root>/data/peers.json` | peer seat hosts, read at start when `-instance` is set (see Seat messaging between hosts) |
 | `<root>/data/chat.db` | agent/chat log and control (SQLite) |
 | `<root>/data/pipeline.db` | shadow decisions, feedback, cached policy and allowlist denials (SQLite) |
 | `<root>/telemetry/` | run records |
@@ -224,6 +225,96 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   its tool list may need a restart to see the new tools.
 - **Liftable.** `internal/messaging` imports nothing from `internal/host`; the host supplies a
   `Directory` and a `Deliverer`. Addresses are opaque strings (seat ids today).
+
+## Seat messaging between hosts (seat@instance)
+
+Experimental (POC). A seat on one seat host messages a seat on another as `seat@instance`, for
+example `send_to_seat {to: "assistant@aeryn", …}`. The part after `@` is the other host's
+**instance name** (its `-instance`), not its machine name. A bare seat id still means this host,
+and `seat@<own instance>` is the same local seat. Hosts trust each other only both ways: A sends to
+B only if A lists B, and B accepts only if B lists A, each with its own token.
+
+**Flags.**
+
+- `-instance <name>`: this host's instance name (letters, digits, `.`, `_`, `-`). Unset means
+  federation is off and messaging behaves exactly as before (an address with `@` is an unknown seat).
+- `-peer-addr <ip:port>`: a second listener, for example on the tailnet address, that serves **only**
+  `GET /peer/seats` and `POST /peer/messages`, authenticated by the peers' tokens. The owner API stays
+  on `-addr` with `-token-file`; the owner listener has no peer route and the peer listener no owner
+  route (not even `/health`). Needs `-instance`. Without it the host can send to its peers but
+  cannot receive from them.
+
+**`<root>/data/peers.json`**, read at start (restart to change it; no discovery):
+
+```json
+{"peers": [
+  {"instance": "basalisk", "url": "http://100.64.0.2:8791",
+   "send_token_file": "/srv/data/agent-system/secrets/peer-aeryn-to-basalisk",
+   "accept_token_file": "/srv/data/agent-system/secrets/peer-basalisk-to-aeryn"}
+]}
+```
+
+`url` is the peer's `-peer-addr` listener. `send_token_file` holds the token this host presents to
+the peer; `accept_token_file` the token the peer must present here. Relative paths are relative to
+`<root>/data`. Each peer needs its own accept token. A missing file is no peers. Tokens are read
+from files, compared in constant time and never logged or echoed.
+
+**Example: two instances.** `aeryn` on 100.64.0.1 and `basalisk` on 100.64.0.2, one token per direction:
+
+```sh
+# on both hosts, the same two token files (each a random secret)
+openssl rand -hex 32 > /srv/data/agent-system/secrets/peer-aeryn-to-basalisk
+openssl rand -hex 32 > /srv/data/agent-system/secrets/peer-basalisk-to-aeryn
+
+# aeryn: <root>/data/peers.json lists basalisk (send aeryn-to-basalisk, accept basalisk-to-aeryn)
+seat-host -addr 127.0.0.1:8790 -instance aeryn -peer-addr 100.64.0.1:8791 …
+# basalisk: <root>/data/peers.json lists aeryn (send basalisk-to-aeryn, accept aeryn-to-basalisk)
+seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
+```
+
+```json
+{"peers": [{"instance": "aeryn", "url": "http://100.64.0.1:8791",
+  "send_token_file": "/srv/data/agent-system/secrets/peer-basalisk-to-aeryn",
+  "accept_token_file": "/srv/data/agent-system/secrets/peer-aeryn-to-basalisk"}]}
+```
+
+(that is basalisk's file; aeryn's is the mirror image shown above).
+
+**Behaviour.**
+
+- **Sending.** `send_to_seat` to `x@peer` answers like a local send: `delivered`, `queued`, `held`, or
+  `refused` with a reason. The sender's guards run first (content, size, rate, hop, `reply_to`), then
+  the message is posted to the peer, whose own router and guards decide; the sender mirrors that
+  answer. New reasons: `unknown_peer` (not in this host's `peers.json`), `peer_not_allowed` (the
+  peer refused this host's token: it does not list this host, or the token is wrong),
+  `peer_unreachable` (`max_attempts` connection failures in a row; nothing reached the peer) and
+  `peer_rejected` (the peer answered the request as malformed).
+- **Handed off.** Once the peer has the message (`delivered`, `queued` or `held` there) the sender's
+  log keeps that status and the peer's message id (`peer_id`) and stops tracking it: later
+  delivery on the peer shows in the peer's `GET /messages`, not the sender's.
+- **Unreachable peer.** The message waits as `queued` and is retried every `retry_millis` with the
+  same idempotency key (the batch id). After `max_attempts` failures it is `refused
+  peer_unreachable` if no attempt can have reached the peer, otherwise `unknown` (like a local
+  delivery error). A slow or unreachable peer does not hold up local delivery.
+- **Exactly once across hosts.** The receiver remembers each sender's key: a retry (a lost answer,
+  a restart) is answered with that message's status on the receiver and is not delivered again.
+- **Receiving.** The sender's instance is the one whose token authenticated the request; the body
+  cannot name it (a `from` with `@` is refused). The message is logged as from `seat@instance` and
+  framed as `[Message from <name> (seat <seat>@<instance>, <id>) …]`. It goes through this host's
+  router and guards like a local one (size, rate per remote sender, bare acknowledgements, hop).
+  A message for a third host is refused (`unknown_seat`): there is no relay.
+- **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of
+  the carried and its own count, so a two-host ping-pong stops at `hop_limit`.
+- **reply_to across hosts.** A received message keeps the sender's id (`origin`). Replying to it
+  sends that id as `reply_to`, so it resolves in the original sender's log.
+- **list_seats** adds each peer's seats as `seat@instance`, fetched with `GET /peer/seats` and cached
+  for 30 s. When a peer does not answer, its last known seats show `session_open: false,
+  offline: true`. Local rows are unchanged.
+- **Owner log.** `GET /messages` shows cross-host messages with qualified addresses (`to: "b@beta"`,
+  `from: "a@alpha"`); `?seat=a@alpha` filters by one.
+- **Not in this version.** Discovery, relay, attachments, URNs or Registry records, UI changes.
+  `internal/messaging` knows only a `Remote` interface (its instance, its peers, forward one
+  message); the HTTP transport, peer list and peer routes are in `internal/federation`.
 
 ## Shadow message pipeline
 

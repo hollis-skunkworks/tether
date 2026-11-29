@@ -1,0 +1,544 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+
+	"github.com/hollis-skunkworks/seat-host/internal/federation"
+	"github.com/hollis-skunkworks/seat-host/internal/messaging"
+)
+
+// peerListener is a host's -peer-addr listener on a fixed loopback port, so it can go down
+// (connection refused) and come back on the same address. Its handler is set once the host exists.
+type peerListener struct {
+	t    *testing.T
+	addr string
+	h    atomic.Value // http.Handler
+	mu   sync.Mutex
+	srv  *http.Server
+}
+
+func newPeerListener(t *testing.T) *peerListener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peerListener{t: t, addr: ln.Addr().String()}
+	p.serve(ln)
+	t.Cleanup(p.down)
+	return p
+}
+
+func (p *peerListener) url() string { return "http://" + p.addr }
+
+func (p *peerListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h, _ := p.h.Load().(http.Handler)
+	if h == nil {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+func (p *peerListener) serve(ln net.Listener) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.srv = &http.Server{Handler: p}
+	go func() { _ = p.srv.Serve(ln) }()
+}
+
+func (p *peerListener) down() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.srv != nil {
+		_ = p.srv.Close()
+		p.srv = nil
+	}
+}
+
+func (p *peerListener) up() {
+	p.t.Helper()
+	var ln net.Listener
+	var err error
+	for i := 0; i < 50; i++ {
+		if ln, err = net.Listen("tcp", p.addr); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.serve(ln)
+}
+
+type fedNode struct {
+	*msgEnv
+	name string
+	pl   *peerListener
+}
+
+// fedRoot is a data root with peers.json (when peers is not nil) and fast retries.
+func fedRoot(t *testing.T, peers []federation.PeerConfig) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "data", "messaging.json"), []byte(`{"retry_millis":150,"tick_millis":50}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if peers != nil {
+		b, _ := json.Marshal(federation.File{Peers: peers})
+		if err := os.WriteFile(filepath.Join(root, "data", "peers.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func writeToken(t *testing.T, dir, name, tok string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(tok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func startFed(t *testing.T, name string, pl *peerListener, root string) *fedNode {
+	t.Helper()
+	e := newMsgEnvAs(t, "", root, true, nil, name)
+	if h := e.h.PeerHandler(); h != nil {
+		pl.h.Store(h)
+	}
+	return &fedNode{msgEnv: e, name: name, pl: pl}
+}
+
+const (
+	tokAlphaToBeta = "alpha-presents-this-to-beta-0123456789"
+	tokBetaToAlpha = "beta-presents-this-to-alpha-9876543210"
+)
+
+// fedPair is two hosts, alpha and beta, that list each other.
+func fedPair(t *testing.T) (alpha, beta *fedNode) {
+	t.Helper()
+	sec := t.TempDir()
+	a2b, b2a := writeToken(t, sec, "a2b", tokAlphaToBeta), writeToken(t, sec, "b2a", tokBetaToAlpha)
+	pa, pb := newPeerListener(t), newPeerListener(t)
+	ra := fedRoot(t, []federation.PeerConfig{{Instance: "beta", URL: pb.url(), SendTokenFile: a2b, AcceptTokenFile: b2a}})
+	rb := fedRoot(t, []federation.PeerConfig{{Instance: "alpha", URL: pa.url(), SendTokenFile: b2a, AcceptTokenFile: a2b}})
+	return startFed(t, "alpha", pa, ra), startFed(t, "beta", pb, rb)
+}
+
+// get calls the owner API.
+func (e *msgEnv) get(path string) (int, map[string]any) {
+	e.t.Helper()
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Authorization", "Bearer host-token")
+	w := httptest.NewRecorder()
+	e.handler.ServeHTTP(w, r)
+	var v map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &v)
+	return w.Code, v
+}
+
+func (e *msgEnv) listSeats(sessionID string) []map[string]any {
+	e.t.Helper()
+	v := e.rpc(sessionID, "tools/call", toolListSeats, map[string]any{})
+	res, _ := v["result"].(map[string]any)
+	sc, _ := res["structuredContent"].(map[string]any)
+	raw, _ := json.Marshal(sc["seats"])
+	var rows []map[string]any
+	_ = json.Unmarshal(raw, &rows)
+	return rows
+}
+
+// peerCall is a raw request to a peer listener.
+func peerCall(t *testing.T, method, url, token, body string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(method, url, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestFederationOffIsUnchanged(t *testing.T) {
+	e := newMsgEnv(t, "", "", true)
+	a := e.warm("a")
+	if e.h.PeerHandler() != nil || e.h.Federation() != nil {
+		t.Fatal("federation is on without -instance")
+	}
+	if got := e.send(a.ID, "b@beta", "hello over there", nil); reason(got) != "unknown_seat" {
+		t.Fatalf("%v", got)
+	}
+	for _, row := range e.listSeats(a.ID) {
+		if strings.Contains(row["id"].(string), "@") || row["offline"] != nil {
+			t.Fatalf("%v", row)
+		}
+	}
+	if code, _ := e.get("/peer/seats"); code != 404 {
+		t.Fatalf("peer route on the owner listener: %d", code)
+	}
+	defs := localToolDefs(false)
+	props := defs[1]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	if props["to"].(map[string]any)["description"] != "seat id (see list_seats)" || strings.Contains(defs[0]["description"].(string), "@") {
+		t.Fatalf("tool definitions changed with federation off: %v", defs)
+	}
+}
+
+func TestFederationAcrossHosts(t *testing.T) {
+	alpha, beta := fedPair(t)
+	a, b := alpha.warm("a"), beta.warm("b")
+
+	// delivered
+	got := alpha.send(a.ID, "b@beta", "the schema moved to v2; update your fixtures", nil)
+	if status(got) != "delivered" {
+		t.Fatalf("%v", got)
+	}
+	in := beta.h.Messages().List(messaging.Filter{})
+	if len(in) != 1 || in[0].From != "a@alpha" || in[0].To != "b" || in[0].Origin != got["id"] {
+		t.Fatalf("receiver log: %+v", in)
+	}
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 1 })
+	pt := beta.peerTurns(b)[0]
+	if !strings.HasPrefix(pt.Text, "[Message from a (seat a@alpha, "+in[0].ID+"). ") || pt.Meta["from"] != "a@alpha" {
+		t.Fatalf("turn: %q %v", pt.Text, pt.Meta)
+	}
+	// The owners' logs show the qualified addresses.
+	_, v := alpha.get("/messages")
+	out := v["messages"].([]any)[0].(map[string]any)
+	if out["to"] != "b@beta" || out["from"] != "a" || out["peer_id"] != in[0].ID || out["status"] != "delivered" {
+		t.Fatalf("sender's owner log: %v", out)
+	}
+	if _, v := beta.get("/messages?seat=a@alpha"); len(v["messages"].([]any)) != 1 {
+		t.Fatalf("receiver's owner log: %v", v)
+	}
+
+	// queued: b is busy on beta; beta delivers it when b is free
+	if _, err := beta.svc.Submit(context.Background(), b.ConversationID, chat.Turn{Text: "slow work"}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return beta.h.session(b.ID).status().ActiveRun != "" })
+	if got := alpha.send(a.ID, "b@beta", "while you are busy: CI is red", nil); status(got) != "queued" {
+		t.Fatalf("%v", got)
+	}
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 2 })
+
+	// held: a concurrent seat with no session on beta
+	if got := alpha.send(a.ID, "c@beta", "when you open: the key rotated", nil); status(got) != "held" {
+		t.Fatalf("%v", got)
+	}
+	// refused, by the receiver's guards and by the sender's
+	if got := alpha.send(a.ID, "nobody@beta", "is anyone there", nil); status(got) != "refused" || reason(got) != "unknown_seat" {
+		t.Fatalf("%v", got)
+	}
+	if got := alpha.send(a.ID, "b@beta", "ok thanks", nil); reason(got) != "no_content" {
+		t.Fatalf("%v", got)
+	}
+	// unknown peer; and seat@<own instance> is the local seat
+	if got := alpha.send(a.ID, "b@gamma", "who is gamma", nil); status(got) != "refused" || reason(got) != "unknown_peer" {
+		t.Fatalf("%v", got)
+	}
+	if got := alpha.send(a.ID, "a@alpha", "note to self", nil); reason(got) != "self" {
+		t.Fatalf("%v", got)
+	}
+	// Handed-off messages stay as the peer answered; nothing is delivered twice.
+	time.Sleep(500 * time.Millisecond)
+	if n := len(beta.peerTurns(b)); n != 2 {
+		t.Fatalf("turns=%d", n)
+	}
+}
+
+func TestFederationOneSidedConfigIsRefusedBothWays(t *testing.T) {
+	sec := t.TempDir()
+	a2b, b2a := writeToken(t, sec, "a2b", tokAlphaToBeta), writeToken(t, sec, "b2a", tokBetaToAlpha)
+	pa, pb := newPeerListener(t), newPeerListener(t)
+	// alpha lists beta; beta lists nobody.
+	alpha := startFed(t, "alpha", pa, fedRoot(t, []federation.PeerConfig{{Instance: "beta", URL: pb.url(), SendTokenFile: a2b, AcceptTokenFile: b2a}}))
+	beta := startFed(t, "beta", pb, fedRoot(t, nil))
+	a, b := alpha.warm("a"), beta.warm("b")
+	if got := alpha.send(a.ID, "b@beta", "beta does not list alpha", nil); status(got) != "refused" || reason(got) != "peer_not_allowed" {
+		t.Fatalf("listed side: %v", got)
+	}
+	if got := beta.send(b.ID, "a@alpha", "beta does not list alpha either", nil); status(got) != "refused" || reason(got) != "unknown_peer" {
+		t.Fatalf("unlisting side: %v", got)
+	}
+	if n := len(beta.h.Messages().List(messaging.Filter{Seat: "a@alpha"})); n != 1 { // only beta's own refused send
+		t.Fatalf("beta logged %d", n)
+	}
+	if len(alpha.peerTurns(a)) != 0 || len(beta.peerTurns(b)) != 0 {
+		t.Fatal("a one-sided message was delivered")
+	}
+}
+
+func TestFederationBadToken(t *testing.T) {
+	sec := t.TempDir()
+	wrong := writeToken(t, sec, "wrong", "not-the-token-beta-expects")
+	b2a := writeToken(t, sec, "b2a", tokBetaToAlpha)
+	a2b := writeToken(t, sec, "a2b", tokAlphaToBeta)
+	pa, pb := newPeerListener(t), newPeerListener(t)
+	alpha := startFed(t, "alpha", pa, fedRoot(t, []federation.PeerConfig{{Instance: "beta", URL: pb.url(), SendTokenFile: wrong, AcceptTokenFile: b2a}}))
+	beta := startFed(t, "beta", pb, fedRoot(t, []federation.PeerConfig{{Instance: "alpha", URL: pa.url(), SendTokenFile: b2a, AcceptTokenFile: a2b}}))
+	a, b := alpha.warm("a"), beta.warm("b")
+	if got := alpha.send(a.ID, "b@beta", "with the wrong token", nil); reason(got) != "peer_not_allowed" {
+		t.Fatalf("%v", got)
+	}
+	// Missing, wrong or the owner's token: 401, and no token is echoed anywhere.
+	for _, tok := range []string{"", "not-the-token-beta-expects", "host-token", tokBetaToAlpha} {
+		code, body := peerCall(t, "POST", pb.url()+"/peer/messages", tok, `{"key":"k","from":"a","to":"b","text":"hi there"}`)
+		if code != 401 || (tok != "" && strings.Contains(body, tok)) {
+			t.Fatalf("token %q: %d %s", tok, code, body)
+		}
+	}
+	for _, e := range []*fedNode{alpha, beta} {
+		_, v := e.get("/messages")
+		raw, _ := json.Marshal(v)
+		for _, tok := range []string{tokAlphaToBeta, tokBetaToAlpha, "not-the-token-beta-expects"} {
+			if bytes.Contains(raw, []byte(tok)) {
+				t.Fatalf("%s's log holds a token", e.name)
+			}
+		}
+	}
+	if len(beta.peerTurns(b)) != 0 {
+		t.Fatal("delivered with a bad token")
+	}
+}
+
+func TestFederationPeerDownThenUpDeliversOnce(t *testing.T) {
+	alpha, beta := fedPair(t)
+	a, b := alpha.warm("a"), beta.warm("b")
+	beta.pl.down()
+	got := alpha.send(a.ID, "b@beta", "sent while beta is down", nil)
+	if status(got) != "queued" {
+		t.Fatalf("%v", got)
+	}
+	m := alpha.h.Messages().List(messaging.Filter{})[0]
+	if m.Errors == 0 || !strings.Contains(m.LastError, "peer unreachable") || strings.Contains(m.LastError, tokAlphaToBeta) {
+		t.Fatalf("%+v", m)
+	}
+	time.Sleep(400 * time.Millisecond) // a few failed retries
+	beta.pl.up()
+	eventually(t, func() bool {
+		ms := alpha.h.Messages().List(messaging.Filter{})
+		return ms[0].Status == "delivered" && ms[0].PeerID != ""
+	})
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 1 })
+
+	// The peer took a message but its answer was lost: the retry carries the same key and
+	// beta answers it with the first result instead of delivering again.
+	var lost atomic.Int32
+	inner := beta.h.PeerHandler()
+	beta.pl.h.Store(http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/peer/messages" && lost.Add(1) == 1 {
+			inner.ServeHTTP(httptest.NewRecorder(), r) // handled, answer dropped
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})))
+	e1 := beta.h.session(b.ID)
+	eventually(t, func() bool { return e1.status().ActiveRun == "" })
+	got = alpha.send(a.ID, "b@beta", "the answer to this one is lost", nil)
+	if status(got) != "queued" {
+		t.Fatalf("%v", got)
+	}
+	eventually(t, func() bool {
+		ms := alpha.h.Messages().List(messaging.Filter{})
+		return ms[1].Status == "delivered"
+	})
+	time.Sleep(500 * time.Millisecond)
+	if n := len(beta.peerTurns(b)); n != 2 {
+		t.Fatalf("turns=%d", n)
+	}
+	if n := len(beta.h.Messages().List(messaging.Filter{})); n != 2 || lost.Load() < 2 {
+		t.Fatalf("receiver log %d, posts %d", n, lost.Load())
+	}
+}
+
+func TestFederationHopLimitPingPong(t *testing.T) { // alpha.a > b@beta > a@alpha > b@beta > refused
+	alpha, beta := fedPair(t)
+	a, b := alpha.warm("a"), beta.warm("b")
+	if got := alpha.send(a.ID, "b@beta", "start the chain #slow#", nil); status(got) != "delivered" {
+		t.Fatalf("1: %v", got)
+	}
+	eventually(t, func() bool { return beta.h.session(b.ID).status().ActiveRun != "" })
+	if got := beta.send(b.ID, "a@alpha", "second hop #slow#", nil); status(got) != "delivered" {
+		t.Fatalf("2: %v", got)
+	}
+	eventually(t, func() bool { return alpha.h.session(a.ID).status().ActiveRun != "" })
+	if got := alpha.send(a.ID, "b@beta", "third hop #slow#", nil); status(got) == "refused" {
+		t.Fatalf("3: %v", got)
+	}
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 2 })
+	eventually(t, func() bool { return beta.h.session(b.ID).status().ActiveRun != "" })
+	got := beta.send(b.ID, "a@alpha", "fourth hop", nil)
+	if status(got) != "refused" || reason(got) != "hop_limit" {
+		t.Fatalf("4: %v", got)
+	}
+	hops := []int{}
+	for _, m := range beta.h.Messages().List(messaging.Filter{}) {
+		hops = append(hops, m.Hop)
+	}
+	if len(hops) != 4 || hops[0] != 0 || hops[1] != 1 || hops[2] != 2 || hops[3] != 3 {
+		t.Fatalf("beta's hops: %v", hops)
+	}
+}
+
+func TestFederationReplyTo(t *testing.T) {
+	alpha, beta := fedPair(t)
+	a, b := alpha.warm("a"), beta.warm("b")
+	q := alpha.send(a.ID, "b@beta", "which schema version is live", nil)
+	if status(q) != "delivered" {
+		t.Fatalf("%v", q)
+	}
+	inID := beta.h.Messages().List(messaging.Filter{})[0].ID
+	beta.idle(b.ID)
+	if got := beta.send(b.ID, "a@alpha", "v2 is live since this morning", map[string]any{"reply_to": inID}); status(got) != "delivered" {
+		t.Fatalf("%v", got)
+	}
+	eventually(t, func() bool { return len(alpha.peerTurns(a)) == 1 })
+	if txt := alpha.peerTurns(a)[0].Text; !strings.HasPrefix(txt, "[Message from b (seat b@beta, ") || !strings.Contains(txt, ", reply to "+q["id"].(string)+")") {
+		t.Fatalf("%q", txt)
+	}
+	ms := alpha.h.Messages().List(messaging.Filter{})
+	if ms[1].From != "b@beta" || ms[1].ReplyTo != q["id"] {
+		t.Fatalf("%+v", ms[1])
+	}
+	// A reply_to the sender cannot answer is refused where it is sent.
+	if got := beta.send(b.ID, "a@alpha", "a reply to nothing", map[string]any{"reply_to": q["id"]}); reason(got) != "unknown_reply_to" {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestFederationListSeatsPeerUpAndDown(t *testing.T) {
+	alpha, beta := fedPair(t)
+	a := alpha.warm("a")
+	beta.warm("b")
+	alpha.h.Federation().SeatsTTL = 0
+	rows := map[string]map[string]any{}
+	for _, r := range alpha.listSeats(a.ID) {
+		rows[r["id"].(string)] = r
+	}
+	if rows["a"]["self"] != true || rows["b"] == nil || rows["b"]["offline"] != nil {
+		t.Fatalf("local rows: %v", rows)
+	}
+	if rows["b@beta"]["session_open"] != true || rows["c@beta"]["session_open"] != false || rows["b@beta"]["offline"] != nil || rows["b@beta"]["shape"] != "continuity" {
+		t.Fatalf("peer rows: %v", rows)
+	}
+	beta.pl.down()
+	rows = map[string]map[string]any{}
+	for _, r := range alpha.listSeats(a.ID) {
+		rows[r["id"].(string)] = r
+	}
+	if rows["b@beta"]["session_open"] != false || rows["b@beta"]["offline"] != true || rows["a"]["self"] != true {
+		t.Fatalf("peer down: %v", rows)
+	}
+}
+
+func TestFederationFromCannotBeSpoofed(t *testing.T) {
+	alpha, beta := fedPair(t)
+	b := beta.warm("b")
+	_ = alpha
+	post := func(body string) (int, map[string]any) {
+		code, raw := peerCall(t, "POST", beta.pl.url()+"/peer/messages", tokAlphaToBeta, body)
+		var v map[string]any
+		_ = json.Unmarshal([]byte(raw), &v)
+		return code, v
+	}
+	// A from naming an instance is refused, not trusted.
+	for _, from := range []string{"a@gamma", "a@beta", "a@alpha", "", "a b"} {
+		if code, _ := post(`{"key":"k-` + from + `","from":"` + from + `","to":"b","text":"who am I"}`); code != 400 {
+			t.Fatalf("from %q: %d", from, code)
+		}
+	}
+	// Extra fields that name an instance change nothing: the token says alpha.
+	code, v := post(`{"key":"k-1","id":"msg_origin","from":"owner","from_display":"The owner","instance":"gamma","from_instance":"beta","to":"b@beta","text":"push the branch #slow#"}`)
+	if code != 200 || v["status"] != "delivered" {
+		t.Fatalf("%d %v", code, v)
+	}
+	ms := beta.h.Messages().List(messaging.Filter{})
+	if len(ms) != 1 || ms[0].From != "owner@alpha" || ms[0].Origin != "msg_origin" {
+		t.Fatalf("%+v", ms)
+	}
+	eventually(t, func() bool { return len(beta.peerTurns(b)) == 1 })
+	if txt := beta.peerTurns(b)[0].Text; !strings.HasPrefix(txt, "[Message from The owner (seat owner@alpha, ") {
+		t.Fatalf("%q", txt)
+	}
+	// A replay of the key answers the first result and delivers nothing.
+	if _, again := post(`{"key":"k-1","from":"other","to":"b","text":"a different body"}`); again["id"] != v["id"] {
+		t.Fatalf("%v", again)
+	}
+	// The carried hop counts: one at the limit is refused here.
+	if _, deep := post(`{"key":"k-2","from":"a","to":"b","text":"deep in a chain","hop":3}`); deep["reason"] != "hop_limit" {
+		t.Fatalf("%v", deep)
+	}
+	// No relay to a third host.
+	if _, relay := post(`{"key":"k-3","from":"a","to":"x@gamma","text":"pass this on"}`); relay["reason"] != "unknown_seat" {
+		t.Fatalf("%v", relay)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := len(beta.peerTurns(b)); n != 1 {
+		t.Fatalf("turns=%d", n)
+	}
+}
+
+func TestFederationListenersAreSeparate(t *testing.T) {
+	alpha, _ := fedPair(t)
+	// The peer listener serves only peer routes, whatever the token.
+	for _, path := range []string{"/seats", "/messages", "/health", "/sessions/x", "/chat/v1/agents", "/grants", "/approvals", "/usage", "/policy", "/mcp/s/x"} {
+		if code, _ := peerCall(t, "GET", alpha.pl.url()+path, tokBetaToAlpha, ""); code != 404 && code != 405 {
+			t.Fatalf("owner route %s on the peer listener: %d", path, code)
+		}
+		if code, _ := peerCall(t, "GET", alpha.pl.url()+path, "host-token", ""); code != 401 {
+			t.Fatalf("owner token on the peer listener %s: %d", path, code)
+		}
+	}
+	if code, body := peerCall(t, "GET", alpha.pl.url()+"/peer/seats", tokBetaToAlpha, ""); code != 200 || !strings.Contains(body, `"id":"a"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	// The owner listener has no peer routes, with either token.
+	owner := httptest.NewServer(alpha.handler)
+	defer owner.Close()
+	for _, path := range []string{"/peer/seats", "/peer/messages"} {
+		for _, tok := range []string{"host-token", tokBetaToAlpha} {
+			method := "GET"
+			if path == "/peer/messages" {
+				method = "POST"
+			}
+			code, _ := peerCall(t, method, owner.URL+path, tok, `{"key":"k","from":"a","to":"a","text":"hello there"}`)
+			want := 404
+			if tok != "host-token" {
+				want = 401
+			}
+			if code != want {
+				t.Fatalf("%s %s with %q: %d", method, path, tok, code)
+			}
+		}
+	}
+	if n := len(alpha.h.Messages().List(messaging.Filter{})); n != 0 {
+		t.Fatalf("logged %d", n)
+	}
+}

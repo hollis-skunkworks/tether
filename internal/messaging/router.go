@@ -31,6 +31,9 @@ type Router struct {
 	log  *slog.Logger
 	now  func() time.Time
 
+	remote Remote         // nil: federation off
+	fwd    sync.WaitGroup // forwards Tick started
+
 	mu    sync.Mutex
 	msgs  []*Message
 	tmu   map[string]*sync.Mutex // one delivery at a time per recipient
@@ -109,15 +112,22 @@ func refuse(m *Message, reason string) Result {
 // without a status: delivered, queued, held or refused (with a reason).
 func (r *Router) Send(ctx context.Context, req Request) Result {
 	now := r.now()
+	req.To = r.normalize(req.To)
 	m := &Message{ID: newID("msg"), From: req.From.Seat, FromDisplay: req.From.Display, To: req.To, Text: req.Text,
-		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued}
+		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued,
+		Origin: req.Origin, Key: req.Key}
 	m.Chain = m.ID
 	var to SeatInfo
 	var found bool
-	if req.From.Seat != "" && req.To != req.From.Seat {
+	if req.From.Seat != "" && req.To != req.From.Seat && r.remoteInstance(req.To) == "" {
 		to, found = r.dir.Seat(req.To)
 	}
 	r.mu.Lock()
+	if o := r.byKeyLocked(req); o != nil { // a replay from the sending host: answer, never deliver again
+		res := Result{ID: o.ID, Status: o.Status, Reason: o.Reason}
+		r.mu.Unlock()
+		return res
+	}
 	res := r.guardLocked(m, req, to, found, now)
 	r.msgs = append(r.msgs, m)
 	r.capRefusedLocked()
@@ -137,11 +147,17 @@ func (r *Router) Send(ctx context.Context, req Request) Result {
 
 // guardLocked fills m (hop, chain, kind) and returns a refusal, or a queued result.
 func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, now time.Time) Result {
+	inst := r.remoteInstance(req.To)
 	switch {
 	case req.From.Seat == "":
 		return refuse(m, ReasonNoSender)
 	case req.To == req.From.Seat:
 		return refuse(m, ReasonSelf)
+	case inst != "" && req.Key != "": // from another host: no relay
+		return refuse(m, ReasonUnknownSeat)
+	case inst != "" && !r.remote.Peer(inst):
+		return refuse(m, ReasonUnknownPeer)
+	case inst != "":
 	case !found:
 		return refuse(m, ReasonUnknownSeat)
 	case to.State == StateOffline:
@@ -179,6 +195,12 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 			if o.RunID == req.From.Run && o.To == m.From && o.Status == StatusDelivered && o.Hop+1 > m.Hop {
 				m.Hop, m.Chain = o.Hop+1, o.Chain
 			}
+		}
+	}
+	if req.Key != "" && req.Hop >= m.Hop { // from another host: the larger hop, and that chain
+		m.Hop = req.Hop
+		if req.Chain != "" {
+			m.Chain = req.Chain
 		}
 	}
 	if m.Hop >= r.cfg.HopLimit {
@@ -220,7 +242,26 @@ func (r *Router) byIDLocked(id string) *Message {
 	return nil
 }
 
-func waiting(m *Message) bool { return m.Status == StatusQueued || m.Status == StatusHeld }
+// byKeyLocked finds an earlier message from the same sending host with the request's key.
+func (r *Router) byKeyLocked(req Request) *Message {
+	if req.Key == "" {
+		return nil
+	}
+	_, inst := SplitAddr(req.From.Seat)
+	for _, m := range r.msgs {
+		if m.Key == req.Key {
+			if _, i := SplitAddr(m.From); i == inst {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+// waiting: this router still has to deliver it (a message handed to another host is that host's).
+func waiting(m *Message) bool {
+	return (m.Status == StatusQueued || m.Status == StatusHeld) && m.PeerID == ""
+}
 
 // framing is the label every delivered message carries; the body follows and endFraming closes it.
 const (
@@ -326,6 +367,10 @@ func settleWaitingLocked(ms []*Message) bool {
 // A recipient the directory reports busy, or with no open session, costs one in-memory check:
 // nothing is written and the host is not called.
 func (r *Router) deliverTarget(ctx context.Context, to string) {
+	if r.remoteInstance(to) != "" {
+		r.forwardTarget(ctx, to, true)
+		return
+	}
 	tl := r.targetLock(to)
 	tl.Lock()
 	defer tl.Unlock()
@@ -479,12 +524,22 @@ func (r *Router) Tick(ctx context.Context) {
 	}
 	sort.Strings(names)
 	for _, t := range names {
+		if r.remoteInstance(t) != "" {
+			// A slow or unreachable peer must not hold up local delivery: each peer address is
+			// tried on its own, and skipped while an attempt for it is still in flight.
+			r.fwd.Add(1)
+			go func() { defer r.fwd.Done(); r.forwardTarget(ctx, t, false) }()
+			continue
+		}
 		r.deliverTarget(ctx, t)
 	}
 }
 
-// Run ticks until stop closes.
+// Run ticks until stop closes; it returns once the forwards it started have ended (they are
+// cancelled: an attempt cut short is retried with the same key next time).
 func (r *Router) Run(stop <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); r.fwd.Wait() }()
 	t := time.NewTicker(time.Duration(r.cfg.TickMillis) * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -492,7 +547,7 @@ func (r *Router) Run(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			r.Tick(context.Background())
+			r.Tick(ctx)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 // Package messaging is seat-to-seat messaging: guards, a durable message log and a router that
 // delivers batches through a Deliverer. It imports nothing from the host so it can be lifted out
-// (into a shared service) without a protocol change: addresses are opaque strings (seat ids today).
+// (into a shared service) without a protocol change: addresses are seat ids, and with a Remote
+// (remote.go) seat@instance for a seat on another host.
 package messaging
 
 import (
@@ -34,6 +35,12 @@ const (
 	ReasonNoSender      = "no_sender"
 	ReasonUnknownReply  = "unknown_reply_to"
 	ReasonDeliveryError = "delivery_failed"
+
+	// Federation (seat@instance) refusals.
+	ReasonUnknownPeer     = "unknown_peer"     // the instance is not in this host's peer list
+	ReasonPeerNotAllowed  = "peer_not_allowed" // the peer refused this host's token: it does not list this host (or the token is wrong)
+	ReasonPeerUnreachable = "peer_unreachable" // max_attempts connection failures; nothing reached the peer
+	ReasonPeerRejected    = "peer_rejected"    // the peer answered the request as malformed
 )
 
 // Message is one entry in the durable log.
@@ -59,6 +66,13 @@ type Message struct {
 	Errors    int       `json:"errors,omitempty"` // consecutive unknown-outcome delivery errors
 	NextTry   time.Time `json:"next_try,omitempty"`
 	LastError string    `json:"last_error,omitempty"`
+	// Federation. Origin is the sending host's id for a message from another host (a reply to
+	// it carries Origin back, so reply_to resolves in the sender's log); Key is that host's
+	// idempotency key. PeerID is the receiving host's id for a message handed to another host:
+	// once it is set the message is no longer this router's to deliver.
+	Origin string `json:"origin,omitempty"`
+	Key    string `json:"key,omitempty"`
+	PeerID string `json:"peer_id,omitempty"`
 }
 
 // SeatInfo is a seat as the Directory describes it.
@@ -133,6 +147,13 @@ type Request struct {
 	Text    string
 	Ref     string
 	ReplyTo string
+
+	// Set only for a message from another host (Key non-empty). From.Seat is then
+	// seat@instance, with the instance the host authenticated.
+	Key    string // the sending host's idempotency key: a replay answers with that message's status
+	Origin string // the sending host's id for the message
+	Hop    int    // the hop carried on the wire; the larger of it and the local count applies
+	Chain  string
 }
 
 // Result is what the sender sees.

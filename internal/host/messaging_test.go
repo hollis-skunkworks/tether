@@ -42,6 +42,12 @@ func newMsgEnv(t *testing.T, boot, root string, loop bool) *msgEnv {
 // newMsgEnvOn is newMsgEnv on another env's data root and chat stores: a host restart.
 func newMsgEnvOn(t *testing.T, boot, root string, loop bool, prev *msgEnv) *msgEnv {
 	t.Helper()
+	return newMsgEnvAs(t, boot, root, loop, prev, "")
+}
+
+// newMsgEnvAs is newMsgEnvOn with an instance name (federation on when it is set).
+func newMsgEnvAs(t *testing.T, boot, root string, loop bool, prev *msgEnv, instance string) *msgEnv {
+	t.Helper()
 	var calls []string
 	up := fakeSurfaceMCP(t, &calls)
 	t.Cleanup(up.Close)
@@ -55,7 +61,7 @@ func newMsgEnvOn(t *testing.T, boot, root string, loop bool, prev *msgEnv) *msgE
 		root = t.TempDir()
 	}
 	h, err := New(Config{BootRoot: boot, Root: root, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, SurfaceMCP: up.URL, SurfaceName: "basalisk", SelfURL: "http://127.0.0.1:1"})
+		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, SurfaceMCP: up.URL, SurfaceName: "basalisk", SelfURL: "http://127.0.0.1:1", Instance: instance})
 	if err != nil {
 		t.Fatal(err)
 	}

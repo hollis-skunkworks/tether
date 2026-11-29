@@ -231,7 +231,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		if filtered != nil {
 			data = filtered
 		}
-		data = appendLocalTools(data, offer)
+		data = appendLocalTools(data, offer, h.fed != nil)
 	}
 	if req.Method == "tools/call" && req.Params.Name == "card_ask" && resp.StatusCode == http.StatusOK {
 		if ids := heldCardIDs(data); len(ids) > 0 {
