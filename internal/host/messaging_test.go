@@ -673,3 +673,89 @@ func TestMessagingHeldExpiryIsOwnerOnly(t *testing.T) { // check 17
 		t.Fatalf("agent-facing result shows it: %s", raw)
 	}
 }
+
+// Review 5: a concurrent seat is idle when any session is, and the message goes to that session,
+// not to a busier, more recently active sibling.
+func TestMessagingTargetsTheIdleSession(t *testing.T) {
+	e := newMsgEnv(t, "", "", true)
+	a := e.warm("a")
+	c1, err := e.h.OpenSession(context.Background(), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := e.h.OpenSession(context.Background(), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.ID == c2.ID {
+		t.Fatal("want two sessions")
+	}
+	if _, err := e.svc.Submit(context.Background(), c2.ConversationID, chat.Turn{Text: "slow work"}); err != nil { // the newer one is busy
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return e.h.session(c2.ID).status().ActiveRun != "" })
+	got := e.send(a.ID, "c", "for whichever session is free", nil)
+	if status(got) != "delivered" {
+		t.Fatalf("%v", got)
+	}
+	eventually(t, func() bool { return len(e.peerTurns(c1)) == 1 })
+	if len(e.peerTurns(c2)) != 0 {
+		t.Fatal("delivered into the busy session")
+	}
+}
+
+// Review 6: a send retried after a restart, with its key already accepted, delivers nothing more.
+func TestSendKeySurvivesRestart(t *testing.T) {
+	e := newMsgEnv(t, "", "", false)
+	b := e.warm("b")
+	body := `{"text":"only once across a restart","client_request_id":"req-restart","start":false}`
+	if code, _ := e.post("/seats/b/send", body); code != 202 {
+		t.Fatal(code)
+	}
+	e.idle(b.ID)
+	e.h.BeginShutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = e.svc.Close(ctx)
+	cancel()
+	e.h.Shutdown()
+	e2 := newMsgEnvOn(t, e.boot, e.root, false, e)
+	code, again := e2.post("/seats/b/send", body)
+	if code != 202 || again["duplicate"] != true {
+		t.Fatalf("%d %v", code, again)
+	}
+	n := 0
+	for _, tn := range e2.turns(e2.h.session(b.ID).status()) {
+		if tn.Text == "only once across a restart" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("delivered %d times", n)
+	}
+}
+
+// Review 7: an agent that outlived the restart with a grant from before this upgrade gets the
+// current grant (with the messaging tools) and is told once, not left half-equipped.
+func TestReattachedAgentWithOldGrantIsToldAndEquipped(t *testing.T) {
+	h := testHost(t)
+	seat, _ := h.seat("designer")
+	s := newSession(h, Record{ID: "designer.old", Seat: "designer"})
+	old := Record{ID: "designer.old", Seat: "designer", MCPToken: "tok", MCPTools: []string{"card_ask", "card_show", "cite_resolve"}, SurfaceDigest: "before-upgrade"}
+	got := s.reattachGrant(old, seat)
+	if !got.allows(toolSendToSeat) || !got.allows(toolListSeats) || !got.allows("card_ask") {
+		t.Fatalf("grant after reattach: %v", got)
+	}
+	if !s.notice {
+		t.Fatal("the agent must be told its tools changed")
+	}
+	// Unchanged grant: no notice. A session with no proxy grant at all stays without one.
+	s2 := newSession(h, Record{ID: "designer.cur", Seat: "designer"})
+	cur := Record{MCPToken: "tok", MCPTools: allowedTools(seat), SurfaceDigest: allowedTools(seat).digest()}
+	_ = s2.reattachGrant(cur, seat)
+	if s2.notice {
+		t.Fatal("no notice when the grant is current")
+	}
+	if g := s2.reattachGrant(Record{}, seat); len(g) != 0 {
+		t.Fatalf("no proxy grant: %v", g)
+	}
+}

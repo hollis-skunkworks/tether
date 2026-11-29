@@ -184,24 +184,44 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   `start:false`: no message ever opens a session. A busy recipient: `queued`. A concurrent seat with no
   open session: `held` (a continuity seat with none waits as `queued`). Messages waiting for one
   recipient are combined into one turn, in order, at most 10 at a time. There is no unread state,
-  reminder or boot check; the owner's chat shows each delivered turn.
+  reminder or boot check; the owner's chat shows each delivered turn. A seat is `idle` when any of
+  its open sessions is (no run in flight, none of the owner's queued input), and a peer send goes to
+  an idle session first, else the most recently active one.
+- **Framing.** Each body sits between the label line and an `[End of message msg_x ...]` line. Body
+  lines that imitate a header (`[Message from`, `[End of message`, `[The owner`, `[Forwarded`,
+  `[seat-host`, `[system`, also with full-width brackets) are quoted with `> `; the sender's display
+  name and reference are forced onto one line.
+- **Visibility.** Only delivered messages show in the recipient's chat. Queued, held, refused,
+  expired and unknown ones are visible only through `GET /messages` (host token); there is no screen
+  for the log yet. Refused entries keep no text, at most 500 are kept and they are pruned after 24 h.
 - **Run end.** The router runs inside the host: it retries waiting messages every 250 ms (no HTTP
   polling) and once at send time, so a recipient that has just finished is delivered to within a tick.
-- **Retry safety.** Each batch carries a stable id as `client_request_id`; a batch whose attempt may
-  have landed (a crash, an error) is retried unchanged and cannot deliver twice.
+- **Retry safety.** Each batch carries a stable id as `client_request_id`, remembered with the
+  session after the turn is accepted; a batch whose attempt may have landed (a lost 202, an error,
+  a restart) is retried unchanged and cannot deliver twice. A crash between the host accepting the
+  turn and writing the key to `sessions.json` can deliver that one batch again on restart: delivery
+  is at-least-once across a crash, exactly-once otherwise. After `max_attempts` consecutive errors a
+  message is marked `unknown` (it may have landed), never `refused`.
+- **Busy costs nothing.** A recipient the router sees as busy or with no open session is skipped
+  with an in-memory check each tick: no host call and no log write until its state changes.
 - **Guards** (`<root>/data/messaging.json`, JSON, zero or missing means the default):
   `hop_limit` 3 (a message sent during a run that a peer batch started continues that chain; the
   fourth link is refused), `pair_per_hour` 6, `sender_per_day` 60 (`rate_limited`), bare
-  acknowledgements refused (`no_content`), `max_text_bytes` 4096 (`too_long`: put long content in a
+  courtesy refused (`no_content`: only thanks/ok/got it/noted-style words, under 20 characters, no
+  reference; answers like "yes" or "done" are content), `max_text_bytes` 4096 (`too_long`: put long content in a
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
   refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
-  `max_batch`, `max_attempts`, `retain_days`, `tick_millis`, `retry_millis`. The numbers are starting
+  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`.
+  `reply_to` must name a message addressed to the sender. The numbers are starting
   values, not measured.
 - **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
   floor: an active context with `tools_only` must list them, or they are not offered and a direct call
   is denied and audited.
 - **Authority.** The turn is labelled as information from a colleague. Peer text never authorises an
   outward action; the recipient's approvals are unchanged.
+- **Upgrade.** An agent that outlived a restart with a grant from before this version gets the
+  seat's current grant and is told once in its next prompt that its tools changed; one that cached
+  its tool list may need a restart to see the new tools.
 - **Liftable.** `internal/messaging` imports nothing from `internal/host`; the host supplies a
   `Directory` and a `Deliverer`. Addresses are opaque strings (seat ids today).
 

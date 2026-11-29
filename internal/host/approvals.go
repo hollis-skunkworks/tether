@@ -187,7 +187,10 @@ func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (S
 			return SendResult{}, fmt.Errorf("%w: session %s of seat %s", chat.ErrNotFound, sessionID, seatID)
 		}
 	} else {
+		// The most recently active live session; for a peer send (start false) an idle one comes
+		// first, so the seat's reported state ("idle") and its delivery agree.
 		var latest time.Time
+		targetIdle := false
 		h.mu.Lock()
 		for _, s := range h.sessions {
 			r := s.record()
@@ -195,11 +198,17 @@ func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (S
 				continue
 			}
 			at := r.CreatedAt
-			if st := s.status(); st.LastEventAt != nil && st.LastEventAt.After(at) {
+			st := s.status()
+			if st.LastEventAt != nil && st.LastEventAt.After(at) {
 				at = *st.LastEventAt
 			}
-			if target == nil || at.After(latest) {
-				target, latest = s, at
+			idle := sessionIdle(st)
+			better := target == nil || at.After(latest)
+			if !o.Start && target != nil && idle != targetIdle {
+				better = idle
+			}
+			if better {
+				target, latest, targetIdle = s, at, idle
 			}
 		}
 		h.mu.Unlock()

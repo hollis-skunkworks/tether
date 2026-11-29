@@ -102,7 +102,7 @@ func (s *session) reattach() {
 	s.mu.Lock()
 	now := time.Now()
 	s.conn, s.seat, s.agentInfo = c, seat, rec.AgentInfo
-	s.mcpToken, s.mcpTools = rec.MCPToken, seatsTools(rec.MCPTools)
+	s.mcpToken, s.mcpTools = rec.MCPToken, s.reattachGrant(rec, seat)
 	s.startedAt, s.lastEvent = now, now
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
 		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
@@ -154,4 +154,21 @@ func (s *session) detach() bool {
 	s.mu.Unlock()
 	_ = s.h.persist()
 	return true
+}
+
+// reattachGrant is the Surface tool grant of an agent that outlived a restart. The persisted grant
+// only keeps it let in; when the seat's current grant differs (this host gained tools, or the
+// seat's launch.json changed) the current one applies and the agent is told once in its next
+// prompt, like a resumed session whose grant changed. An agent that cached its tool list may need
+// a restart to see a new tool.
+func (s *session) reattachGrant(rec Record, seat seats.Seat) seatsTools {
+	if rec.MCPToken == "" {
+		return seatsTools(rec.MCPTools)
+	}
+	now := allowedTools(seat)
+	if d := now.digest(); rec.SurfaceDigest != d {
+		s.notice = true
+		s.rec.SurfaceDigest = d
+	}
+	return now
 }

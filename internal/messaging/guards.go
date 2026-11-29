@@ -10,8 +10,8 @@ import (
 var ackWords = map[string]bool{
 	"ok": true, "okay": true, "k": true, "thanks": true, "thank": true, "thx": true, "ty": true, "you": true,
 	"got": true, "it": true, "noted": true, "ack": true, "acknowledged": true, "cool": true, "great": true,
-	"perfect": true, "sounds": true, "good": true, "yep": true, "yes": true, "yeah": true, "sure": true,
-	"will": true, "do": true, "done": true, "np": true, "roger": true, "understood": true, "nice": true,
+	"perfect": true, "sounds": true, "good": true,
+	"np": true, "roger": true, "understood": true, "nice": true,
 	"awesome": true, "appreciated": true, "much": true, "so": true, "very": true, "a": true, "lot": true,
 	"👍": true, "🙏": true,
 }

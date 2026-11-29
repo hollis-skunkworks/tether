@@ -41,7 +41,7 @@ func (d hostDirectory) Seats() []messaging.SeatInfo {
 		}
 		idle := 0
 		for _, s := range v.Sessions {
-			if s.ActiveRun == "" {
+			if sessionIdle(s) {
 				idle++
 			}
 		}
@@ -58,6 +58,35 @@ func (d hostDirectory) Seats() []messaging.SeatInfo {
 		out = append(out, info)
 	}
 	return out
+}
+
+// sessionIdle: the session can take a peer turn now (no run in flight and none of the owner's
+// queued input ahead of it).
+func sessionIdle(s Status) bool { return s.ActiveRun == "" && len(s.Queue) == 0 }
+
+// State is the cheap per-seat state the router polls: it reads only the in-memory sessions. A
+// seat is idle when any of its open sessions is, which is also the session a peer send targets.
+func (d hostDirectory) State(addr string) string {
+	d.h.mu.Lock()
+	ss := make([]*session, 0, 4)
+	for _, s := range d.h.sessions {
+		ss = append(ss, s)
+	}
+	d.h.mu.Unlock()
+	open := false
+	for _, s := range ss {
+		if r := s.record(); r.Seat != addr || r.Archived {
+			continue
+		}
+		open = true
+		if sessionIdle(s.status()) {
+			return messaging.StateIdle
+		}
+	}
+	if !open {
+		return messaging.StateNoSession
+	}
+	return messaging.StateBusy
 }
 
 func (d hostDirectory) Seat(addr string) (messaging.SeatInfo, bool) {

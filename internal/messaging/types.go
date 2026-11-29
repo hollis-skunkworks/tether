@@ -19,6 +19,7 @@ const (
 	StatusRefused   = "refused"   // a guard said no; Reason says which
 	StatusExpired   = "expired"   // held or queued too long; the owner sees it, agents never do
 	StatusCancelled = "cancelled" // the owner cancelled it before delivery
+	StatusUnknown   = "unknown"   // delivery attempts kept failing with an unknown outcome: it may have landed
 )
 
 // Refusal reasons.
@@ -55,7 +56,7 @@ type Message struct {
 	// Batch is set while a delivery attempt may have reached the recipient (its id is the
 	// idempotency key); it is cleared when the attempt is known not to have.
 	Batch     string    `json:"batch,omitempty"`
-	Attempts  int       `json:"attempts,omitempty"`
+	Errors    int       `json:"errors,omitempty"` // consecutive unknown-outcome delivery errors
 	NextTry   time.Time `json:"next_try,omitempty"`
 	LastError string    `json:"last_error,omitempty"`
 }
@@ -83,6 +84,9 @@ const (
 type Directory interface {
 	Seat(addr string) (SeatInfo, bool)
 	Seats() []SeatInfo
+	// State is the cheap per-seat state the router polls while messages wait: idle (a session
+	// can take a turn now), busy, no_session or offline. It must not scan or touch the disk.
+	State(addr string) string
 }
 
 // Batch is what a Deliverer delivers: one turn for one recipient.
@@ -155,6 +159,7 @@ type Config struct {
 	MaxBatch     int `json:"max_batch"`      // messages combined into one turn
 	MaxAttempts  int `json:"max_attempts"`   // delivery errors before a message is refused
 	RetainDays   int `json:"retain_days"`    // finished messages are pruned after this
+	RefusedHours int `json:"refused_hours"`  // refused entries (kept without their text) are pruned after this
 	TickMillis   int `json:"tick_millis"`    // how often waiting messages are retried
 	RetryMillis  int `json:"retry_millis"`   // wait after a delivery error
 }
@@ -173,6 +178,7 @@ func (c Config) withDefaults() Config {
 	d(&c.MaxBatch, 10)
 	d(&c.MaxAttempts, 20)
 	d(&c.RetainDays, 30)
+	d(&c.RefusedHours, 24)
 	d(&c.TickMillis, 250)
 	d(&c.RetryMillis, 5000)
 	return c
