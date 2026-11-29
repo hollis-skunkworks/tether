@@ -91,6 +91,9 @@ type Host struct {
 	msg      *messaging.Router
 	fed      *federation.Peers // nil: federation off
 
+	shapesMu sync.Mutex
+	shapes   map[string]string // seat -> shape, as of the last scan (routing.go reads it without disk access)
+
 	mu         sync.Mutex
 	sessions   map[string]*session
 	telMu      sync.Mutex
@@ -136,6 +139,7 @@ func New(cfg Config) (*Host, error) {
 	}
 	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}, grants: g}
 	h.loadSeatNames()
+	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -249,6 +253,15 @@ func (h *Host) scan() ([]seats.Seat, error) {
 			}
 		}
 	}
+	shapes := make(map[string]string, len(all))
+	for _, s := range all {
+		if s.Err == "" {
+			shapes[s.Seat] = s.Shape
+		}
+	}
+	h.shapesMu.Lock()
+	h.shapes = shapes
+	h.shapesMu.Unlock()
 	return all, nil
 }
 
@@ -447,6 +460,7 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 		r.NativeRef, r.Continue, r.ConversationID, r.Title = "", true, v.ConversationID, ""
 		r.Queue = nil
 		r.QueuePaused = false
+		r.Assigned = nil // a fresh conversation has not been given its work: no peer turns until it is
 	})
 	go func() { _ = s.ensureRunning() }()
 	return s.status(), nil

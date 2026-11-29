@@ -70,6 +70,9 @@ type Record struct {
 	HeldCards   []string     `json:"held_cards,omitempty"`
 	Queue       []QueuedTurn `json:"queue"`
 	QueuePaused bool         `json:"queue_paused"`
+	// Assigned is set by the first turn that is not a peer message (routing.go): until then a
+	// concurrent seat's session takes no peer turns. Persisted, so it holds across restarts.
+	Assigned *Assignment `json:"assigned,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,
@@ -117,6 +120,10 @@ func (s *session) recordLocked() Record {
 	if r.Shim != nil {
 		ref := *r.Shim
 		r.Shim = &ref
+	}
+	if r.Assigned != nil {
+		a := *r.Assigned
+		r.Assigned = &a
 	}
 	return r
 }
@@ -525,6 +532,13 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	nameNotice := s.nameNotice
 	s.nameNotice = false
 	s.cur = t
+	// The owner's own input (or a host-API send) assigns the session, in the same step that makes
+	// it busy: whatever waited for it is delivered after this turn, never before or instead.
+	if s.rec.Assigned == nil {
+		if by := assignedBy(tn.Meta); by != "" {
+			s.rec.Assigned = &Assignment{At: time.Now().UTC(), By: by, Run: tn.RunID}
+		}
+	}
 	if s.rec.Title == "" {
 		s.rec.Title = title(tn.Text)
 	}
