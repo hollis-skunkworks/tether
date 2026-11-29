@@ -180,7 +180,7 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
 `held` or `refused` (with a reason), never a silent ok.
 
 - **Delivery.** The message reaches the recipient as one labelled turn (`Turn.Meta`
-  `{auto, kind: "peer", from, msgs}`) when its run is idle, through the normal send path with
+  `{auto: "Message from <name>", kind: "peer", from, msgs}`, or "Messages from N seats" for several senders) when its run is idle, through the normal send path with
   `start:false`: no message ever opens a session. A busy recipient: `queued`. A concurrent seat with no
   open session: `held` (a continuity seat with none waits as `queued`). Messages waiting for one
   recipient are combined into one turn, in order, at most 10 at a time. There is no unread state,

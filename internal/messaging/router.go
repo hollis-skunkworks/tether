@@ -269,6 +269,30 @@ func batchText(ms []*Message) string {
 	return strings.Join(parts, "\n\n")
 }
 
+// metaLabelMax bounds the turn label, so the meta stays far under the 1 KiB cap.
+const metaLabelMax = 80
+
+// batchLabel is what the chat shows for a peer turn: "Message from <name>" for one sender, and
+// "Messages from N seats" for several. The name goes through oneLine like the label's.
+func batchLabel(ms []*Message) string {
+	senders := map[string]bool{}
+	for _, m := range ms {
+		senders[m.From] = true
+	}
+	if len(senders) > 1 {
+		return fmt.Sprintf("Messages from %d seats", len(senders))
+	}
+	name := oneLine(ms[0].FromDisplay, 80)
+	if name == "" {
+		name = oneLine(ms[0].From, 80)
+	}
+	const prefix = "Message from "
+	if r := []rune(name); len(r) > metaLabelMax-len(prefix) {
+		name = string(r[:metaLabelMax-len(prefix)])
+	}
+	return prefix + name
+}
+
 func batchMeta(ms []*Message) json.RawMessage {
 	ids := make([]string, len(ms))
 	from := ms[0].From
@@ -278,7 +302,7 @@ func batchMeta(ms []*Message) json.RawMessage {
 			from = "multiple"
 		}
 	}
-	b, _ := json.Marshal(map[string]any{"auto": true, "kind": "peer", "from": from, "msgs": ids})
+	b, _ := json.Marshal(map[string]any{"auto": batchLabel(ms), "kind": "peer", "from": from, "msgs": ids})
 	return b
 }
 
