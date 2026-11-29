@@ -10,8 +10,8 @@
   Without `-instance` nothing changes. New package `internal/federation`.
 - Federation hardening: inbound messages are capped per peer instance (`peer_per_hour` 30,
   `peer_per_day` 120 in `messaging.json`; `rate_limited`); a `to` of `@instance` is refused
-  `unknown_seat` without contacting the peer; a peer whose send and accept tokens are the same file
-  or token fails at start; `list_seats` gains `peers` (instance, reachable, reason `not_allowed` or
+  `unknown_seat` without contacting the peer; a token used more than once anywhere in `peers.json` (any
+  peer, any role; the same file twice counts) fails at start; `list_seats` gains `peers` (instance, reachable, reason `not_allowed` or
   `unreachable`) and an unavailable peer logs a warning; `GET /messages?seat=x@<own instance>`
   matches the local seat.
 

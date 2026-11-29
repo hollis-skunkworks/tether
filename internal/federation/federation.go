@@ -114,26 +114,22 @@ func ValidInstance(name string) error {
 	return nil
 }
 
-func readToken(path, base string) (string, os.FileInfo, error) {
+func readToken(path, base string) (string, error) {
 	if path == "" {
-		return "", nil, errors.New("token file not set")
+		return "", errors.New("token file not set")
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(base, path)
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", nil, err // the error names the file, never its content
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		return "", nil, err
+		return "", err // the error names the file, never its content
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" {
-		return "", nil, fmt.Errorf("%s is empty", path)
+		return "", fmt.Errorf("%s is empty", path)
 	}
-	return t, fi, nil
+	return t, nil
 }
 
 // Load reads the peer list at path (relative token files are relative to its directory). A
@@ -161,7 +157,18 @@ func Load(path, self string) (*Peers, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	accepts := map[[32]byte]string{}
+	// Every token in the file is distinct, whatever its role: a token used twice (one peer's send
+	// and another's accept, two sends, two accepts, or both directions of one peer) would let
+	// whoever holds it speak as someone else. The same file twice is the same token.
+	seen := map[[32]byte]string{} // digest -> where it was first seen (peer, role, file)
+	distinct := func(tok, where string) error {
+		sum := sha256.Sum256([]byte(tok))
+		if first, dup := seen[sum]; dup {
+			return fmt.Errorf("%s holds the same token as %s; every token in peers.json must be distinct (one per peer and direction)", where, first)
+		}
+		seen[sum] = where
+		return nil
+	}
 	for i, pc := range f.Peers {
 		where := fmt.Sprintf("%s: peers[%d]", path, i)
 		if err := ValidInstance(pc.Instance); err != nil {
@@ -177,27 +184,21 @@ func Load(path, self string) (*Peers, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return nil, fmt.Errorf("%s: url must be http(s)://host:port", where)
 		}
-		send, sendFI, err := readToken(pc.SendTokenFile, filepath.Dir(path))
+		send, err := readToken(pc.SendTokenFile, filepath.Dir(path))
 		if err != nil {
 			return nil, fmt.Errorf("%s: send_token_file: %w", where, err)
 		}
-		accept, acceptFI, err := readToken(pc.AcceptTokenFile, filepath.Dir(path))
+		accept, err := readToken(pc.AcceptTokenFile, filepath.Dir(path))
 		if err != nil {
 			return nil, fmt.Errorf("%s: accept_token_file: %w", where, err)
 		}
-		// One token both ways would let anyone who sees our requests to the peer speak as it.
-		if os.SameFile(sendFI, acceptFI) {
-			return nil, fmt.Errorf("%s: send_token_file and accept_token_file are the same file; use one token per direction", where)
+		if err := distinct(send, fmt.Sprintf("peer %q send_token_file (%s)", pc.Instance, pc.SendTokenFile)); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		if subtle.ConstantTimeCompare([]byte(send), []byte(accept)) == 1 {
-			return nil, fmt.Errorf("%s: send_token_file and accept_token_file hold the same token; use one token per direction", where)
+		if err := distinct(accept, fmt.Sprintf("peer %q accept_token_file (%s)", pc.Instance, pc.AcceptTokenFile)); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		sum := sha256.Sum256([]byte(accept))
-		if other, dup := accepts[sum]; dup {
-			return nil, fmt.Errorf("%s: accept token is the same as %q's; each peer needs its own", where, other)
-		}
-		accepts[sum] = pc.Instance
-		p.peers[pc.Instance] = &peer{instance: pc.Instance, url: strings.TrimRight(pc.URL, "/"), send: send, accept: sum}
+		p.peers[pc.Instance] = &peer{instance: pc.Instance, url: strings.TrimRight(pc.URL, "/"), send: send, accept: sha256.Sum256([]byte(accept))}
 	}
 	return p, nil
 }

@@ -256,8 +256,11 @@ B only if A lists B, and B accepts only if B lists A, each with its own token.
 
 `url` is the peer's `-peer-addr` listener. `send_token_file` holds the token this host presents to
 the peer; `accept_token_file` the token the peer must present here. Relative paths are relative to
-`<root>/data`. Each peer needs its own accept token, and the send and accept tokens of a peer must
-differ (the same file, or two files with the same token, fail at start). A missing file is no peers. Tokens are read
+`<root>/data`. Every token in `peers.json` must be distinct, whatever its role: one per peer and
+direction. A token used twice (two peers' send tokens, two accept tokens, one peer's send and
+accept, or one peer's send and another's accept) fails at start, with an error naming the peers,
+roles and files but not the token; the same file used twice counts as the same token. A missing
+file is no peers. Tokens are read
 from files, compared in constant time and never logged or echoed.
 
 **Example: two instances.** `aeryn` on 100.64.0.1 and `basalisk` on 100.64.0.2, one token per direction:
