@@ -31,6 +31,9 @@ type Router struct {
 	log  *slog.Logger
 	now  func() time.Time
 
+	remote Remote         // nil: federation off
+	fwd    sync.WaitGroup // forwards Tick started
+
 	mu    sync.Mutex
 	msgs  []*Message
 	tmu   map[string]*sync.Mutex // one delivery at a time per recipient
@@ -105,43 +108,88 @@ func refuse(m *Message, reason string) Result {
 	return Result{ID: m.ID, Status: StatusRefused, Reason: reason}
 }
 
+// ErrNotSaved: a message from another host could not be saved durably, so it was neither
+// accepted nor delivered. The sending host should retry with the same key.
+var ErrNotSaved = errors.New("messages: not saved")
+
 // Send applies the guards, logs the message and tries to deliver it at once. It never answers
-// without a status: delivered, queued, held or refused (with a reason).
+// without a status: delivered, queued, held or refused (with a reason). (A failed save is
+// logged; the answer stands.)
 func (r *Router) Send(ctx context.Context, req Request) Result {
+	res, _ := r.send(ctx, req, false)
+	return res
+}
+
+// Receive is Send for a message from another host (req.Key set). If the message and its key
+// cannot be saved, it is dropped from memory, not delivered, and ErrNotSaved is returned: the
+// sender's retry with the same key is then evaluated afresh.
+func (r *Router) Receive(ctx context.Context, req Request) (Result, error) {
+	if req.Key == "" {
+		return Result{}, errors.New("messages: Receive needs the sending host's key")
+	}
+	return r.send(ctx, req, true)
+}
+
+func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, error) {
 	now := r.now()
+	req.To = r.normalize(req.To)
 	m := &Message{ID: newID("msg"), From: req.From.Seat, FromDisplay: req.From.Display, To: req.To, Text: req.Text,
-		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued}
+		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued,
+		Origin: req.Origin, Key: req.Key}
 	m.Chain = m.ID
 	var to SeatInfo
 	var found bool
-	if req.From.Seat != "" && req.To != req.From.Seat {
+	if req.From.Seat != "" && req.To != req.From.Seat && r.remoteInstance(req.To) == "" {
 		to, found = r.dir.Seat(req.To)
 	}
 	r.mu.Lock()
+	if o := r.byKeyLocked(req); o != nil { // a replay from the sending host: answer, never deliver again
+		res := Result{ID: o.ID, Status: o.Status, Reason: o.Reason}
+		r.mu.Unlock()
+		return res, nil
+	}
 	res := r.guardLocked(m, req, to, found, now)
 	r.msgs = append(r.msgs, m)
 	r.capRefusedLocked()
 	err := r.saveLocked()
-	r.mu.Unlock()
 	if err != nil {
 		r.log.Error("messages: save", "err", err)
+		if mustSave {
+			for i, o := range r.msgs {
+				if o == m {
+					r.msgs = append(r.msgs[:i], r.msgs[i+1:]...)
+					break
+				}
+			}
+			r.mu.Unlock()
+			return Result{}, ErrNotSaved
+		}
 	}
+	r.mu.Unlock()
 	if res.Status == StatusRefused {
-		return res
+		return res, nil
 	}
 	r.deliverTarget(ctx, m.To)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason}
+	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason}, nil
 }
 
 // guardLocked fills m (hop, chain, kind) and returns a refusal, or a queued result.
 func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, now time.Time) Result {
+	inst := r.remoteInstance(req.To)
 	switch {
 	case req.From.Seat == "":
 		return refuse(m, ReasonNoSender)
 	case req.To == req.From.Seat:
 		return refuse(m, ReasonSelf)
+	case inst != "" && req.Key != "": // from another host: no relay
+		return refuse(m, ReasonUnknownSeat)
+	case inst != "" && strings.HasPrefix(req.To, "@"): // no seat named: never sent to the peer
+		return refuse(m, ReasonUnknownSeat)
+	case inst != "" && !r.remote.Peer(inst):
+		return refuse(m, ReasonUnknownPeer)
+	case inst != "":
 	case !found:
 		return refuse(m, ReasonUnknownSeat)
 	case to.State == StateOffline:
@@ -173,12 +221,37 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	if pair >= r.cfg.PairPerHour || day >= r.cfg.SenderPerDay {
 		return refuse(m, ReasonRateLimited)
 	}
+	// From another host: a peer names its own seats, so it is also capped as a whole, over every
+	// message from any seat@<that instance>, counted like the sender caps above.
+	if _, inst := SplitAddr(m.From); req.Key != "" && inst != "" {
+		var peerHour, peerDay int
+		for _, o := range r.msgs {
+			if o.Status == StatusRefused || now.Sub(o.Created) >= 24*time.Hour {
+				continue
+			}
+			if _, i := SplitAddr(o.From); i == inst {
+				peerDay++
+				if now.Sub(o.Created) < time.Hour {
+					peerHour++
+				}
+			}
+		}
+		if peerHour >= r.cfg.PeerPerHour || peerDay >= r.cfg.PeerPerDay {
+			return refuse(m, ReasonRateLimited)
+		}
+	}
 	// Hop: a message sent during a run that a peer batch started continues that chain.
 	if req.From.Run != "" {
 		for _, o := range r.msgs {
 			if o.RunID == req.From.Run && o.To == m.From && o.Status == StatusDelivered && o.Hop+1 > m.Hop {
 				m.Hop, m.Chain = o.Hop+1, o.Chain
 			}
+		}
+	}
+	if req.Key != "" && req.Hop >= m.Hop { // from another host: the larger hop, and that chain
+		m.Hop = req.Hop
+		if req.Chain != "" {
+			m.Chain = req.Chain
 		}
 	}
 	if m.Hop >= r.cfg.HopLimit {
@@ -189,22 +262,49 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 
 const maxRefusedEntries = 500
 
-// capRefusedLocked drops the oldest refused entries beyond maxRefusedEntries.
+// maxKeyedRefusedPerPeer caps the refused records kept for one peer instance's replays.
+// Refusals do not count toward peer_per_hour/peer_per_day, so without a cap a misbehaving peer
+// could grow the log without bound for the replay window. It is per peer, so a peer can only
+// evict its own records; dropping one cannot cause a duplicate (a refused message was never
+// delivered). To keep every keyed refused record for the whole window instead, delete this
+// constant and the per-peer count in capRefusedLocked.
+const maxKeyedRefusedPerPeer = 5000
+
+// capRefusedLocked drops the oldest local refused entries beyond maxRefusedEntries, and the
+// oldest refused records of a peer beyond maxKeyedRefusedPerPeer. Refused records from another
+// host (keyed) never count toward the local cap: they are kept for the replay window.
 func (r *Router) capRefusedLocked() {
 	n := 0
+	k := map[string]int{} // keyed refused records per sending instance
 	for _, m := range r.msgs {
-		if m.Status == StatusRefused {
+		if m.Status != StatusRefused {
+			continue
+		}
+		if m.Key == "" {
 			n++
+		} else {
+			_, inst := SplitAddr(m.From)
+			k[inst]++
 		}
 	}
-	if n <= maxRefusedEntries {
+	over := n > maxRefusedEntries
+	for _, c := range k {
+		over = over || c > maxKeyedRefusedPerPeer
+	}
+	if !over {
 		return
 	}
 	kept := r.msgs[:0]
-	for _, m := range r.msgs {
-		if m.Status == StatusRefused && n > maxRefusedEntries {
+	for _, m := range r.msgs { // oldest first
+		if m.Status == StatusRefused && m.Key == "" && n > maxRefusedEntries {
 			n--
 			continue
+		}
+		if m.Status == StatusRefused && m.Key != "" {
+			if _, inst := SplitAddr(m.From); k[inst] > maxKeyedRefusedPerPeer {
+				k[inst]--
+				continue
+			}
 		}
 		kept = append(kept, m)
 	}
@@ -220,7 +320,26 @@ func (r *Router) byIDLocked(id string) *Message {
 	return nil
 }
 
-func waiting(m *Message) bool { return m.Status == StatusQueued || m.Status == StatusHeld }
+// byKeyLocked finds an earlier message from the same sending host with the request's key.
+func (r *Router) byKeyLocked(req Request) *Message {
+	if req.Key == "" {
+		return nil
+	}
+	_, inst := SplitAddr(req.From.Seat)
+	for _, m := range r.msgs {
+		if m.Key == req.Key {
+			if _, i := SplitAddr(m.From); i == inst {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+// waiting: this router still has to deliver it (a message handed to another host is that host's).
+func waiting(m *Message) bool {
+	return (m.Status == StatusQueued || m.Status == StatusHeld) && m.PeerID == ""
+}
 
 // framing is the label every delivered message carries; the body follows and endFraming closes it.
 const (
@@ -326,6 +445,10 @@ func settleWaitingLocked(ms []*Message) bool {
 // A recipient the directory reports busy, or with no open session, costs one in-memory check:
 // nothing is written and the host is not called.
 func (r *Router) deliverTarget(ctx context.Context, to string) {
+	if r.remoteInstance(to) != "" {
+		r.forwardTarget(ctx, to, true)
+		return
+	}
 	tl := r.targetLock(to)
 	tl.Lock()
 	defer tl.Unlock()
@@ -448,15 +571,23 @@ func (r *Router) Tick(ctx context.Context) {
 	changed := false
 	kept := r.msgs[:0]
 	for _, m := range r.msgs {
+		if r.replayEndedLocked(m, now) {
+			changed = true
+		}
 		if waiting(m) && m.Batch == "" && now.Sub(m.Created) > time.Duration(r.cfg.HoldHours)*time.Hour {
 			m.Status, m.Reason = StatusExpired, "expired"
 			changed = true
 		}
-		if !waiting(m) && now.Sub(m.Created) > time.Duration(r.cfg.RetainDays)*24*time.Hour {
+		// A record of a message from another host answers that host's replays: it is kept for
+		// the replay window and an hour more, whatever the pruning below says.
+		// Wall-clock age, as the sender measures W (Round(0) drops Go's monotonic reading, which
+		// stops while the machine is suspended and is lost on restart).
+		replayRecord := m.Key != "" && now.Round(0).Sub(m.Created.Round(0)) < r.replayWindow()+time.Hour
+		if !replayRecord && !waiting(m) && now.Sub(m.Created) > time.Duration(r.cfg.RetainDays)*24*time.Hour {
 			changed = true
 			continue
 		}
-		if m.Status == StatusRefused && now.Sub(m.Created) > time.Duration(r.cfg.RefusedHours)*time.Hour {
+		if !replayRecord && m.Status == StatusRefused && now.Sub(m.Created) > time.Duration(r.cfg.RefusedHours)*time.Hour {
 			changed = true
 			continue
 		}
@@ -479,12 +610,22 @@ func (r *Router) Tick(ctx context.Context) {
 	}
 	sort.Strings(names)
 	for _, t := range names {
+		if r.remoteInstance(t) != "" {
+			// A slow or unreachable peer must not hold up local delivery: each peer address is
+			// tried on its own, and skipped while an attempt for it is still in flight.
+			r.fwd.Add(1)
+			go func() { defer r.fwd.Done(); r.forwardTarget(ctx, t, false) }()
+			continue
+		}
 		r.deliverTarget(ctx, t)
 	}
 }
 
-// Run ticks until stop closes.
+// Run ticks until stop closes; it returns once the forwards it started have ended (they are
+// cancelled: an attempt cut short is retried with the same key next time).
 func (r *Router) Run(stop <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); r.fwd.Wait() }()
 	t := time.NewTicker(time.Duration(r.cfg.TickMillis) * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -492,7 +633,7 @@ func (r *Router) Run(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			r.Tick(context.Background())
+			r.Tick(ctx)
 		}
 	}
 }
@@ -502,6 +643,7 @@ func (r *Router) List(f Filter) []Message {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := []Message{}
+	f.Seat = r.normalize(f.Seat) // seat@<own instance> is the local seat, as in a send
 	for _, m := range r.msgs {
 		if f.Seat != "" && m.From != f.Seat && m.To != f.Seat {
 			continue

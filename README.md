@@ -68,6 +68,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `<root>/data/sessions.json` | session records |
 | `<root>/data/messages.json` | the durable seat-to-seat message log (`internal/messaging`) |
 | `<root>/data/messaging.json` | optional guard settings (see Seat messaging); absent means defaults |
+| `<root>/data/peers.json` | peer seat hosts, read at start when `-instance` is set (see Seat messaging between hosts) |
 | `<root>/data/chat.db` | agent/chat log and control (SQLite) |
 | `<root>/data/pipeline.db` | shadow decisions, feedback, cached policy and allowlist denials (SQLite) |
 | `<root>/telemetry/` | run records |
@@ -211,7 +212,7 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   reference; answers like "yes" or "done" are content), `max_text_bytes` 4096 (`too_long`: put long content in a
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
   refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
-  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`.
+  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`, and for messages between hosts `peer_per_hour` 30, `peer_per_day` 120 and `replay_hours` 24 (see Seat messaging between hosts).
   `reply_to` must name a message addressed to the sender. The numbers are starting
   values, not measured.
 - **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
@@ -224,6 +225,132 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   its tool list may need a restart to see the new tools.
 - **Liftable.** `internal/messaging` imports nothing from `internal/host`; the host supplies a
   `Directory` and a `Deliverer`. Addresses are opaque strings (seat ids today).
+
+## Seat messaging between hosts (seat@instance)
+
+Experimental (POC). A seat on one seat host messages a seat on another as `seat@instance`, for
+example `send_to_seat {to: "assistant@aeryn", …}`. The part after `@` is the other host's
+**instance name** (its `-instance`), not its machine name. A bare seat id still means this host,
+and `seat@<own instance>` is the same local seat. Hosts trust each other only both ways: A sends to
+B only if A lists B, and B accepts only if B lists A, each with its own token.
+
+**Flags.**
+
+- `-instance <name>`: this host's instance name (letters, digits, `.`, `_`, `-`). Unset means
+  federation is off and messaging behaves exactly as before (an address with `@` is an unknown seat).
+- `-peer-addr <ip:port>`: a second listener, for example on the tailnet address, that serves **only**
+  `GET /peer/seats` and `POST /peer/messages`, authenticated by the peers' tokens. The owner API stays
+  on `-addr` with `-token-file`; the owner listener has no peer route and the peer listener no owner
+  route (not even `/health`). Needs `-instance`. Without it the host can send to its peers but
+  cannot receive from them.
+
+**`<root>/data/peers.json`**, read at start (restart to change it; no discovery):
+
+```json
+{"peers": [
+  {"instance": "basalisk", "url": "http://100.64.0.2:8791",
+   "send_token_file": "/srv/data/agent-system/secrets/peer-aeryn-to-basalisk",
+   "accept_token_file": "/srv/data/agent-system/secrets/peer-basalisk-to-aeryn"}
+]}
+```
+
+`url` is the peer's `-peer-addr` listener. `send_token_file` holds the token this host presents to
+the peer; `accept_token_file` the token the peer must present here. Relative paths are relative to
+`<root>/data`. Every token in `peers.json` must be distinct, whatever its role: one per peer and
+direction. A token used twice (two peers' send tokens, two accept tokens, one peer's send and
+accept, or one peer's send and another's accept) fails at start, with an error naming the peers,
+roles and files but not the token; the same file used twice counts as the same token. A missing
+file is no peers. Tokens are read
+from files, compared in constant time and never logged or echoed.
+
+**Example: two instances.** `aeryn` on 100.64.0.1 and `basalisk` on 100.64.0.2, one token per direction:
+
+```sh
+# on both hosts, the same two token files (each a random secret)
+openssl rand -hex 32 > /srv/data/agent-system/secrets/peer-aeryn-to-basalisk
+openssl rand -hex 32 > /srv/data/agent-system/secrets/peer-basalisk-to-aeryn
+
+# aeryn: <root>/data/peers.json lists basalisk (send aeryn-to-basalisk, accept basalisk-to-aeryn)
+seat-host -addr 127.0.0.1:8790 -instance aeryn -peer-addr 100.64.0.1:8791 …
+# basalisk: <root>/data/peers.json lists aeryn (send basalisk-to-aeryn, accept aeryn-to-basalisk)
+seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
+```
+
+```json
+{"peers": [{"instance": "aeryn", "url": "http://100.64.0.1:8791",
+  "send_token_file": "/srv/data/agent-system/secrets/peer-basalisk-to-aeryn",
+  "accept_token_file": "/srv/data/agent-system/secrets/peer-aeryn-to-basalisk"}]}
+```
+
+(that is basalisk's file; aeryn's is the mirror image shown above).
+
+**Behaviour.**
+
+- **Sending.** `send_to_seat` to `x@peer` answers like a local send: `delivered`, `queued`, `held`, or
+  `refused` with a reason. The sender's guards run first (content, size, rate, hop, `reply_to`), then
+  the message is posted to the peer, whose own router and guards decide; the sender mirrors that
+  answer. New reasons: `unknown_peer` (not in this host's `peers.json`), `peer_not_allowed` (the
+  peer refused this host's token: it does not list this host, or the token is wrong),
+  `peer_unreachable` (`max_attempts` connection failures in a row; nothing reached the peer) and
+  `peer_rejected` (the peer answered the request as malformed).
+- **Handed off.** Once the peer has the message (`delivered`, `queued` or `held` there) the sender's
+  log keeps that status and the peer's message id (`peer_id`) and stops tracking it: later
+  delivery on the peer shows in the peer's `GET /messages`, not the sender's.
+- **Unreachable peer.** The message waits as `queued` and is retried every `retry_millis` with the
+  same idempotency key (the batch id). After `max_attempts` failures, or once the replay window
+  has passed since its first attempt (below), it is `refused peer_unreachable` if no attempt can
+  have reached the peer, otherwise `unknown` (like a local delivery error). A slow or unreachable
+  peer does not hold up local delivery.
+- **At most once, within a replay window W** (`replay_hours`, default 24, in `messaging.json`).
+  Within W, a message is delivered at most once and retried until it lands or W ends (or
+  `max_attempts` runs out). After W the sender stops retrying and the message settles as `unknown`
+  (or `refused peer_unreachable` if no attempt can have reached the peer), so no duplicate can
+  occur. The receiver keeps the record of every message from a peer
+  (instance and key, with its id and status; refused ones too) for at least W + 1 hour, regardless
+  of `retain_days`, `refused_hours` and the 500 refused-entry cap, except that refused records are
+  capped at 5000 per peer (oldest first; one peer's refusals never evict another's). It answers a
+  retry with the same key from the record instead of delivering again. The sender never sends a key once W has passed since the
+  message's first attempt: it settles as `unknown` (an attempt may have landed) or `refused
+  peer_unreachable` (none can have). So a late retry can never duplicate a message; delivery after
+  W is not guaranteed. Each host measures W on its own wall clock (durations only, so clock skew
+  between hosts does not matter; the extra hour covers time in flight; a suspended machine does
+  not undercount it). Give both hosts the same `replay_hours` (or the receiver a larger one).
+  Dropping a refused record under the per-peer cap cannot cause a duplicate delivery, since a
+  refused message was never delivered.
+- **Durable before accepted.** The receiver answers only once the message and its key are saved.
+  If its log cannot be written it answers `503 not_saved` and keeps nothing; the sender treats
+  that as an unknown outcome and retries with the same key. (A local send whose save fails still
+  answers as before; the failure is logged.)
+- **Receiving.** The sender's instance is the one whose token authenticated the request; the body
+  cannot name it (a `from` with `@` is refused). The message is logged as from `seat@instance` and
+  framed as `[Message from <seat>@<instance> (seat <seat>@<instance>, <id>) …]`, with the chat label
+  (`meta.auto`) `Message from <seat>@<instance>`: the peer controls no display name the recipient
+  sees (the sender's display name is not sent). It goes through this host's
+  router and guards like a local one (size, rate per remote sender, bare acknowledgements, hop).
+  Because a peer names its own seats, inbound messages are also capped per peer instance, over all
+  its seats together: `peer_per_hour` (default 30) and `peer_per_day` (default 120) in
+  `messaging.json`, counted like the sender caps; a breach is `refused rate_limited`, which the
+  sending seat sees. Local messages are not affected.
+  A message for a third host is refused (`unknown_seat`): there is no relay. A `to` with no seat
+  part (`@beta`) is refused `unknown_seat` by the sender and never posted.
+- **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of
+  the carried and its own count, so a two-host ping-pong stops at `hop_limit`.
+- **reply_to across hosts.** A received message keeps the sender's id (`origin`). Replying to it
+  sends that id as `reply_to`, so it resolves in the original sender's log.
+- **list_seats** adds each peer's seats as `seat@instance`, fetched with `GET /peer/seats` and cached
+  for 30 s. When a peer does not answer, its last known seats show `session_open: false,
+  offline: true`. Local rows are unchanged. With federation on, the result also has `peers`:
+  `[{"instance": "beta", "reachable": true}, {"instance": "gamma", "reachable": false, "reason":
+  "not_allowed"}]`, where `not_allowed` means the peer refused this host's token (401/403: it does
+  not list this host, or the token is wrong) and `unreachable` anything else (no answer yet, an
+  error). Each failed refresh logs one warning with the instance, reason and HTTP status (no
+  token). With federation off there is no `peers` key.
+- **Owner log.** `GET /messages` shows cross-host messages with qualified addresses (`to: "b@beta"`,
+  `from: "a@alpha"`); `?seat=a@alpha` filters by one, and `?seat=x@<own instance>` is the local
+  seat `x`.
+- **Not in this version.** Discovery, relay, attachments, URNs or Registry records, UI changes.
+  `internal/messaging` knows only a `Remote` interface (its instance, its peers, forward one
+  message); the HTTP transport, peer list and peer routes are in `internal/federation`.
 
 ## Shadow message pipeline
 
