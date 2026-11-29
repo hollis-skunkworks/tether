@@ -607,7 +607,13 @@ func (h *Host) BeginShutdown() {
 
 func (h *Host) Shutdown() {
 	h.closing.Store(true)
-	defer h.closed.Store(true)
+	// Closed under persistMu: a persist that began before Shutdown ends has finished writing when
+	// it returns, and none starts after (an agent's exit handler can still be on its way).
+	defer func() {
+		h.persistMu.Lock()
+		h.closed.Store(true)
+		h.persistMu.Unlock()
+	}()
 	if h.answersStop != nil {
 		h.answersOnce.Do(func() { close(h.answersStop) })
 	}
