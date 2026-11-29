@@ -614,8 +614,21 @@ func TestMessagingNothingAtBootAndNoCounts(t *testing.T) { // check 15
 			t.Fatalf("list_seats leaks %q: %s", bad, raw)
 		}
 	}
-	if !strings.Contains(string(raw), `"id":"c"`) || strings.Contains(string(raw), `"id":"a"`) {
-		t.Fatalf("list_seats should list the others: %s", raw)
+	var ls struct {
+		Result struct {
+			Structured struct {
+				Seats []map[string]any `json:"seats"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(raw, &ls)
+	if len(ls.Result.Structured.Seats) != 3 {
+		t.Fatalf("list_seats rows: %s", raw)
+	}
+	for _, r := range ls.Result.Structured.Seats {
+		if (r["id"] == "a") != (r["self"] == true) || r["shape"] == nil || r["session_open"] == nil || r["name"] == nil {
+			t.Fatalf("row %v", r)
+		}
 	}
 	if strings.Contains(guidanceText(allowedTools(mustSeat(e.h, "a"))), "held for a session") {
 		t.Fatal("guidance carries message text")

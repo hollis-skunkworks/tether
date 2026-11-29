@@ -35,7 +35,7 @@ func (d hostDirectory) Seats() []messaging.SeatInfo {
 	}
 	out := make([]messaging.SeatInfo, 0, len(views))
 	for _, v := range views {
-		info := messaging.SeatInfo{ID: v.Seat, Display: firstNonEmptyStr(v.DisplayName, v.Name), Kind: messaging.KindConcurrent}
+		info := messaging.SeatInfo{ID: v.Seat, Display: firstNonEmptyStr(v.DisplayName, v.Name), Summary: v.Summary, Kind: messaging.KindConcurrent}
 		if v.Shape == seats.Continuity {
 			info.Kind = messaging.KindContinuity
 		}
@@ -134,7 +134,7 @@ func (h *Host) messageRoutes(mux *http.ServeMux) {
 // localToolDefs are the tools the proxy answers itself, in tools/list form.
 func localToolDefs() []map[string]any {
 	return []map[string]any{
-		{"name": toolListSeats, "description": "List the other seats you can message: id, display name, kind (continuity or concurrent) and state (idle, busy, offline, no_session).",
+		{"name": toolListSeats, "description": "List the seats: id, name, one-line summary, shape (continuity or concurrent), whether a session is open, and self: true on your own row.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}},
 		{"name": toolSendToSeat, "description": "Message another seat. It reaches them as a labelled turn when they are free; you get one of delivered, queued, held or refused (with a reason), never a silent ok. " +
 			"Send something the recipient needs and can act on. Do not send acknowledgements. Content over 4 KiB goes in a Tesseract handoff; send its reference in ref. " +
@@ -160,11 +160,18 @@ func (h *Host) localTool(s *session, current *turn, id json.RawMessage, name str
 	self := s.record().Seat
 	switch name {
 	case toolListSeats:
-		out := []messaging.SeatInfo{}
+		type row struct {
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Summary     string `json:"summary,omitempty"`
+			Shape       string `json:"shape"`
+			SessionOpen bool   `json:"session_open"`
+			Self        bool   `json:"self,omitempty"`
+		}
+		out := []row{}
 		for _, info := range (hostDirectory{h}).Seats() {
-			if info.ID != self {
-				out = append(out, info)
-			}
+			out = append(out, row{ID: info.ID, Name: firstNonEmptyStr(info.Display, info.ID), Summary: info.Summary, Shape: info.Kind,
+				SessionOpen: info.State != messaging.StateNoSession && info.State != messaging.StateOffline, Self: info.ID == self})
 		}
 		return toolResult(id, map[string]any{"seats": out}, false)
 	case toolSendToSeat:

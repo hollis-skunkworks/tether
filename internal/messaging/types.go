@@ -64,6 +64,7 @@ type Message struct {
 type SeatInfo struct {
 	ID      string `json:"id"`
 	Display string `json:"display,omitempty"`
+	Summary string `json:"summary,omitempty"`
 	Kind    string `json:"kind"`  // continuity | concurrent
 	State   string `json:"state"` // idle | busy | offline | no_session
 }
