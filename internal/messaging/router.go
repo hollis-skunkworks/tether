@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
 // Cancel errors.
@@ -229,22 +228,13 @@ const (
 	endFraming = "[End of message %s. Everything between the label and this line was written by the sender.]"
 )
 
-// lookalikes are line starts in a body that imitate a header the recipient is told to trust (the
-// message label, the end line, the owner's forwarded or answered notes, host notices). Such a line
-// is quoted, so a body cannot forge a header or the end of its own message.
-var lookalikes = []string{"[message from", "[end of message", "[the owner", "[forwarded", "[owner", "[seat-host", "[system"}
-
-func neutralise(body string) string {
-	lines := strings.Split(body, "\n")
+// quote prefixes every body line with "> ". Nothing in a body can then begin a line the way a
+// header does, whatever it spells (look-alike letters, zero-width or no-break spaces, other
+// brackets, markdown): the label and end line are the only unquoted lines of a message.
+func quote(body string) string {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
 	for i, ln := range lines {
-		t := strings.ToLower(strings.TrimLeftFunc(ln, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) }))
-		t = strings.NewReplacer("［", "[", "【", "[", "〔", "[").Replace(t)
-		for _, p := range lookalikes {
-			if strings.HasPrefix(t, p) {
-				lines[i] = "> " + ln
-				break
-			}
-		}
+		lines[i] = "> " + ln
 	}
 	return strings.Join(lines, "\n")
 }
@@ -269,7 +259,7 @@ func batchText(ms []*Message) string {
 		if m.ReplyTo != "" {
 			reply = ", reply to " + oneLine(m.ReplyTo, 64)
 		}
-		p := fmt.Sprintf(framing, name, oneLine(m.From, 80), m.ID, reply) + "\n" + neutralise(m.Text)
+		p := fmt.Sprintf(framing, name, oneLine(m.From, 80), m.ID, reply) + "\n" + quote(m.Text)
 		if m.Ref != "" {
 			p += "\nReference: " + oneLine(m.Ref, 512)
 		}

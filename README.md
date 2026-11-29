@@ -187,10 +187,10 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   reminder or boot check; the owner's chat shows each delivered turn. A seat is `idle` when any of
   its open sessions is (no run in flight, none of the owner's queued input), and a peer send goes to
   an idle session first, else the most recently active one.
-- **Framing.** Each body sits between the label line and an `[End of message msg_x ...]` line. Body
-  lines that imitate a header (`[Message from`, `[End of message`, `[The owner`, `[Forwarded`,
-  `[seat-host`, `[system`, also with full-width brackets) are quoted with `> `; the sender's display
-  name and reference are forced onto one line.
+- **Framing.** Each message is its label line, the body with every line quoted (`> `), and an
+  `[End of message msg_x ...]` line. The label and end line are the only unquoted lines, so nothing in
+  a body can pose as a header, whatever it spells. The sender's display name, `reply_to` and
+  reference are forced onto one line.
 - **Visibility.** Only delivered messages show in the recipient's chat. Queued, held, refused,
   expired and unknown ones are visible only through `GET /messages` (host token); there is no screen
   for the log yet. Refused entries keep no text, at most 500 are kept and they are pruned after 24 h.
