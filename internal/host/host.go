@@ -21,6 +21,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
+	"github.com/hollis-skunkworks/seat-host/internal/messaging"
 	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
 )
@@ -83,6 +84,7 @@ type Host struct {
 	svc      *chat.Service
 	grants   *grantStore
 	pipeline *pipeline.Processor
+	msg      *messaging.Router
 
 	mu         sync.Mutex
 	sessions   map[string]*session
@@ -143,6 +145,9 @@ func New(cfg Config) (*Host, error) {
 			h.sessions[r.ID] = newSession(h, r)
 		}
 	}
+	if err = h.initMessaging(); err != nil {
+		return nil, err
+	}
 	h.pipeline, err = pipeline.New(filepath.Join(cfg.Root, "data", "pipeline.db"), h.log)
 	if err != nil {
 		return nil, err
@@ -174,6 +179,8 @@ func (h *Host) SetService(svc *chat.Service) {
 		}
 		h.background.Add(1)
 		go func() { defer h.background.Done(); h.maintenanceLoop(h.answersStop) }()
+		h.background.Add(1)
+		go func() { defer h.background.Done(); h.msg.Run(h.answersStop) }()
 		h.background.Add(1)
 		go func() { defer h.background.Done(); h.compactLoop(h.answersStop) }()
 	}

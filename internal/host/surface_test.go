@@ -100,7 +100,7 @@ func TestMCPProxyFiltersAndGuards(t *testing.T) {
 	for _, x := range v["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, x.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "card_ask,card_show,cite_resolve" {
+	if strings.Join(names, ",") != "card_ask,card_show,cite_resolve,list_seats,send_to_seat" {
 		t.Fatalf("filtered list = %v", names)
 	}
 	if _, v := post("tok", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desk_close"}}`); v["error"] == nil {

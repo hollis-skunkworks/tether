@@ -49,8 +49,10 @@ type Record struct {
 	Shim *ShimRef `json:"shim,omitempty"`
 	// MCPToken and MCPTools are the agent's grant at the Surface MCP proxy; kept so an agent
 	// that outlived a restart is still let in.
-	MCPToken string   `json:"mcp_token,omitempty"`
-	MCPTools []string `json:"mcp_tools,omitempty"`
+	// SendKeys are the recent client_request_ids accepted by send (retry safety).
+	SendKeys []SendKey `json:"send_keys,omitempty"`
+	MCPToken string    `json:"mcp_token,omitempty"`
+	MCPTools []string  `json:"mcp_tools,omitempty"`
 	// AgentInfo is what the agent said of itself at initialize.
 	AgentInfo json.RawMessage `json:"agent_info,omitempty"`
 	// ActivePrompt and ActiveRun name the turn in flight (its session/prompt request id), so a
@@ -111,6 +113,7 @@ func (s *session) recordLocked() Record {
 	r := s.rec
 	r.Queue = append([]QueuedTurn{}, r.Queue...)
 	r.HeldCards = append([]string(nil), r.HeldCards...)
+	r.SendKeys = append([]SendKey(nil), r.SendKeys...)
 	if r.Shim != nil {
 		ref := *r.Shim
 		r.Shim = &ref

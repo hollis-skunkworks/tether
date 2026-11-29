@@ -57,7 +57,8 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `GET /sessions/{id}/usage` | cost (cumulative and last turn), context window, token totals, `adapter`, and `models` (tokens per model, from the agent's model_usage), from the run records |
 | `GET /usage?since=RFC3339` | every seat's turns and tokens (per model) for runs ended since then, by seat id |
 | `GET /approvals` · `POST /approvals/answer` | every session's pending tool approvals; answer them in bulk |
-| `POST /seats/{seat}/send` `{text, session?, queue?}` | hand text to a seat as a turn (forward to agent) |
+| `POST /seats/{seat}/send` `{text, session?, queue?, start?, client_request_id?}` | hand text to a seat as a turn (forward to agent). `start:false` answers `409 no_open_session` instead of opening a session; a repeated `client_request_id` lands once (`duplicate: true`, the first answer replayed) |
+| `GET /messages?seat=&status=&since=` · `POST /messages/{id}/cancel` | the owner's view of seat-to-seat messages; cancel a queued or held one (never a delivered one). Agents cannot reach these (host token only) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |
 
 ## Data root
@@ -65,6 +66,8 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | Path | What it holds |
 |---|---|
 | `<root>/data/sessions.json` | session records |
+| `<root>/data/messages.json` | the durable seat-to-seat message log (`internal/messaging`) |
+| `<root>/data/messaging.json` | optional guard settings (see Seat messaging); absent means defaults |
 | `<root>/data/chat.db` | agent/chat log and control (SQLite) |
 | `<root>/data/pipeline.db` | shadow decisions, feedback, cached policy and allowlist denials (SQLite) |
 | `<root>/telemetry/` | run records |
@@ -168,6 +171,39 @@ the tool name). Grants apply across the seat's sessions and survive host restart
 it does not cancel a call already allowed. A request without a stable tool identity or an
 `allow_once` option cannot receive a standing grant. Adapter-native permission modes can still
 bypass host approval requests; use the session's ask mode when approvals should pass through here.
+
+## Seat messaging
+
+Seats message each other through two tools the MCP proxy answers itself (they never reach Surface):
+`list_seats {}` and `send_to_seat {to, text, ref?, reply_to?}`. The sender is the session's seat, taken
+from its bearer; a tool argument cannot name another. Every send returns `delivered`, `queued`,
+`held` or `refused` (with a reason), never a silent ok.
+
+- **Delivery.** The message reaches the recipient as one labelled turn (`Turn.Meta`
+  `{auto, kind: "peer", from, msgs}`) when its run is idle, through the normal send path with
+  `start:false`: no message ever opens a session. A busy recipient: `queued`. A concurrent seat with no
+  open session: `held` (a continuity seat with none waits as `queued`). Messages waiting for one
+  recipient are combined into one turn, in order, at most 10 at a time. There is no unread state,
+  reminder or boot check; the owner's chat shows each delivered turn.
+- **Run end.** The router runs inside the host: it retries waiting messages every 250 ms (no HTTP
+  polling) and once at send time, so a recipient that has just finished is delivered to within a tick.
+- **Retry safety.** Each batch carries a stable id as `client_request_id`; a batch whose attempt may
+  have landed (a crash, an error) is retried unchanged and cannot deliver twice.
+- **Guards** (`<root>/data/messaging.json`, JSON, zero or missing means the default):
+  `hop_limit` 3 (a message sent during a run that a peer batch started continues that chain; the
+  fourth link is refused), `pair_per_hour` 6, `sender_per_day` 60 (`rate_limited`), bare
+  acknowledgements refused (`no_content`), `max_text_bytes` 4096 (`too_long`: put long content in a
+  Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
+  refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
+  `max_batch`, `max_attempts`, `retain_days`, `tick_millis`, `retry_millis`. The numbers are starting
+  values, not measured.
+- **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
+  floor: an active context with `tools_only` must list them, or they are not offered and a direct call
+  is denied and audited.
+- **Authority.** The turn is labelled as information from a colleague. Peer text never authorises an
+  outward action; the recipient's approvals are unchanged.
+- **Liftable.** `internal/messaging` imports nothing from `internal/host`; the host supplies a
+  `Directory` and a `Deliverer`. Addresses are opaque strings (seat ids today).
 
 ## Shadow message pipeline
 

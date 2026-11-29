@@ -84,15 +84,22 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 	})
 	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Text    string `json:"text"`
-			Session string `json:"session"`
-			Queue   bool   `json:"queue"`
+			Text            string `json:"text"`
+			Session         string `json:"session"`
+			Queue           bool   `json:"queue"`
+			Start           *bool  `json:"start"`             // false: 409 no_open_session instead of opening a session
+			ClientRequestID string `json:"client_request_id"` // a retried send lands once
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?}"})
 			return
 		}
-		result, err := h.SendToSeatQueued(r.Context(), r.PathValue("seat"), body.Session, body.Text, body.Queue)
+		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID})
+		if errors.Is(err, ErrNoOpenSession) {
+			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
+			return
+		}
 		if errors.Is(err, chat.ErrBusy) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": result.Session})
 			return
@@ -103,6 +110,7 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		}
 		writeJSON(w, 202, result)
 	})
+	h.messageRoutes(mux)
 	mux.HandleFunc("PATCH /seats/{seat}", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			DisplayName *string `json:"display_name"`
