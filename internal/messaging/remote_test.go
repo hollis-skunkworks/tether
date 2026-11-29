@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -483,5 +484,116 @@ func TestReceiverKeepsKeysForTheReplayWindow(t *testing.T) {
 	beta.r.Tick(context.Background())
 	if n := len(beta.r.List(Filter{Seat: "a@alpha"})); n != 0 {
 		t.Fatalf("still %d after W+1h", n)
+	}
+}
+
+// The keyed refused cap is per sending instance: a peer flooding refusals evicts only its own
+// oldest records, never another peer's.
+func TestKeyedRefusedCapIsPerPeer(t *testing.T) {
+	_, beta := fedPair(t)
+	recv := func(from, key string) Result {
+		res, err := beta.r.Receive(context.Background(), Request{From: Caller{Seat: from}, To: "nobody", Text: "for nobody " + key, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	k := recv("a@alpha", "K") // alpha's refused record, the oldest in the log
+	if k.Reason != ReasonUnknownSeat {
+		t.Fatalf("%+v", k)
+	}
+	// gamma floods: maxKeyedRefusedPerPeer refused records already logged, then one more.
+	beta.r.mu.Lock()
+	now := time.Now()
+	for i := 0; i < maxKeyedRefusedPerPeer; i++ {
+		beta.r.msgs = append(beta.r.msgs, &Message{ID: fmt.Sprintf("msg_g%d", i), From: "x@gamma", To: "nobody",
+			Status: StatusRefused, Reason: ReasonUnknownSeat, Key: fmt.Sprintf("g%d", i), Created: now})
+	}
+	beta.r.mu.Unlock()
+	last := recv("y@gamma", "g-last")
+	ids, gamma := map[string]bool{}, 0
+	for _, m := range beta.r.List(Filter{}) {
+		ids[m.ID] = true
+		if _, inst := SplitAddr(m.From); inst == "gamma" {
+			gamma++
+		}
+	}
+	if gamma != maxKeyedRefusedPerPeer || ids["msg_g0"] || !ids["msg_g1"] || !ids[last.ID] {
+		t.Fatalf("gamma kept %d; oldest kept %v, next %v, newest %v", gamma, ids["msg_g0"], ids["msg_g1"], ids[last.ID])
+	}
+	if !ids[k.ID] {
+		t.Fatal("another peer's flood evicted alpha's record")
+	}
+	if again := recv("a@alpha", "K"); again != k || len(beta.del.batches) != 0 {
+		t.Fatalf("replay of K: %+v (batches %d)", again, len(beta.del.batches))
+	}
+}
+
+// fileCheck reads the saved log inside Forward: the key and the first attempt time must already
+// be on disk when the peer is called.
+type fileCheck struct {
+	*link
+	path  string
+	mu    sync.Mutex
+	saw   int
+	wrong []string
+}
+
+func (f *fileCheck) Forward(ctx context.Context, inst string, e Envelope) (Result, error) {
+	b, err := os.ReadFile(f.path)
+	var ms []Message
+	if err == nil {
+		err = json.Unmarshal(b, &ms)
+	}
+	f.mu.Lock()
+	f.saw++
+	ok := false
+	for _, m := range ms {
+		if m.ID == e.ID && m.Batch == e.Key && !m.FirstTry.IsZero() {
+			ok = true
+		}
+	}
+	if !ok {
+		f.wrong = append(f.wrong, fmt.Sprintf("%v %s", err, b))
+	}
+	f.mu.Unlock()
+	return f.link.Forward(ctx, inst, e)
+}
+
+func TestKeyAndFirstTryAreSavedBeforeTheAttempt(t *testing.T) {
+	alpha, _ := fedPair(t)
+	fc := &fileCheck{link: alpha.l, path: alpha.r.path}
+	alpha.r.SetRemote(fc)
+	if res := send(alpha.r, "a", "", "b@beta", "check the disk first"); res.Status != StatusDelivered {
+		t.Fatalf("%+v", res)
+	}
+	alpha.l.mu.Lock()
+	alpha.l.lose = 1
+	alpha.l.mu.Unlock()
+	send(alpha.r, "a", "", "c@beta", "and on the retry")
+	time.Sleep(3 * time.Millisecond)
+	tick(alpha.r)
+	if fc.saw < 3 || len(fc.wrong) != 0 {
+		t.Fatalf("attempts %d; not on disk at attempt time: %v", fc.saw, fc.wrong)
+	}
+}
+
+// first_try appears only on messages that went to another host: local ones look as before.
+func TestFirstTryOnlyOnRemoteMessages(t *testing.T) {
+	alpha, _ := fedPair(t)
+	send(alpha.r, "a", "", "b", "a local message")
+	b, _ := os.ReadFile(alpha.r.path)
+	if strings.Contains(string(b), "first_try") {
+		t.Fatalf("a local message carries first_try: %s", b)
+	}
+	send(alpha.r, "a", "", "b@beta", "a remote message")
+	b, _ = os.ReadFile(alpha.r.path)
+	if strings.Count(string(b), `"first_try"`) != 1 {
+		t.Fatalf("%s", b)
+	}
+	r, _, _, path := fixture(t) // federation off
+	send(r, "a", "", "b", "hello there")
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "first_try") {
+		t.Fatalf("%s", b)
 	}
 }

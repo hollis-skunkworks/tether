@@ -75,7 +75,7 @@ type Message struct {
 	PeerID string `json:"peer_id,omitempty"`
 	// FirstTry is when the first attempt to hand the message to another host was made: no attempt
 	// is made once the replay window has passed since then.
-	FirstTry time.Time `json:"first_try,omitempty"`
+	FirstTry time.Time `json:"first_try,omitzero"`
 }
 
 // SeatInfo is a seat as the Directory describes it.

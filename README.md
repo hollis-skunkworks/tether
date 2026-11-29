@@ -304,15 +304,17 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
 - **At most once, within a replay window W** (`replay_hours`, default 24, in `messaging.json`).
   Within W a message to a peer is delivered at most once, and retried until it lands or W ends
   (or `max_attempts` runs out). The receiver keeps the record of every message from a peer
-  (instance and key, with its id and status; refused ones too) for at least W + 1 hour, whatever
-  `retain_days`, `refused_hours` and the 500 refused-entry cap say, and answers a retry with the same
-  key from it instead of delivering again. The sender never sends a key once W has passed since the
+  (instance and key, with its id and status; refused ones too) for at least W + 1 hour, regardless
+  of `retain_days`, `refused_hours` and the 500 refused-entry cap, except that refused records are
+  capped at 5000 per peer (oldest first; one peer's refusals never evict another's). It answers a
+  retry with the same key from the record instead of delivering again. The sender never sends a key once W has passed since the
   message's first attempt: it settles as `unknown` (an attempt may have landed) or `refused
   peer_unreachable` (none can have). So a late retry can never duplicate a message; delivery after
-  W is not guaranteed. Each host measures W on its own clock (durations only, so clock skew
-  between hosts does not matter; the extra hour covers time in flight). Give both hosts the same
-  `replay_hours` (or the receiver a larger one). Refused records from peers have a cap of their own
-  (5000); dropping one cannot cause a duplicate, since a refused message was never delivered.
+  W is not guaranteed. Each host measures W on its own wall clock (durations only, so clock skew
+  between hosts does not matter; the extra hour covers time in flight; a suspended machine does
+  not undercount it). Give both hosts the same `replay_hours` (or the receiver a larger one).
+  Dropping a refused record under the per-peer cap cannot cause a duplicate delivery, since a
+  refused message was never delivered.
 - **Durable before accepted.** The receiver answers only once the message and its key are saved.
   If its log cannot be written it answers `503 not_saved` and keeps nothing; the sender treats
   that as an unknown outcome and retries with the same key. (A local send whose save fails still

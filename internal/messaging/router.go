@@ -260,38 +260,51 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	return Result{ID: m.ID, Status: StatusQueued}
 }
 
-const (
-	maxRefusedEntries = 500
-	maxKeyedRefused   = 5000
-)
+const maxRefusedEntries = 500
 
-// capRefusedLocked drops the oldest refused entries beyond maxRefusedEntries.
-// Refused entries from another host (keyed) are counted apart: they are kept for the replay
-// window, under a cap of their own so a misbehaving peer cannot grow the log without bound.
-// Dropping one cannot cause a duplicate: a refused message was never delivered.
+// maxKeyedRefusedPerPeer caps the refused records kept for one peer instance's replays.
+// Refusals do not count toward peer_per_hour/peer_per_day, so without a cap a misbehaving peer
+// could grow the log without bound for the replay window. It is per peer, so a peer can only
+// evict its own records; dropping one cannot cause a duplicate (a refused message was never
+// delivered). To keep every keyed refused record for the whole window instead, delete this
+// constant and the per-peer count in capRefusedLocked.
+const maxKeyedRefusedPerPeer = 5000
+
+// capRefusedLocked drops the oldest local refused entries beyond maxRefusedEntries, and the
+// oldest refused records of a peer beyond maxKeyedRefusedPerPeer. Refused records from another
+// host (keyed) never count toward the local cap: they are kept for the replay window.
 func (r *Router) capRefusedLocked() {
-	n, k := 0, 0
+	n := 0
+	k := map[string]int{} // keyed refused records per sending instance
 	for _, m := range r.msgs {
-		if m.Status == StatusRefused {
-			if m.Key == "" {
-				n++
-			} else {
-				k++
-			}
+		if m.Status != StatusRefused {
+			continue
+		}
+		if m.Key == "" {
+			n++
+		} else {
+			_, inst := SplitAddr(m.From)
+			k[inst]++
 		}
 	}
-	if n <= maxRefusedEntries && k <= maxKeyedRefused {
+	over := n > maxRefusedEntries
+	for _, c := range k {
+		over = over || c > maxKeyedRefusedPerPeer
+	}
+	if !over {
 		return
 	}
 	kept := r.msgs[:0]
-	for _, m := range r.msgs {
+	for _, m := range r.msgs { // oldest first
 		if m.Status == StatusRefused && m.Key == "" && n > maxRefusedEntries {
 			n--
 			continue
 		}
-		if m.Status == StatusRefused && m.Key != "" && k > maxKeyedRefused {
-			k--
-			continue
+		if m.Status == StatusRefused && m.Key != "" {
+			if _, inst := SplitAddr(m.From); k[inst] > maxKeyedRefusedPerPeer {
+				k[inst]--
+				continue
+			}
 		}
 		kept = append(kept, m)
 	}
@@ -567,7 +580,9 @@ func (r *Router) Tick(ctx context.Context) {
 		}
 		// A record of a message from another host answers that host's replays: it is kept for
 		// the replay window and an hour more, whatever the pruning below says.
-		replayRecord := m.Key != "" && now.Sub(m.Created) < r.replayWindow()+time.Hour
+		// Wall-clock age, as the sender measures W (Round(0) drops Go's monotonic reading, which
+		// stops while the machine is suspended and is lost on restart).
+		replayRecord := m.Key != "" && now.Round(0).Sub(m.Created.Round(0)) < r.replayWindow()+time.Hour
 		if !replayRecord && !waiting(m) && now.Sub(m.Created) > time.Duration(r.cfg.RetainDays)*24*time.Hour {
 			changed = true
 			continue

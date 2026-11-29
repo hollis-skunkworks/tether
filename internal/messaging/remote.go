@@ -48,7 +48,10 @@ func (r *Router) replayWindow() time.Duration { return time.Duration(r.cfg.Repla
 // has passed since its first attempt: unknown if an attempt may have landed (a batch key is set),
 // refused peer_unreachable if none can have. It reports whether it settled m.
 func (r *Router) replayEndedLocked(m *Message, now time.Time) bool {
-	if !waiting(m) || r.remoteInstance(m.To) == "" || m.FirstTry.IsZero() || now.Sub(m.FirstTry) < r.replayWindow() {
+	// Wall clock, not Go's monotonic reading (Round(0) drops it): the monotonic clock stops while
+	// the machine is suspended, so a sender that slept would undercount W and could send a key
+	// after W real hours, past the receiver's record of it.
+	if !waiting(m) || r.remoteInstance(m.To) == "" || m.FirstTry.IsZero() || now.Round(0).Sub(m.FirstTry.Round(0)) < r.replayWindow() {
 		return false
 	}
 	if m.Batch != "" {
