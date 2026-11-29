@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	wire "github.com/hollis-labs/libs/agent/pipeline"
 	chatstream "github.com/hollis-labs/libs/ui/ui-go/chatstream"
+	"github.com/hollis-skunkworks/seat-host/internal/pipelineeval"
 )
 
 const maxText = 64 << 10
@@ -21,7 +24,10 @@ type Processor struct {
 	log         *slog.Logger
 	policy      atomic.Pointer[Bundle]
 	policyMu    sync.Mutex
-	offRevision atomic.Int64
+	offRevision atomic.Uint64
+	ack         wire.Ack
+	instance    string
+	TextReader  func(context.Context, string, string, *string) (string, error)
 	mu          sync.Mutex
 	closed      bool
 	stop        chan struct{}
@@ -36,14 +42,14 @@ func New(path string, log *slog.Logger) (*Processor, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := s.LoadPolicy()
+	b, ack, err := s.LoadPolicy()
 	if err != nil {
 		_ = s.Close()
 		return nil, err
 	}
-	p := &Processor{Store: s, classifier: RulesClassifier{}, log: log, stop: make(chan struct{})}
+	p := &Processor{Store: s, classifier: RulesClassifier{}, log: log, stop: make(chan struct{}), ack: ack, instance: id("host_")}
 	p.policy.Store(&b)
-	p.offRevision.Store(-1)
+	p.offRevision.Store(0)
 	if b.Mode == "off" {
 		p.offRevision.Store(b.Revision)
 	}
@@ -55,33 +61,62 @@ func (p *Processor) Policy() Bundle {
 	_ = json.Unmarshal(raw, &b)
 	return b
 }
-func (p *Processor) Update(ctx context.Context, b Bundle) (Bundle, error) {
-	if err := b.Validate(); err != nil {
-		return b, err
+func ackFor(b Bundle, at time.Time) wire.Ack {
+	n := 0
+	for _, s := range b.Scopes {
+		if s.Snapshot.ToolsRestricted {
+			n++
+		}
 	}
+	return wire.Ack{Schema: wire.AckSchema, AppliedRevision: b.Revision, AppliedDigest: b.Digest, AppliedAt: at, Effects: wire.AckEffects{Mode: b.Mode, Scopes: len(b.Scopes), RestrictedScopes: n}}
+}
+func (p *Processor) InstallPolicy(ctx context.Context, next wire.PolicyBundle, adopt bool) (wire.Ack, error) {
 	p.policyMu.Lock()
 	defer p.policyMu.Unlock()
-	if b.Revision != p.policy.Load().Revision {
-		return b, ErrConflict
+	if next.Revision > math.MaxInt64 {
+		return wire.Ack{}, problem("invalid_request", "revision exceeds supported integer range")
 	}
-	b.Revision++
-	// Deep copy before publishing immutable slices supplied by a caller.
-	raw, _ := json.Marshal(b)
-	var frozen Bundle
-	_ = json.Unmarshal(raw, &frozen)
-	b = frozen
-	if err := p.Store.SavePolicy(ctx, b); err != nil {
-		return b, err
+	var current *wire.PolicyBundle
+	if p.policy.Load().Revision > 0 {
+		v := wire.PolicyBundle(*p.policy.Load())
+		current = &v
 	}
-	if b.Mode == "off" {
-		p.offRevision.Store(b.Revision)
+	replayed, err := wire.CheckReplacement(current, next, adopt)
+	if err != nil {
+		return wire.Ack{}, err
 	}
-	p.policy.Store(&b)
-	return p.Policy(), nil
+	if replayed {
+		a := p.ack
+		a.Replayed = true
+		return a, nil
+	}
+	var b Bundle
+	_ = json.Unmarshal(raw(next), &b)
+	a := ackFor(b, time.Now().UTC())
+	err = p.Store.savePolicy(ctx, b, a, func() {
+		if b.Mode == "off" {
+			p.offRevision.Store(b.Revision)
+		}
+		p.policy.Store(&b)
+		p.ack = a
+	})
+	return a, err
 }
-func (p *Processor) Allows(name string) bool { return p == nil || p.policy.Load().Allows(name) }
+func (p *Processor) Update(ctx context.Context, b Bundle) (Bundle, error) {
+	_, e := p.InstallPolicy(ctx, wire.PolicyBundle(b), false)
+	return p.Policy(), e
+}
+func (p *Processor) Allows(name string) bool { return p == nil || p.Policy().Allows(name) }
 func (p *Processor) HardTools() bool {
-	return p != nil && p.policy.Load().ActiveContext.ToolsOnly != nil
+	if p == nil {
+		return false
+	}
+	for _, s := range p.Policy().Scopes {
+		if s.Snapshot.ToolsRestricted {
+			return true
+		}
+	}
+	return false
 }
 func (p *Processor) Close() error {
 	p.mu.Lock()
@@ -103,7 +138,10 @@ type Trace struct {
 	p                  *Processor
 	seat, session, run string
 	sourceRun          string
-	startRevision      int64
+	startRevision      uint64
+	conversation       string
+	requiredRevision   uint64
+	bundle             *Bundle
 	owner              bool
 	q                  chan observation
 	wake               chan struct{}
@@ -133,15 +171,18 @@ type observation struct {
 	message, part, kind, text, role, approval string
 	length                                    int
 	bundle                                    *Bundle
+	at                                        time.Time
+	completeness                              string
+	call                                      string
 }
 
 func (p *Processor) Start(seat, session, run string, owner bool) *Trace {
-	return p.start(seat, session, run, "", owner)
+	return p.StartTurn(seat, session, session, run, "", 0, owner)
 }
 func (p *Processor) StartRecovered(seat, session, sourceRun string) *Trace {
-	return p.start(seat, session, "", sourceRun, true)
+	return p.StartTurn(seat, session, session, "", sourceRun, 0, true)
 }
-func (p *Processor) start(seat, session, run, sourceRun string, owner bool) *Trace {
+func (p *Processor) StartTurn(seat, session, conversation, run, sourceRun string, required uint64, owner bool) *Trace {
 	if p == nil {
 		return nil
 	}
@@ -154,17 +195,17 @@ func (p *Processor) start(seat, session, run, sourceRun string, owner bool) *Tra
 	if p.closed {
 		return nil
 	}
-	t := &Trace{p: p, seat: seat, session: session, run: run, sourceRun: sourceRun, startRevision: b.Revision, owner: owner, q: make(chan observation, 128), wake: make(chan struct{}, 1), done: make(chan struct{})}
+	t := &Trace{p: p, seat: seat, session: session, run: run, sourceRun: sourceRun, startRevision: b.Revision, conversation: conversation, requiredRevision: required, bundle: b, owner: owner, q: make(chan observation, 128), wake: make(chan struct{}, 1), done: make(chan struct{})}
 	p.workers.Add(1)
 	go func() { defer p.workers.Done(); t.work() }()
 	return t
 }
-func (t *Trace) Push(ev chatstream.Event) {
+func (t *Trace) Push(ev chatstream.Event, completeness ...string) {
 	if t == nil || t.ended.Load() {
 		return
 	}
 	b := t.p.policy.Load()
-	if b.Mode == "off" || t.startRevision <= t.p.offRevision.Load() {
+	if b.Mode == "off" || (t.p.offRevision.Load() > 0 && t.startRevision <= t.p.offRevision.Load()) {
 		t.disabled.Store(true)
 		return
 	}
@@ -200,7 +241,10 @@ func (t *Trace) Push(ev chatstream.Event) {
 	if n > maxText {
 		txt = txt[:maxText]
 	}
-	o := observation{verb: ev.Verb, message: ev.MessageID, part: ev.PartID, kind: ev.Kind, text: strings.Clone(txt), role: ev.Role, approval: ev.ApprovalID, length: n, bundle: b}
+	o := observation{verb: ev.Verb, message: ev.MessageID, part: ev.PartID, kind: ev.Kind, text: strings.Clone(txt), role: ev.Role, approval: ev.ApprovalID, length: n, bundle: t.bundle, at: ev.Time}
+	if ev.Verb == chatstream.VerbMessageEnd && len(completeness) > 0 {
+		o.completeness = completeness[0]
+	}
 	select {
 	case t.q <- o:
 	default:
@@ -209,7 +253,7 @@ func (t *Trace) Push(ev chatstream.Event) {
 }
 
 // Card records semantic card calls without retaining request arguments.
-func (t *Trace) Card(name string) {
+func (t *Trace) Card(name string, callID ...string) {
 	if t == nil || t.ended.Load() {
 		return
 	}
@@ -218,7 +262,11 @@ func (t *Trace) Card(name string) {
 	if name == "card_ask" {
 		hint = "question"
 	}
-	o := observation{verb: "pipeline.card", kind: hint, text: name, bundle: t.p.policy.Load()}
+	key := ""
+	if len(callID) > 0 {
+		key = callID[0]
+	}
+	o := observation{verb: "pipeline.card", kind: hint, text: name, bundle: t.bundle, call: key, at: time.Now().UTC()}
 	select {
 	case t.q <- o:
 	default:
@@ -252,7 +300,7 @@ func (t *Trace) Stats() Stats {
 	s.ObservedMessages = t.observed.Load()
 	missing := int(s.ObservedMessages) - s.Decisions - s.DroppedDecisions - s.SuppressedDecisions
 	if missing > 0 {
-		if t.disabled.Load() || t.p.policy.Load().Mode == "off" || t.startRevision <= t.p.offRevision.Load() {
+		if t.disabled.Load() || t.p.policy.Load().Mode == "off" || (t.p.offRevision.Load() > 0 && t.startRevision <= t.p.offRevision.Load()) {
 			s.SuppressedDecisions += missing
 		} else {
 			s.DroppedDecisions += missing
@@ -270,6 +318,9 @@ type message struct {
 	parts         []string
 	oversized     bool
 	bundle        *Bundle
+	subject       wire.Subject
+	completeness  string
+	at            time.Time
 }
 
 func (t *Trace) work() {
@@ -283,48 +334,83 @@ func (t *Trace) work() {
 		if m == nil {
 			return
 		}
-		if t.disabled.Load() || t.p.policy.Load().Mode == "off" || t.startRevision <= t.p.offRevision.Load() {
+		if t.disabled.Load() || t.p.policy.Load().Mode == "off" || (t.p.offRevision.Load() > 0 && t.startRevision <= t.p.offRevision.Load()) {
 			t.stats.SuppressedDecisions++
+			t.gap(m.id, "off")
 			return
 		}
 		if t.lost.Load() > 0 || m.oversized {
 			t.stats.DroppedDecisions++
+			reason := "overload"
+			if m.oversized {
+				reason = "oversize"
+			}
+			t.gap(m.id, reason)
 			tainted = true
 			return
 		}
+		if m.at.IsZero() {
+			m.at = time.Now().UTC()
+		}
+		m.at = m.at.UTC()
+		if m.completeness == "" {
+			m.completeness = "complete"
+		}
+		if t.sourceRun != "" && m.completeness == "complete" {
+			m.completeness = "recovered"
+		}
+		if m.subject.Kind == "" {
+			m.subject = wire.Subject{Kind: "message", Key: m.id}
+		}
 		in := Input{Seat: t.seat, Text: m.text.String(), Hint: hint, Length: m.length, ToolCalls: m.tools, OwnerReply: t.owner}
-		d := decide(t.p.classifier, *m.bundle, in, t.session, t.run, m.id, m.parts)
+		started := time.Now()
+		d := pipelineeval.Decide(t.p.classifier, wire.PolicyBundle(*m.bundle), in, pipelineeval.Subject{Seat: t.seat, Session: t.session, Conversation: t.conversation, Run: t.run, SourceRun: t.sourceRun, Message: m.id, Subject: m.subject, Parts: m.parts, Completeness: m.completeness, ObservedAt: m.at, RequiredRevision: t.requiredRevision})
+		elapsed := time.Since(started).Microseconds()
 		if d.MustSurface && d.WouldDo.Action != "now" {
 			t.stats.InvariantViolations++
 			t.stats.DroppedDecisions++
 			t.p.log.Error("pipeline invariant violation", "run", t.run, "message", m.id)
 			return
 		}
-		if t.run == "" {
-			d.SourceRunID = t.sourceRun
-			d.Correlation = "session-message-time"
-		}
+
 		// Serialize the final off check and persistence with policy publication.
 		// This mutex is on the worker only, never the live stream.
 		t.p.policyMu.Lock()
 		// Off also cancels work that was already in classification.
-		if t.p.policy.Load().Mode == "off" || t.startRevision <= t.p.offRevision.Load() {
+		if t.p.policy.Load().Mode == "off" || (t.p.offRevision.Load() > 0 && t.startRevision <= t.p.offRevision.Load()) {
 			t.p.policyMu.Unlock()
 			t.stats.SuppressedDecisions++
+			t.gap(m.id, "off")
+			return
+		}
+		if t.lost.Load() > 0 {
+			t.p.policyMu.Unlock()
+			t.stats.DroppedDecisions++
+			tainted = true
+			t.gap(m.id, "overload")
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := t.p.Store.Save(ctx, d)
+		_, inserted, err := t.p.Store.Observe(ctx, d)
 		cancel()
 		t.p.policyMu.Unlock()
 		if err != nil {
 			t.stats.DroppedDecisions++
+			reason := "store_error"
+			if errors.Is(err, ErrIdentityConflict) {
+				reason = "tainted"
+			}
+			t.gap(m.id, reason)
 			t.p.log.Error("pipeline decision dropped", "run", t.run, "err", err)
+			return
+		}
+		if !inserted {
+			t.stats.SuppressedDecisions++
 			return
 		}
 		t.stats.Decisions++
 		t.stats.Actions[string(d.WouldDo.Action)]++
-		t.stats.ClassifyUS = append(t.stats.ClassifyUS, d.ClassifyUS)
+		t.stats.ClassifyUS = append(t.stats.ClassifyUS, elapsed)
 	}
 	flush := func() {
 		if msg != nil {
@@ -370,6 +456,10 @@ func (t *Trace) work() {
 			}
 			msg.text.WriteString(o.text)
 		case chatstream.VerbMessageEnd:
+			if msg != nil {
+				msg.at = o.at
+				msg.completeness = o.completeness
+			}
 			flush()
 			ignored = false
 		case chatstream.VerbApprovalRequest, chatstream.VerbRunError, "pipeline.card":
@@ -379,17 +469,34 @@ func (t *Trace) work() {
 				key = o.part
 			}
 			if o.verb == chatstream.VerbRunError {
+				if msg != nil {
+					msg.completeness = "errored"
+					msg.at = o.at
+					flush()
+				}
 				hint = "error"
 				key = "error"
 			}
 			if o.verb == "pipeline.card" {
 				hint = o.kind
-				key = id("card_")
+				key = o.call
+				if key == "" {
+					t.gap("", "tainted")
+					return
+				}
 			}
-			m := &message{id: t.run + ":" + hint + ":" + key, bundle: o.bundle, length: o.length}
+			kind := hint
+			if o.verb == "pipeline.card" {
+				kind = "card"
+			}
+			m := &message{subject: wire.Subject{Kind: kind, Key: key}, bundle: o.bundle, length: o.length, at: o.at, oversized: o.length > maxText}
 			m.text.WriteString(o.text)
 			submit(m, hint)
 		case chatstream.VerbRunFinish, chatstream.VerbRunAbort:
+			if msg != nil {
+				msg.completeness = "aborted"
+				msg.at = o.at
+			}
 			flush()
 		}
 	}
@@ -408,9 +515,13 @@ func (t *Trace) work() {
 				case o := <-t.q:
 					consume(o)
 				default:
+					if msg != nil {
+						msg.completeness = "aborted"
+					}
 					flush()
 					if t.lost.Load() > 0 && !tainted {
 						t.stats.DroppedDecisions++
+						t.gap("", "overload")
 					}
 					return
 				}
@@ -419,12 +530,41 @@ func (t *Trace) work() {
 	}
 }
 
-// Deny logs every enforcement decision synchronously on the tool-request path,
-// outside turn.push. Failure is returned so callers can report the audit failure.
-func (p *Processor) Deny(ctx context.Context, seat, session, run, tool, transport string, b Bundle) error {
+func (t *Trace) gap(message, reason string) {
+	var run *string
+	if t.run != "" {
+		run = &t.run
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if e := t.p.Store.Gap(ctx, wire.Gap{Schema: wire.GapSchema, ID: id("gap_"), At: time.Now().UTC(), Seat: t.seat, Session: t.session, RunID: run, MessageID: message, Reason: reason}); e != nil {
+		t.p.log.Error("pipeline gap persistence failed", "err", e)
+	}
+}
+func (p *Processor) Deny(ctx context.Context, seat, session, run, tool, transport string, b Bundle, details ...DenialDetails) error {
 	if p == nil {
 		return errors.New("pipeline unavailable")
 	}
-	p.log.Warn("context tool denied", "seat", seat, "session", session, "run", run, "tool", tool, "transport", transport, "context", b.ActiveContext.Profile, "revision", b.Revision)
-	return p.Store.Deny(ctx, Denial{ID: id("deny_"), At: time.Now().UTC(), Seat: seat, Session: session, RunID: run, Tool: tool, Transport: transport, Context: b.ActiveContext.Profile, Revision: b.Revision, Reason: "tool is outside active_context.tools_only"})
+	enforcement := "call-deny"
+	if transport == "native-permission" {
+		transport = "native"
+		enforcement = "permission-deny"
+	}
+	if transport == "mcp" {
+		transport = "mcp-proxy"
+	}
+	snap := b.Resolve(seat, session, time.Now())
+	d := DenialDetails{}
+	if len(details) > 0 {
+		d = details[0]
+	}
+	if d.SnapshotID == "" {
+		d.SnapshotID = snap.Snapshot.ID
+	}
+	if d.Enforcement != "" {
+		enforcement = d.Enforcement
+	}
+	return p.Store.Deny(ctx, Denial{Schema: wire.DenialSchema, ID: id("deny_"), At: time.Now().UTC(), Runtime: "seat-host", Seat: seat, Session: session, ConversationID: d.Conversation, CallID: d.Call, RunID: run, Tool: tool, Transport: transport, Enforcement: enforcement, SnapshotID: d.SnapshotID, PolicyRevision: b.Revision, Reason: "tool is outside the active context's tools_only"})
 }
+
+type DenialDetails struct{ Conversation, Call, Enforcement, SnapshotID string }

@@ -13,8 +13,10 @@ github.com/hollis-labs/libs/agent/core v0.5.0 h1:bk2GAHef+lH5ihYKBnQpir5SZoeRNTp
 github.com/hollis-labs/libs/agent/core v0.5.0/go.mod h1:AHtYM1ZFiaAVnPQYaZjJrI8trpmwomFMPknACIUe+4Y=
 github.com/hollis-labs/libs/agent/desk v0.1.0 h1:FwwMKVy1yvgDwkeLoEsKWfqQRL5KJ2+1BnolFXwcQ1I=
 github.com/hollis-labs/libs/agent/desk v0.1.0/go.mod h1:qxS+mHoXWnjobirZGKqea8BroZs03RMImfU86SAMx0U=
-github.com/hollis-labs/libs/agent/steer v0.1.0 h1:iMyWB2DKCMbCa7HDM1o0Pt8iQsVGxiQYvahT2wwRiGQ=
-github.com/hollis-labs/libs/agent/steer v0.1.0/go.mod h1:Eavm25W01c62JU6vUMqmrXecU/fd8phZwQeOVbebB6w=
+github.com/hollis-labs/libs/agent/pipeline v0.1.0 h1:rZwAZ+GK6zgPj+63+OWd+43w0Nmn+f6UopzeRxNcXeQ=
+github.com/hollis-labs/libs/agent/pipeline v0.1.0/go.mod h1:ZshciShYNyyTGMSytSwW4P4UIO47mjtfySW9txBxgHU=
+github.com/hollis-labs/libs/agent/steer v0.2.0 h1:Sv3o90389UOqTZCccs+AxXyx8ScA/WWDjqaASgNLwQ4=
+github.com/hollis-labs/libs/agent/steer v0.2.0/go.mod h1:Eavm25W01c62JU6vUMqmrXecU/fd8phZwQeOVbebB6w=
 github.com/hollis-labs/libs/core/panics v0.1.0 h1:mWJ9yPTRCBsLFprCNGIJrroehfh/g3UaDmLEH6gncB8=
 github.com/hollis-labs/libs/core/panics v0.1.0/go.mod h1:KugNEagpx3eqC72FOyQrrTcIzGD+hJb+EXkSV6jP4jU=
 github.com/hollis-labs/libs/core/store v0.1.0 h1:kcTrDBmi7ciKaSNCkWjrE+Uff6r10ZkJWg2+ot5gpSk=

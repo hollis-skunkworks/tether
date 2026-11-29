@@ -5,7 +5,8 @@ go 1.26.11
 require (
 	github.com/hollis-labs/libs/agent/chat v0.3.1
 	github.com/hollis-labs/libs/agent/desk v0.1.0
-	github.com/hollis-labs/libs/agent/steer v0.1.0
+	github.com/hollis-labs/libs/agent/pipeline v0.1.0
+	github.com/hollis-labs/libs/agent/steer v0.2.0
 	github.com/hollis-labs/libs/ui/ui-go v0.4.0
 	modernc.org/sqlite v1.60.1
 )

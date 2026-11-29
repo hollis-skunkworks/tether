@@ -98,6 +98,7 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 	if err != nil {
 		return err
 	}
+	h.SetHistoryLog(st)
 	h.SetService(svc)
 	// One owner; the bearer token (when set) is the boundary.
 	ch, err := chat.NewHandler(svc, func(context.Context, string, chat.Permission) error { return nil })

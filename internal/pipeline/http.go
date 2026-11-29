@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
+
+	wire "github.com/hollis-labs/libs/agent/pipeline"
 )
 
 func respond(w http.ResponseWriter, status int, v any) {
@@ -16,170 +19,187 @@ func respond(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 func apiError(w http.ResponseWriter, err error) {
-	status := 500
-	if errors.Is(err, ErrNotFound) {
-		status = 404
+	var p *wire.Error
+	if !errors.As(err, &p) {
+		p = problem("unavailable", "pipeline storage unavailable")
+		p.Retryable = true
 	}
-	if errors.Is(err, ErrConflict) {
-		status = 409
-	}
-	respond(w, status, map[string]string{"error": err.Error()})
+	respond(w, p.StatusCode(), p)
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil {
-		return err
+	data, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if e != nil {
+		return problem("payload_too_large", "request exceeds 1 MiB")
 	}
-	var extra any
-	if err := d.Decode(&extra); err != io.EOF {
-		return errors.New("expected one JSON object")
+	if e = wire.Decode(data, v); e != nil {
+		if _, ok := v.(*wire.FeedbackRequest); ok {
+			var scope struct {
+				Scope string `json:"scope"`
+			}
+			if json.Unmarshal(data, &scope) == nil && scope.Scope != "log-only" {
+				return problem("scope_unsupported", "feedback supports only log-only scope")
+			}
+		}
+		return e
 	}
 	return nil
 }
 func query(r *http.Request) (Query, error) {
 	v := r.URL.Query()
-	q := Query{Seat: v.Get("seat"), Session: v.Get("session"), Run: v.Get("run"), Message: v.Get("message"), Class: v.Get("class")}
-	for k, dst := range map[string]*int64{"after": &q.After, "before": &q.Before} {
+	q := Query{Seat: v.Get("seat"), Session: v.Get("session"), Conversation: v.Get("conversation"), Runs: v["run"], Messages: v["message"], Class: v.Get("kind"), Urgency: v.Get("urgency"), Action: v.Get("action"), Subject: v.Get("subject"), Completeness: v.Get("completeness"), Feedback: v.Get("feedback"), Context: v.Get("context"), Limit: 100}
+	bad := func(s string) (Query, error) { return q, problem("invalid_request", s) }
+	if len(q.Runs) > 50 || len(q.Messages) > 100 {
+		return bad("too many run or message filters")
+	}
+	for k, dst := range map[string]*uint64{"after": &q.After, "before": &q.Before} {
 		if s := v.Get(k); s != "" {
-			n, err := strconv.ParseInt(s, 10, 64)
-			if err != nil || n < 0 {
-				return q, fmt.Errorf("invalid %s", k)
+			n, e := strconv.ParseUint(s, 10, 63)
+			if e != nil {
+				return bad("invalid " + k)
 			}
 			*dst = n
 		}
 	}
 	if s := v.Get("limit"); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 1 || n > 1000 {
-			return q, errors.New("limit must be 1..1000")
+		n, e := strconv.Atoi(s)
+		if e != nil || n < 1 || n > 500 {
+			return bad("limit must be 1..500")
 		}
 		q.Limit = n
 	}
 	for k, dst := range map[string]*time.Time{"since": &q.Since, "until": &q.Until} {
 		if s := v.Get(k); s != "" {
-			var err error
-			*dst, err = time.Parse(time.RFC3339Nano, s)
-			if err != nil {
-				return q, fmt.Errorf("invalid %s timestamp", k)
+			t, e := time.Parse(time.RFC3339Nano, s)
+			if e != nil {
+				return bad("invalid " + k)
 			}
+			*dst = t
 		}
 	}
-	if q.Class != "" && !validKind(q.Class) {
-		return q, errors.New("invalid class")
+	if s := v.Get("must_surface"); s != "" {
+		b, e := strconv.ParseBool(s)
+		if e != nil {
+			return bad("invalid must_surface")
+		}
+		q.MustSurface = &b
+	}
+	if s := v.Get("confidence_lt"); s != "" {
+		n, e := strconv.ParseFloat(s, 64)
+		if e != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 1 {
+			return bad("invalid confidence_lt")
+		}
+		q.ConfidenceLT = &n
+	}
+	for k, allowed := range map[string][]string{"kind": {"result", "failure", "question", "progress", "notice"}, "urgency": {"low", "normal", "high", "critical"}, "action": {"now", "merge", "hold", "digest", "file"}, "subject": {"message", "approval", "error", "card"}, "completeness": {"complete", "aborted", "errored", "recovered"}, "feedback": {"none", "any", "right", "wrong"}} {
+		if s := v.Get(k); s != "" {
+			ok := false
+			for _, x := range allowed {
+				if x == s {
+					ok = true
+				}
+			}
+			if !ok {
+				return bad("invalid " + k)
+			}
+		}
 	}
 	return q, nil
 }
 func (p *Processor) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /policy", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, p.Policy()) })
+	mux.HandleFunc("GET /policy", func(w http.ResponseWriter, r *http.Request) {
+		p.policyMu.Lock()
+		b := p.Policy()
+		a := p.ack
+		p.policyMu.Unlock()
+		if b.Revision == 0 {
+			e := problem("unavailable", "no Surface policy has been applied; local shadow bootstrap is active")
+			e.Details = map[string]any{"applied_revision": 0}
+			apiError(w, e)
+			return
+		}
+		respond(w, 200, wire.PolicyState{Schema: wire.PolicySchema, Writer: b.Writer, AppliedRevision: b.Revision, AppliedDigest: b.Digest, AppliedAt: a.AppliedAt, Bundle: wire.PolicyBundle(b)})
+	})
 	mux.HandleFunc("PUT /policy", func(w http.ResponseWriter, r *http.Request) {
-		var b Bundle
-		if err := decode(w, r, &b); err != nil {
-			respond(w, 400, map[string]string{"error": err.Error()})
+		var b wire.PolicyBundle
+		if e := decode(w, r, &b); e != nil {
+			apiError(w, e)
 			return
 		}
-		if err := b.Validate(); err != nil {
-			respond(w, 400, map[string]string{"error": err.Error()})
+		a, e := p.InstallPolicy(r.Context(), b, r.Header.Get("X-Adopt-Writer") == "true")
+		if e != nil {
+			apiError(w, e)
 			return
 		}
-		b, err := p.Update(r.Context(), b)
-		if err != nil {
-			apiError(w, err)
-			return
-		}
-		respond(w, 200, b)
+		respond(w, 200, a)
 	})
 	mux.HandleFunc("GET /decisions", func(w http.ResponseWriter, r *http.Request) {
-		q, err := query(r)
-		if err != nil {
-			respond(w, 400, map[string]string{"error": err.Error()})
+		q, e := query(r)
+		if e != nil {
+			apiError(w, e)
 			return
 		}
-		rows, err := p.Store.List(r.Context(), q)
-		if err != nil {
-			apiError(w, err)
+		p.policyMu.Lock()
+		page, e := p.Store.Page(r.Context(), q)
+		p.policyMu.Unlock()
+		if e != nil {
+			apiError(w, e)
 			return
 		}
-		respond(w, 200, map[string]any{"decisions": rows})
+		respond(w, 200, page)
 	})
 	mux.HandleFunc("GET /decisions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		d, err := p.Store.Get(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apiError(w, err)
+		d, e := p.Store.Detail(r.Context(), r.PathValue("id"))
+		if e != nil {
+			apiError(w, e)
 			return
 		}
 		respond(w, 200, d)
 	})
 	mux.HandleFunc("POST /decisions/{id}/feedback", func(w http.ResponseWriter, r *http.Request) {
-		var f Feedback
-		if err := decode(w, r, &f); err != nil {
-			respond(w, 400, map[string]string{"error": err.Error()})
+		var f wire.FeedbackRequest
+		if e := decode(w, r, &f); e != nil {
+			apiError(w, e)
 			return
 		}
-		if err := validateFeedback(f); err != nil {
-			respond(w, 400, map[string]string{"error": err.Error()})
+		out, e := p.Store.RecordFeedback(r.Context(), r.PathValue("id"), f)
+		if e != nil {
+			apiError(w, e)
 			return
 		}
-		f.DecisionID = r.PathValue("id")
-		f, err := p.Store.Feedback(r.Context(), f)
-		if err != nil {
-			apiError(w, err)
-			return
+		status := 201
+		if out.Replayed {
+			status = 200
 		}
-		respond(w, 201, f)
+		respond(w, status, out)
 	})
 	mux.HandleFunc("GET /decisions/export", p.export)
 	mux.HandleFunc("GET /decisions/events", p.events)
-	mux.HandleFunc("GET /decisions/replay", p.replay)
+	mux.HandleFunc("GET /events", p.events)
+	mux.HandleFunc("POST /replays", p.replay)
 	mux.HandleFunc("GET /denials", func(w http.ResponseWriter, r *http.Request) {
-		ds, err := p.Store.Denials(r.Context(), r.URL.Query().Get("seat"))
-		if err != nil {
-			apiError(w, err)
+		q, e := query(r)
+		if e != nil {
+			apiError(w, e)
 			return
 		}
-		respond(w, 200, map[string]any{"denials": ds})
+		ds, e := p.Store.QueryDenials(r.Context(), q.Seat, q.Session, r.URL.Query().Get("tool"), q.Since, q.Before, q.Limit)
+		if e != nil {
+			apiError(w, e)
+			return
+		}
+		respond(w, 200, wire.Denials{Denials: ds})
 	})
 }
-func validateFeedback(f Feedback) error {
-	if f.Verdict != "right" && f.Verdict != "wrong" {
-		return errors.New("verdict must be right or wrong")
-	}
-	if f.Scope != "" && f.Scope != "log-only" {
-		return errors.New("feedback supports only log-only scope; it never changes policy")
-	}
-	if len(f.Comment) > 4096 || len(f.Reasons) > 32 {
-		return errors.New("feedback too large")
-	}
-	for k, v := range f.Corrected {
-		ok := false
-		switch k {
-		case "kind":
-			ok = validKind(v)
-		case "urgency":
-			ok = validUrgency(v)
-		case "action":
-			ok = v == "now" || v == "merge" || v == "hold" || v == "digest" || v == "file"
-		case "transform":
-			ok = v == "none" || v == "card" || v == "summary"
-		case "topic":
-			ok = len(v) <= 256
-		}
-		if !ok {
-			return fmt.Errorf("invalid correction %s", k)
-		}
-	}
-	return nil
-}
 func (p *Processor) export(w http.ResponseWriter, r *http.Request) {
-	q, err := query(r)
-	if err != nil {
-		respond(w, 400, map[string]string{"error": err.Error()})
+	q, e := query(r)
+	if e != nil {
+		apiError(w, e)
 		return
 	}
 	q.Limit = 500
-	rows, err := p.Store.List(r.Context(), q)
-	if err != nil {
-		apiError(w, err)
+	rows, e := p.Store.List(r.Context(), q)
+	if e != nil {
+		apiError(w, e)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -187,66 +207,89 @@ func (p *Processor) export(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	for len(rows) > 0 {
 		for _, d := range rows {
-			if err = enc.Encode(d); err != nil {
+			if enc.Encode(d) != nil {
 				return
 			}
 		}
 		q.Before = rows[len(rows)-1].Sequence
-		rows, err = p.Store.List(r.Context(), q)
-		if err != nil {
-			p.log.Error("pipeline export interrupted", "err", err)
+		rows, e = p.Store.List(r.Context(), q)
+		if e != nil {
+			p.log.Error("pipeline export interrupted", "err", e)
 			return
 		}
 	}
 }
 
-// events is a separate SSE stream, resumable by database sequence. Slow clients
-// consume no live-turn capacity. History lookup remains authoritative.
+// The global cursor is intentionally not filtered: a filter must never prevent
+// a client from advancing across unrelated events or observing a policy change.
 func (p *Processor) events(w http.ResponseWriter, r *http.Request) {
-	q, err := query(r)
-	if err != nil {
-		respond(w, 400, map[string]string{"error": err.Error()})
+	q, e := query(r)
+	if e != nil {
+		apiError(w, e)
 		return
 	}
-	if last := r.Header.Get("Last-Event-ID"); last != "" {
-		n, e := strconv.ParseInt(last, 10, 64)
-		if e != nil || n < 0 {
-			respond(w, 400, map[string]string{"error": "invalid Last-Event-ID"})
+	if s := r.Header.Get("Last-Event-ID"); s != "" {
+		q.After, e = strconv.ParseUint(s, 10, 63)
+		if e != nil {
+			apiError(w, problem("invalid_request", "invalid Last-Event-ID"))
 			return
 		}
-		q.After = n
 	}
-	q.Asc = true
-	q.Before = 0
-	q.Limit = 100
+	p.policyMu.Lock()
+	head, e := p.Store.Head(r.Context())
+	b := p.Policy()
+	p.policyMu.Unlock()
+	if e != nil {
+		apiError(w, e)
+		return
+	}
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	write := func(ev wire.Event, durable bool) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if durable {
+			if _, e := fmt.Fprintf(w, "id: %d\n", ev.Seq); e != nil {
+				return e
+			}
+		}
+		_, e := fmt.Fprintf(w, "event: pipeline.event\ndata: %s\n\n", raw(ev))
+		return e
+	}
+	// Hello is a snapshot, not an acknowledgment of replay. No SSE id prevents
+	// reconnect after hello from skipping the still-undelivered backlog.
+	if write(wire.Event{Schema: wire.EventSchema, Type: "hello", At: time.Now().UTC(), Hello: &wire.Hello{Head: head, PolicyRevision: b.Revision, PolicyDigest: b.Digest, Instance: p.instance}}, false) != nil {
+		return
+	}
+	if rc.Flush() != nil {
+		return
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		rows, e := p.Store.List(r.Context(), q)
+		p.policyMu.Lock()
+		events, e := p.Store.Events(r.Context(), q.After)
+		p.policyMu.Unlock()
 		if e != nil {
 			return
 		}
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if len(rows) == 0 {
+		for _, ev := range events {
+			if write(ev, true) != nil {
+				return
+			}
+			q.After = ev.Seq
+		}
+		if len(events) == 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if _, e = fmt.Fprint(w, ": heartbeat\n\n"); e != nil {
 				return
 			}
 		}
-		for _, d := range rows {
-			raw, _ := json.Marshal(map[string]any{"id": d.ID, "seat": d.Seat, "session": d.Session, "run_id": d.RunID, "message_id": d.MessageID})
-			if _, e = fmt.Fprintf(w, "id: %d\nevent: pipeline.decision\ndata: %s\n\n", d.Sequence, raw); e != nil {
-				return
-			}
-			q.After = d.Sequence
-		}
 		if rc.Flush() != nil {
 			return
 		}
-		if len(rows) == q.Limit {
+		if len(events) >= 500 {
 			continue
 		}
 		select {
@@ -257,67 +300,4 @@ func (p *Processor) events(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 		}
 	}
-}
-
-type Agreement struct {
-	Compared int      `json:"compared"`
-	Agreed   int      `json:"agreed"`
-	Rate     *float64 `json:"rate"`
-}
-
-// replay reports agreement against the most recent owner feedback per decision.
-// It does not reclassify from an excerpt or train/update policy.
-func (p *Processor) replay(w http.ResponseWriter, r *http.Request) {
-	q, err := query(r)
-	if err != nil {
-		respond(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	q.Limit = 500
-	out := map[string]*Agreement{}
-	for _, k := range []string{"kind", "urgency", "action", "transform", "topic"} {
-		out[k] = &Agreement{}
-	}
-	reviewed := 0
-	for {
-		rows, e := p.Store.List(r.Context(), q)
-		if e != nil {
-			apiError(w, e)
-			return
-		}
-		if len(rows) == 0 {
-			break
-		}
-		for _, d := range rows {
-			if len(d.Feedback) == 0 {
-				continue
-			}
-			reviewed++
-			f := d.Feedback[len(d.Feedback)-1]
-			labels := map[string]string{"action": string(d.WouldDo.Action), "transform": d.WouldDo.Transform, "topic": d.WouldDo.Topic}
-			for _, c := range d.Classified {
-				labels[c.Facet] = c.Label
-			}
-			for k, a := range out {
-				corrected, ok := f.Corrected[k]
-				if ok {
-					a.Compared++
-					if corrected == labels[k] {
-						a.Agreed++
-					}
-				} else if f.Verdict == "right" {
-					a.Compared++
-					a.Agreed++
-				}
-			}
-		}
-		q.Before = rows[len(rows)-1].Sequence
-	}
-	for _, a := range out {
-		if a.Compared > 0 {
-			rate := float64(a.Agreed) / float64(a.Compared)
-			a.Rate = &rate
-		}
-	}
-	respond(w, 200, map[string]any{"basis": "latest owner feedback against recorded shadow proposals; no reclassification or learning", "reviewed": reviewed, "facets": out})
 }

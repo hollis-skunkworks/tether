@@ -13,6 +13,7 @@ import (
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
+	wire "github.com/hollis-labs/libs/agent/pipeline"
 	chatstream "github.com/hollis-labs/libs/ui/ui-go/chatstream"
 	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
 	"github.com/hollis-skunkworks/seat-host/internal/seats"
@@ -40,7 +41,7 @@ func TestPipelinePreservesFakeAgentWireExactly(t *testing.T) {
 	}
 	b := h.pipeline.Policy()
 	b.Mode = "off"
-	if _, err = h.pipeline.Update(context.Background(), b); err != nil {
+	if _, err = h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 		t.Fatal(err)
 	}
 	off := newTurn(nil, nil, "", "wire-test", "", "")
@@ -81,8 +82,9 @@ func TestHardAllowlistFiltersListAndRejectsStaleCalls(t *testing.T) {
 		t.Fatal("no-list behavior changed", w.Body.String())
 	}
 	b := h.pipeline.Policy()
-	b.ActiveContext.ToolsOnly = []string{"notes_read"}
-	if _, err := h.pipeline.Update(context.Background(), b); err != nil {
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{"notes_read"}
+	if _, err := h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 		t.Fatal(err)
 	}
 	w := post(list)
@@ -110,7 +112,7 @@ func TestHardAllowlistFiltersListAndRejectsStaleCalls(t *testing.T) {
 		}
 	}
 	ds, err := h.pipeline.Store.Denials(context.Background(), "skills")
-	if err != nil || len(ds) != 1 || ds[0].Tool != "desk_close" || ds[0].Context != b.ActiveContext.Profile {
+	if err != nil || len(ds) != 2 || ds[0].Tool != "desk_close" || ds[0].SnapshotID != h.pipeline.Policy().Scopes[0].Snapshot.ID {
 		t.Fatalf("audit %v %v", ds, err)
 	}
 }
@@ -118,8 +120,9 @@ func TestHardAllowlistPrecedesNativeStandingGrant(t *testing.T) {
 	h := testHost(t)
 	h.grants.items = []ToolGrant{{Seat: "designer", Tool: "Write", CreatedAt: time.Now()}}
 	b := h.pipeline.Policy()
-	b.ActiveContext.ToolsOnly = []string{"Read"}
-	if _, err := h.pipeline.Update(context.Background(), b); err != nil {
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{"Read"}
+	if _, err := h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 		t.Fatal(err)
 	}
 	s := newSession(h, Record{ID: "native", Seat: "designer"})
@@ -167,15 +170,17 @@ func TestPipelineHTTPAuthPolicyAndFeedback(t *testing.T) {
 		}
 	}
 	b := h.pipeline.Policy()
-	b.ActiveContext.ToolsOnly = []string{"Read"}
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{"Read"}
+	b = sealHostPolicy(b)
 	raw, _ := json.Marshal(b)
 	if w := request("PUT", "/policy", string(raw), "token"); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if w := request("PUT", "/policy", string(raw), "token"); w.Code != 409 {
-		t.Fatal("stale write accepted", w.Body.String())
+	if w := request("PUT", "/policy", string(raw), "token"); w.Code != 200 {
+		t.Fatal("idempotent write rejected", w.Body.String())
 	}
-	if w := request("GET", "/policy/effective?native=Read&native=Write&external=remote_delete", "", "token"); !strings.Contains(w.Body.String(), "denied-on-ask") || !strings.Contains(w.Body.String(), "advisory") {
+	if w := request("GET", "/policy/effective?native=Read&native=Write&external=remote_delete", "", "token"); strings.Contains(w.Body.String(), "denied-on-ask") || !strings.Contains(w.Body.String(), "advisory") {
 		t.Fatal(w.Body.String())
 	}
 	tr := h.pipeline.Start("designer", "s", "http-run", true)
@@ -190,28 +195,26 @@ func TestPipelineHTTPAuthPolicyAndFeedback(t *testing.T) {
 	}
 	d := rows[0]
 	path := "/decisions/" + d.ID + "/feedback"
-	if w := request("POST", path, `{"verdict":"wrong","scope":"everywhere"}`, "token"); w.Code != 400 {
+	if w := request("POST", path, `{"verdict":"wrong","scope":"everywhere"}`, "token"); w.Code != 422 {
 		t.Fatal("feedback was allowed to configure policy")
 	}
-	w := request("POST", path, `{"verdict":"wrong","corrected":{"kind":"notice"},"comment":"routine"}`, "token")
+	w := request("POST", path, `{"client_request_id":"feedback-1","scope":"log-only","reasons":[],"verdict":"wrong","corrected":{"kind":"notice"},"comment":"routine"}`, "token")
 	if w.Code != 201 || !strings.Contains(w.Body.String(), "log-only") {
 		t.Fatal(w.Body.String())
 	}
 	w = request("GET", "/decisions?message=message&seat=designer", "", "token")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "routine") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"feedback_count":1`) {
 		t.Fatal(w.Body.String())
 	}
 	w = request("GET", "/decisions/export?run=http-run", "", "token")
 	if w.Header().Get("Content-Type") != "application/x-ndjson" || !strings.Contains(w.Body.String(), d.ID) {
 		t.Fatal(w.Body.String())
 	}
-	w = request("GET", "/decisions/replay?seat=designer", "", "token")
-	var report struct {
-		Facets map[string]struct{ Compared, Agreed int }
+	w = request("GET", "/decisions/"+d.ID, "", "token")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "routine") {
+		t.Fatal(w.Body.String())
 	}
-	if err = json.Unmarshal(w.Body.Bytes(), &report); err != nil || report.Facets["kind"].Compared != 1 || report.Facets["kind"].Agreed != 0 || report.Facets["urgency"].Compared != 0 {
-		t.Fatalf("report: %s %v", w.Body.String(), err)
-	}
+
 	if h.pipeline.Policy().Revision != 1 {
 		t.Fatal("feedback mutated policy")
 	}
@@ -223,8 +226,9 @@ func TestNativeAllowlistAllowsKnownAndDeniesUnknown(t *testing.T) {
 			h := testHost(t)
 			h.grants.items = []ToolGrant{{Seat: "designer", Tool: "Write", CreatedAt: time.Now()}}
 			b := h.pipeline.Policy()
-			b.ActiveContext.ToolsOnly = []string{"Write"}
-			if _, err := h.pipeline.Update(context.Background(), b); err != nil {
+			b.Scopes[0].Snapshot.ToolsRestricted = true
+			b.Scopes[0].Snapshot.ToolsOnly = []string{"Write"}
+			if _, err := h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 				t.Fatal(err)
 			}
 			s := newSession(h, Record{ID: "native", Seat: "designer"})
@@ -255,8 +259,9 @@ func TestHardAllowlistRejectsUnfilterableToolList(t *testing.T) {
 	s.mcpTools = allowedTools(seats.Seat{})
 	h.sessions[s.rec.ID] = s
 	b := h.pipeline.Policy()
-	b.ActiveContext.ToolsOnly = []string{}
-	if _, err := h.pipeline.Update(context.Background(), b); err != nil {
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{}
+	if _, err := h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest("POST", "/mcp/s/tools", strings.NewReader(`{"id":1,"method":"tools/list"}`))
@@ -272,8 +277,9 @@ func TestAllowlistDenialsRemainInTelemetryWhenRecordingOff(t *testing.T) {
 	h := testHost(t)
 	b := h.pipeline.Policy()
 	b.Mode = "off"
-	b.ActiveContext.ToolsOnly = []string{}
-	if _, err := h.pipeline.Update(context.Background(), b); err != nil {
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{}
+	if _, err := h.pipeline.Update(context.Background(), sealHostPolicy(b)); err != nil {
 		t.Fatal(err)
 	}
 	s := newSession(h, Record{ID: "off", Seat: "designer"})
@@ -291,4 +297,39 @@ func TestAllowlistDenialsRemainInTelemetryWhenRecordingOff(t *testing.T) {
 		var record RunRecord
 		return json.Unmarshal(bytes.TrimSpace(raw), &record) == nil && record.Pipeline.AllowlistDenials == 1 && record.Pipeline.Decisions == 0
 	})
+}
+
+func sealHostPolicy(b pipeline.Bundle) pipeline.Bundle {
+	b.Revision++
+	b.Writer = "host-test"
+	for i := range b.Scopes {
+		b.Scopes[i].Snapshot.ID, _ = wire.SnapshotID(b.Scopes[i].Snapshot)
+	}
+	b.Digest, _ = wire.Digest(wire.PolicyBundle(b))
+	return b
+}
+
+func TestPipelineSeesCancellationBeforeSyntheticMessageEnd(t *testing.T) {
+	h := testHost(t)
+	s := newSession(h, Record{ID: "cancel", Seat: "designer", ConversationID: "conversation"})
+	h.sessions["cancel"] = s
+	run, e := s.Start(context.Background(), chat.Turn{RunID: "cancel-run", ConversationID: "conversation", Text: "long"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cancelled := false
+	for ev, e := range run.Events() {
+		if e != nil {
+			t.Fatal(e)
+		}
+		if ev.Verb == chatstream.VerbPartDelta && !cancelled {
+			cancelled = true
+			run.Cancel()
+		}
+	}
+	run.(*turn).pipeline.Stats()
+	rows, e := h.pipeline.Store.List(context.Background(), pipeline.Query{Run: "cancel-run"})
+	if e != nil || len(rows) != 1 || rows[0].Completeness != "aborted" || rows[0].Confidence > .5 {
+		t.Fatal(rows, e)
+	}
 }

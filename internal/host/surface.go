@@ -143,12 +143,13 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	if h.pipeline != nil {
 		policy = h.pipeline.Policy()
 	}
+	snapshot := policy.Resolve(s.rec.Seat, s.rec.ID, time.Now()).Snapshot
 	if req.Method == "tools/call" && !tools.allows(req.Params.Name) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": req.ID,
 			"error": map[string]any{"code": -32601, "message": "tool " + req.Params.Name + " is not granted to this seat"}})
 		return
 	}
-	if req.Method == "tools/call" && !policy.Allows(req.Params.Name) {
+	if req.Method == "tools/call" && !snapshot.AllowsTool(req.Params.Name, policy.Floor) {
 		rec := s.record()
 		runID := ""
 		if current != nil {
@@ -156,7 +157,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 			current.recordPipelineDenial()
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		auditErr := h.pipeline.Deny(ctx, rec.Seat, rec.ID, runID, req.Params.Name, "mcp", policy)
+		auditErr := h.pipeline.Deny(ctx, rec.Seat, rec.ID, runID, req.Params.Name, "mcp", policy, pipeline.DenialDetails{Conversation: rec.ConversationID, SnapshotID: snapshot.ID, Call: string(req.ID)})
 		cancel()
 		message := "tool " + req.Params.Name + " denied by active_context.tools_only"
 		if auditErr != nil {
@@ -192,8 +193,25 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(resp.Body)
 	if req.Method == "tools/list" && resp.StatusCode == http.StatusOK {
-		filtered := filterToolListBy(data, func(name string) bool { return tools.allows(name) && policy.Allows(name) })
-		if filtered == nil && policy.ActiveContext.ToolsOnly != nil {
+		filtered := filterToolListBy(data, func(name string) bool {
+			allowed := snapshot.AllowsTool(name, policy.Floor)
+			if !allowed {
+				rec := s.record()
+				run := ""
+				if current != nil {
+					run = current.runID
+					current.recordPipelineDenial()
+				}
+				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				err := h.pipeline.Deny(ctx, rec.Seat, rec.ID, run, name, "mcp-proxy", policy, pipeline.DenialDetails{Conversation: rec.ConversationID, SnapshotID: snapshot.ID, Call: string(req.ID), Enforcement: "offer-filter"})
+				cancel()
+				if err != nil {
+					h.log.Error("offer denial audit failed", "err", err)
+				}
+			}
+			return tools.allows(name) && allowed
+		})
+		if filtered == nil && snapshot.ToolsRestricted {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32603, "message": "cannot safely filter upstream tool list"}})
 			return
 		}
@@ -209,7 +227,7 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 	if req.Method == "tools/call" {
 		if current != nil && (req.Params.Name == "card_ask" || req.Params.Name == "card_show" || req.Params.Name == "card_update") && resp.StatusCode == http.StatusOK {
 			current.mu.Lock()
-			current.pipeline.Card(req.Params.Name)
+			current.pipeline.Card(req.Params.Name, string(req.ID))
 			current.mu.Unlock()
 		}
 		h.log.Info("surface tool call", "session", s.rec.ID, "tool", req.Params.Name, "ms", time.Since(started).Milliseconds(), "status", resp.StatusCode)
