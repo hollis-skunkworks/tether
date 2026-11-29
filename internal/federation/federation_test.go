@@ -71,3 +71,29 @@ func TestLoadValidatesAndNeverEchoesTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRefusesOneTokenBothWays(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "both", "secret-both-ways\n")
+	write(t, dir, "copy", "secret-both-ways")
+	write(t, dir, "from-beta", "secret-from-beta")
+	path := filepath.Join(dir, "peers.json")
+	for name, files := range map[string][2]string{
+		"same file":           {"both", "both"},
+		"same file, two ways": {"both", filepath.Join(dir, "both")},
+		"same token":          {"both", "copy"},
+	} {
+		write(t, dir, "peers.json", `{"peers":[{"instance":"beta","url":"http://x:1","send_token_file":"`+files[0]+`","accept_token_file":"`+files[1]+`"}]}`)
+		_, err := Load(path, "alpha")
+		if err == nil || !strings.Contains(err.Error(), "one token per direction") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: the error echoes the token: %v", name, err)
+		}
+	}
+	write(t, dir, "peers.json", `{"peers":[{"instance":"beta","url":"http://x:1","send_token_file":"both","accept_token_file":"from-beta"}]}`)
+	if _, err := Load(path, "alpha"); err != nil {
+		t.Fatal(err)
+	}
+}

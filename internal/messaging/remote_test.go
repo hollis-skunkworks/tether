@@ -288,3 +288,63 @@ func (b *blockingRemote) Forward(ctx context.Context, inst string, e Envelope) (
 	}
 	return b.link.Forward(ctx, inst, e)
 }
+
+// A peer names its own seats, so inbound messages are also capped per instance.
+func TestRemotePeerRateCap(t *testing.T) {
+	alpha, beta := fedPair(t)
+	beta.r.cfg.PeerPerHour, beta.r.cfg.PeerPerDay = 5, 8
+	in := func(from, key string) Result {
+		return beta.r.Send(context.Background(), Request{From: Caller{Seat: from}, To: "b", Text: "news from " + from, Key: key})
+	}
+	for i := 1; i <= 5; i++ {
+		if res := in(fmt.Sprintf("s%d@alpha", i), fmt.Sprintf("k%d", i)); res.Status == StatusRefused {
+			t.Fatalf("%d: %+v", i, res)
+		}
+	}
+	if res := in("s6@alpha", "k6"); res.Reason != ReasonRateLimited {
+		t.Fatalf("6th from alpha: %+v", res)
+	}
+	// The sender sees it.
+	if res := send(alpha.r, "a", "", "b@beta", "one more from a"); res.Status != StatusRefused || res.Reason != ReasonRateLimited {
+		t.Fatalf("%+v", res)
+	}
+	// Another instance, and local senders, are unaffected.
+	if res := in("x@gamma", "kg"); res.Status == StatusRefused {
+		t.Fatalf("gamma: %+v", res)
+	}
+	if res := send(beta.r, "a", "", "b", "a local note"); res.Status == StatusRefused {
+		t.Fatalf("local: %+v", res)
+	}
+	// The hour slides; the day cap still holds.
+	beta.r.SetClock(func() time.Time { return time.Now().Add(61 * time.Minute) })
+	for i := 7; i <= 9; i++ {
+		if res := in(fmt.Sprintf("s%d@alpha", i), fmt.Sprintf("k%d", i)); res.Status == StatusRefused {
+			t.Fatalf("%d after an hour: %+v", i, res)
+		}
+	}
+	if res := in("s10@alpha", "k10"); res.Reason != ReasonRateLimited {
+		t.Fatalf("day cap: %+v", res)
+	}
+}
+
+func TestRemoteEmptySeatIsRefusedLocally(t *testing.T) {
+	alpha, _ := fedPair(t)
+	for _, to := range []string{"@beta", "@alpha", "@gamma"} {
+		if res := send(alpha.r, "a", "", to, "to nobody in particular"); res.Status != StatusRefused || res.Reason != ReasonUnknownSeat {
+			t.Fatalf("%s: %+v", to, res)
+		}
+	}
+	if alpha.l.calls != 0 {
+		t.Fatalf("forwarded %d times", alpha.l.calls)
+	}
+}
+
+func TestListFilterNormalisesOwnInstance(t *testing.T) {
+	alpha, _ := fedPair(t)
+	send(alpha.r, "a", "", "b", "a local note")
+	send(alpha.r, "a", "", "b@beta", "a remote note")
+	local, qualified := alpha.r.List(Filter{Seat: "a"}), alpha.r.List(Filter{Seat: "a@alpha"})
+	if len(local) != 2 || len(qualified) != 2 || len(alpha.r.List(Filter{Seat: "b@alpha"})) != 1 || len(alpha.r.List(Filter{Seat: "b@beta"})) != 1 {
+		t.Fatalf("%d %d", len(local), len(qualified))
+	}
+}

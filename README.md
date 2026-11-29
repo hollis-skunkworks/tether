@@ -212,7 +212,7 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   reference; answers like "yes" or "done" are content), `max_text_bytes` 4096 (`too_long`: put long content in a
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
   refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
-  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`.
+  `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`, and for messages from peer hosts `peer_per_hour` 30 and `peer_per_day` 120 (see Seat messaging between hosts).
   `reply_to` must name a message addressed to the sender. The numbers are starting
   values, not measured.
 - **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
@@ -256,7 +256,8 @@ B only if A lists B, and B accepts only if B lists A, each with its own token.
 
 `url` is the peer's `-peer-addr` listener. `send_token_file` holds the token this host presents to
 the peer; `accept_token_file` the token the peer must present here. Relative paths are relative to
-`<root>/data`. Each peer needs its own accept token. A missing file is no peers. Tokens are read
+`<root>/data`. Each peer needs its own accept token, and the send and accept tokens of a peer must
+differ (the same file, or two files with the same token, fail at start). A missing file is no peers. Tokens are read
 from files, compared in constant time and never logged or echoed.
 
 **Example: two instances.** `aeryn` on 100.64.0.1 and `basalisk` on 100.64.0.2, one token per direction:
@@ -304,16 +305,27 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
   (`meta.auto`) `Message from <seat>@<instance>`: the peer controls no display name the recipient
   sees (the sender's display name is not sent). It goes through this host's
   router and guards like a local one (size, rate per remote sender, bare acknowledgements, hop).
-  A message for a third host is refused (`unknown_seat`): there is no relay.
+  Because a peer names its own seats, inbound messages are also capped per peer instance, over all
+  its seats together: `peer_per_hour` (default 30) and `peer_per_day` (default 120) in
+  `messaging.json`, counted like the sender caps; a breach is `refused rate_limited`, which the
+  sending seat sees. Local messages are not affected.
+  A message for a third host is refused (`unknown_seat`): there is no relay. A `to` with no seat
+  part (`@beta`) is refused `unknown_seat` by the sender and never posted.
 - **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of
   the carried and its own count, so a two-host ping-pong stops at `hop_limit`.
 - **reply_to across hosts.** A received message keeps the sender's id (`origin`). Replying to it
   sends that id as `reply_to`, so it resolves in the original sender's log.
 - **list_seats** adds each peer's seats as `seat@instance`, fetched with `GET /peer/seats` and cached
   for 30 s. When a peer does not answer, its last known seats show `session_open: false,
-  offline: true`. Local rows are unchanged.
+  offline: true`. Local rows are unchanged. With federation on, the result also has `peers`:
+  `[{"instance": "beta", "reachable": true}, {"instance": "gamma", "reachable": false, "reason":
+  "not_allowed"}]`, where `not_allowed` means the peer refused this host's token (401/403: it does
+  not list this host, or the token is wrong) and `unreachable` anything else (no answer yet, an
+  error). Each failed refresh logs one warning with the instance, reason and HTTP status (no
+  token). With federation off there is no `peers` key.
 - **Owner log.** `GET /messages` shows cross-host messages with qualified addresses (`to: "b@beta"`,
-  `from: "a@alpha"`); `?seat=a@alpha` filters by one.
+  `from: "a@alpha"`); `?seat=a@alpha` filters by one, and `?seat=x@<own instance>` is the local
+  seat `x`.
 - **Not in this version.** Discovery, relay, attachments, URNs or Registry records, UI changes.
   `internal/messaging` knows only a `Remote` interface (its instance, its peers, forward one
   message); the HTTP transport, peer list and peer routes are in `internal/federation`.

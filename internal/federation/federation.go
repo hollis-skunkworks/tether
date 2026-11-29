@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -60,15 +61,31 @@ type Peers struct {
 
 	// SeatsTTL is how long a peer's seat list is cached (default 30s).
 	SeatsTTL time.Duration
+	// Log gets a warning when a peer's seat list cannot be fetched (default slog.Default()).
+	Log *slog.Logger
 
 	mu    sync.Mutex
 	cache map[string]seatCache
 }
 
 type seatCache struct {
-	at    time.Time
-	ok    bool
-	seats []Seat
+	at     time.Time
+	ok     bool
+	reason string // when not ok: PeerNotAllowed or PeerUnreachable
+	seats  []Seat
+}
+
+// Why a peer's seat list is unavailable.
+const (
+	PeerNotAllowed  = "not_allowed" // the peer refused this host's token (401/403)
+	PeerUnreachable = "unreachable" // anything else: no answer, an error, an unreadable list
+)
+
+// PeerStatus is one peer as list_seats reports it.
+type PeerStatus struct {
+	Instance  string `json:"instance"`
+	Reachable bool   `json:"reachable"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // Seat is a seat on a peer host, as GET /peer/seats describes it.
@@ -97,22 +114,26 @@ func ValidInstance(name string) error {
 	return nil
 }
 
-func readToken(path, base string) (string, error) {
+func readToken(path, base string) (string, os.FileInfo, error) {
 	if path == "" {
-		return "", errors.New("token file not set")
+		return "", nil, errors.New("token file not set")
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(base, path)
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", err // the error names the file, never its content
+		return "", nil, err // the error names the file, never its content
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", nil, err
 	}
 	t := strings.TrimSpace(string(b))
 	if t == "" {
-		return "", fmt.Errorf("%s is empty", path)
+		return "", nil, fmt.Errorf("%s is empty", path)
 	}
-	return t, nil
+	return t, fi, nil
 }
 
 // Load reads the peer list at path (relative token files are relative to its directory). A
@@ -156,13 +177,20 @@ func Load(path, self string) (*Peers, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return nil, fmt.Errorf("%s: url must be http(s)://host:port", where)
 		}
-		send, err := readToken(pc.SendTokenFile, filepath.Dir(path))
+		send, sendFI, err := readToken(pc.SendTokenFile, filepath.Dir(path))
 		if err != nil {
 			return nil, fmt.Errorf("%s: send_token_file: %w", where, err)
 		}
-		accept, err := readToken(pc.AcceptTokenFile, filepath.Dir(path))
+		accept, acceptFI, err := readToken(pc.AcceptTokenFile, filepath.Dir(path))
 		if err != nil {
 			return nil, fmt.Errorf("%s: accept_token_file: %w", where, err)
+		}
+		// One token both ways would let anyone who sees our requests to the peer speak as it.
+		if os.SameFile(sendFI, acceptFI) {
+			return nil, fmt.Errorf("%s: send_token_file and accept_token_file are the same file; use one token per direction", where)
+		}
+		if subtle.ConstantTimeCompare([]byte(send), []byte(accept)) == 1 {
+			return nil, fmt.Errorf("%s: send_token_file and accept_token_file hold the same token; use one token per direction", where)
 		}
 		sum := sha256.Sum256([]byte(accept))
 		if other, dup := accepts[sum]; dup {
@@ -282,9 +310,10 @@ func clip(s string, n int) string {
 	return s
 }
 
-// RemoteSeats lists every peer's seats, from a cache refreshed after SeatsTTL. A peer that does
-// not answer shows its last known seats as offline (none if it never answered).
-func (p *Peers) RemoteSeats(ctx context.Context) []RemoteSeat {
+// RemoteSeats lists every peer's seats, from a cache refreshed after SeatsTTL, and whether each
+// peer answered. A peer that does not answer shows its last known seats as offline (none if it
+// never answered); each failed refresh logs one warning (instance, reason and HTTP status only).
+func (p *Peers) RemoteSeats(ctx context.Context) ([]RemoteSeat, []PeerStatus) {
 	names := p.Instances()
 	var wg sync.WaitGroup
 	for _, name := range names {
@@ -297,11 +326,20 @@ func (p *Peers) RemoteSeats(ctx context.Context) []RemoteSeat {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			seats, err := p.fetchSeats(ctx, p.peers[name])
+			seats, code, err := p.fetchSeats(ctx, p.peers[name])
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if err != nil {
-				p.cache[name] = seatCache{at: time.Now(), ok: false, seats: p.cache[name].seats}
+				reason := PeerUnreachable
+				if code == http.StatusUnauthorized || code == http.StatusForbidden {
+					reason = PeerNotAllowed
+				}
+				log := p.Log
+				if log == nil {
+					log = slog.Default()
+				}
+				log.Warn("federation: peer seat list unavailable", "instance", name, "reason", reason, "status", code)
+				p.cache[name] = seatCache{at: time.Now(), ok: false, reason: reason, seats: p.cache[name].seats}
 				return
 			}
 			p.cache[name] = seatCache{at: time.Now(), ok: true, seats: seats}
@@ -311,8 +349,10 @@ func (p *Peers) RemoteSeats(ctx context.Context) []RemoteSeat {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []RemoteSeat
+	peers := make([]PeerStatus, 0, len(names))
 	for _, name := range names {
 		c := p.cache[name]
+		peers = append(peers, PeerStatus{Instance: name, Reachable: c.ok, Reason: c.reason})
 		for _, s := range c.seats {
 			rs := RemoteSeat{Seat: s, Instance: name, Offline: !c.ok}
 			rs.ID = s.ID + "@" + name
@@ -322,27 +362,28 @@ func (p *Peers) RemoteSeats(ctx context.Context) []RemoteSeat {
 			out = append(out, rs)
 		}
 	}
-	return out
+	return out, peers
 }
 
 const maxPeerSeats = 200
 
-func (p *Peers) fetchSeats(ctx context.Context, pr *peer) ([]Seat, error) {
+// fetchSeats gets the peer's seat list; code is the HTTP status (0 when there was no answer).
+func (p *Peers) fetchSeats(ctx context.Context, pr *peer) ([]Seat, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	resp, err := p.do(ctx, pr, http.MethodGet, "/peer/seats", nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("peer %s: HTTP %d", pr.instance, resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("peer %s: HTTP %d", pr.instance, resp.StatusCode)
 	}
 	var v struct {
 		Seats []Seat `json:"seats"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v); err != nil {
-		return nil, fmt.Errorf("peer %s: unreadable seat list", pr.instance)
+		return nil, resp.StatusCode, fmt.Errorf("peer %s: unreadable seat list", pr.instance)
 	}
 	out := make([]Seat, 0, len(v.Seats))
 	for _, s := range v.Seats {
@@ -352,7 +393,7 @@ func (p *Peers) fetchSeats(ctx context.Context, pr *peer) ([]Seat, error) {
 		s.Name, s.Summary, s.Shape = clip(s.Name, 128), clip(s.Summary, 512), clip(s.Shape, 32)
 		out = append(out, s)
 	}
-	return out, nil
+	return out, resp.StatusCode, nil
 }
 
 // validSeat: a bare seat id from another host (no '@', no spaces or control characters).

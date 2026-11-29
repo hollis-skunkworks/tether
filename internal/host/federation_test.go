@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -58,8 +60,9 @@ func (p *peerListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *peerListener) serve(ln net.Listener) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.srv = &http.Server{Handler: p}
-	go func() { _ = p.srv.Serve(ln) }()
+	srv := &http.Server{Handler: p}
+	p.srv = srv
+	go func() { _ = srv.Serve(ln) }()
 }
 
 func (p *peerListener) down() {
@@ -158,11 +161,18 @@ func (e *msgEnv) get(path string) (int, map[string]any) {
 	return w.Code, v
 }
 
-func (e *msgEnv) listSeats(sessionID string) []map[string]any {
+// listSeatsResult is list_seats' whole structured answer.
+func (e *msgEnv) listSeatsResult(sessionID string) map[string]any {
 	e.t.Helper()
 	v := e.rpc(sessionID, "tools/call", toolListSeats, map[string]any{})
 	res, _ := v["result"].(map[string]any)
 	sc, _ := res["structuredContent"].(map[string]any)
+	return sc
+}
+
+func (e *msgEnv) listSeats(sessionID string) []map[string]any {
+	e.t.Helper()
+	sc := e.listSeatsResult(sessionID)
 	raw, _ := json.Marshal(sc["seats"])
 	var rows []map[string]any
 	_ = json.Unmarshal(raw, &rows)
@@ -198,6 +208,9 @@ func TestFederationOffIsUnchanged(t *testing.T) {
 		if strings.Contains(row["id"].(string), "@") || row["offline"] != nil {
 			t.Fatalf("%v", row)
 		}
+	}
+	if sc := e.listSeatsResult(a.ID); sc["peers"] != nil || len(sc) != 1 {
+		t.Fatalf("list_seats changed with federation off: %v", sc)
 	}
 	if code, _ := e.get("/peer/seats"); code != 404 {
 		t.Fatalf("peer route on the owner listener: %d", code)
@@ -456,6 +469,13 @@ func TestFederationListSeatsPeerUpAndDown(t *testing.T) {
 	if rows["b@beta"]["session_open"] != false || rows["b@beta"]["offline"] != true || rows["a"]["self"] != true {
 		t.Fatalf("peer down: %v", rows)
 	}
+	if peers, _ := json.Marshal(alpha.listSeatsResult(a.ID)["peers"]); string(peers) != `[{"instance":"beta","reachable":false,"reason":"unreachable"}]` {
+		t.Fatalf("peers: %s", peers)
+	}
+	beta.pl.up()
+	if peers, _ := json.Marshal(alpha.listSeatsResult(a.ID)["peers"]); string(peers) != `[{"instance":"beta","reachable":true}]` {
+		t.Fatalf("peers: %s", peers)
+	}
 }
 
 func TestFederationFromCannotBeSpoofed(t *testing.T) {
@@ -612,5 +632,135 @@ func TestFederationPeerSeatCacheTTL(t *testing.T) {
 	alpha.h.Federation().SeatsTTL = 0 // expired: the next list fetches again
 	if !has(alpha.listSeats(a.ID)) || fetches.Load() != 2 {
 		t.Fatalf("after expiry: %d fetches", fetches.Load())
+	}
+}
+
+// syncBuf is a log sink several goroutines write to.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// A peer that refuses this host's token, and one that never answered, are listed in peers with
+// the reason, and each failed refresh logs one warning without a token.
+func TestFederationListSeatsShowsUnavailablePeers(t *testing.T) {
+	sec := t.TempDir()
+	a2b, b2a := writeToken(t, sec, "a2b", tokAlphaToBeta), writeToken(t, sec, "b2a", tokBetaToAlpha)
+	a2g, g2a := writeToken(t, sec, "a2g", "alpha-to-gamma-token-55555"), writeToken(t, sec, "g2a", "gamma-to-alpha-token-77777")
+	pa, pb, pg := newPeerListener(t), newPeerListener(t), newPeerListener(t)
+	pg.down() // gamma never answers
+	alpha := startFed(t, "alpha", pa, fedRoot(t, []federation.PeerConfig{
+		{Instance: "beta", URL: pb.url(), SendTokenFile: a2b, AcceptTokenFile: b2a},
+		{Instance: "gamma", URL: pg.url(), SendTokenFile: a2g, AcceptTokenFile: g2a},
+	}))
+	startFed(t, "beta", pb, fedRoot(t, nil)) // beta does not list alpha: it refuses alpha's token
+	var logs syncBuf
+	alpha.h.Federation().Log = slog.New(slog.NewTextHandler(&logs, nil))
+	alpha.h.Federation().SeatsTTL = time.Hour
+	a := alpha.warm("a")
+	for i := 0; i < 2; i++ { // the second call is within the TTL: no new fetch, no new warning
+		sc := alpha.listSeatsResult(a.ID)
+		peers, _ := json.Marshal(sc["peers"])
+		if string(peers) != `[{"instance":"beta","reachable":false,"reason":"not_allowed"},{"instance":"gamma","reachable":false,"reason":"unreachable"}]` {
+			t.Fatalf("peers: %s", peers)
+		}
+	}
+	out := logs.String()
+	if strings.Count(out, "peer seat list unavailable") != 2 || !strings.Contains(out, "instance=beta reason=not_allowed status=401") ||
+		!strings.Contains(out, "instance=gamma reason=unreachable status=0") {
+		t.Fatalf("log:\n%s", out)
+	}
+	for _, tok := range []string{tokAlphaToBeta, tokBetaToAlpha, "alpha-to-gamma-token-55555", "gamma-to-alpha-token-77777"} {
+		if strings.Contains(out, tok) {
+			t.Fatal("the log holds a token")
+		}
+	}
+}
+
+// Many bare senders from one peer still hit the per-instance cap; another instance does not.
+func TestFederationPeerRateCap(t *testing.T) {
+	sec := t.TempDir()
+	a2b, b2a := writeToken(t, sec, "a2b", tokAlphaToBeta), writeToken(t, sec, "b2a", tokBetaToAlpha)
+	g2b, b2g := writeToken(t, sec, "g2b", "gamma-to-beta-token-31337"), writeToken(t, sec, "b2g", "beta-to-gamma-token-42424")
+	pa, pb, pg := newPeerListener(t), newPeerListener(t), newPeerListener(t)
+	rb := fedRoot(t, []federation.PeerConfig{
+		{Instance: "alpha", URL: pa.url(), SendTokenFile: b2a, AcceptTokenFile: a2b},
+		{Instance: "gamma", URL: pg.url(), SendTokenFile: b2g, AcceptTokenFile: g2b},
+	})
+	if err := os.WriteFile(filepath.Join(rb, "data", "messaging.json"), []byte(`{"retry_millis":150,"tick_millis":50,"peer_per_hour":5}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	alpha := startFed(t, "alpha", pa, fedRoot(t, []federation.PeerConfig{{Instance: "beta", URL: pb.url(), SendTokenFile: a2b, AcceptTokenFile: b2a}}))
+	startFed(t, "beta", pb, rb)
+	post := func(tok, from string, i int) map[string]any {
+		_, raw := peerCall(t, "POST", pb.url()+"/peer/messages", tok, fmt.Sprintf(`{"key":"k%d","from":"%s","to":"c","text":"status update number %d"}`, i, from, i))
+		var v map[string]any
+		_ = json.Unmarshal([]byte(raw), &v)
+		return v
+	}
+	for i := 1; i <= 5; i++ {
+		if v := post(tokAlphaToBeta, fmt.Sprintf("seat%d", i), i); v["status"] != "held" {
+			t.Fatalf("%d: %v", i, v)
+		}
+	}
+	if v := post(tokAlphaToBeta, "seat6", 6); v["status"] != "refused" || v["reason"] != "rate_limited" {
+		t.Fatalf("6th: %v", v)
+	}
+	a := alpha.warm("a")
+	if got := alpha.send(a.ID, "c@beta", "and one from a real seat", nil); status(got) != "refused" || reason(got) != "rate_limited" {
+		t.Fatalf("sender: %v", got)
+	}
+	if v := post("gamma-to-beta-token-31337", "seat1", 7); v["status"] != "held" {
+		t.Fatalf("gamma: %v", v)
+	}
+}
+
+// A to with no seat part is refused here and never posted to the peer.
+func TestFederationEmptySeatNeverReachesThePeer(t *testing.T) {
+	alpha, beta := fedPair(t)
+	var posts atomic.Int32
+	inner := beta.h.PeerHandler()
+	beta.pl.h.Store(http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/peer/messages" {
+			posts.Add(1)
+		}
+		inner.ServeHTTP(w, r)
+	})))
+	a := alpha.warm("a")
+	for _, to := range []string{"@beta", "@alpha"} {
+		if got := alpha.send(a.ID, to, "to no seat at all", nil); status(got) != "refused" || reason(got) != "unknown_seat" {
+			t.Fatalf("%s: %v", to, got)
+		}
+	}
+	if got := alpha.send(a.ID, "c@beta", "a real one, for contrast", nil); status(got) != "held" || posts.Load() != 1 {
+		t.Fatalf("%v, posts=%d", got, posts.Load())
+	}
+}
+
+// The owner's filter takes seat@<own instance> as the local seat.
+func TestFederationOwnerFilterOwnInstance(t *testing.T) {
+	alpha, _ := fedPair(t)
+	a := alpha.warm("a")
+	alpha.send(a.ID, "c@beta", "remote note for the filter", nil)
+	alpha.send(a.ID, "c", "local note for the filter", nil)
+	_, bare := alpha.get("/messages?seat=a")
+	_, qual := alpha.get("/messages?seat=a@alpha")
+	if n := len(bare["messages"].([]any)); n != 2 || len(qual["messages"].([]any)) != n {
+		t.Fatalf("bare %v\nqualified %v", bare, qual)
+	}
+	if _, c := alpha.get("/messages?seat=c@alpha"); len(c["messages"].([]any)) != 1 {
+		t.Fatalf("%v", c)
 	}
 }

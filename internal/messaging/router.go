@@ -155,6 +155,8 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 		return refuse(m, ReasonSelf)
 	case inst != "" && req.Key != "": // from another host: no relay
 		return refuse(m, ReasonUnknownSeat)
+	case inst != "" && strings.HasPrefix(req.To, "@"): // no seat named: never sent to the peer
+		return refuse(m, ReasonUnknownSeat)
 	case inst != "" && !r.remote.Peer(inst):
 		return refuse(m, ReasonUnknownPeer)
 	case inst != "":
@@ -188,6 +190,25 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	}
 	if pair >= r.cfg.PairPerHour || day >= r.cfg.SenderPerDay {
 		return refuse(m, ReasonRateLimited)
+	}
+	// From another host: a peer names its own seats, so it is also capped as a whole, over every
+	// message from any seat@<that instance>, counted like the sender caps above.
+	if _, inst := SplitAddr(m.From); req.Key != "" && inst != "" {
+		var peerHour, peerDay int
+		for _, o := range r.msgs {
+			if o.Status == StatusRefused || now.Sub(o.Created) >= 24*time.Hour {
+				continue
+			}
+			if _, i := SplitAddr(o.From); i == inst {
+				peerDay++
+				if now.Sub(o.Created) < time.Hour {
+					peerHour++
+				}
+			}
+		}
+		if peerHour >= r.cfg.PeerPerHour || peerDay >= r.cfg.PeerPerDay {
+			return refuse(m, ReasonRateLimited)
+		}
 	}
 	// Hop: a message sent during a run that a peer batch started continues that chain.
 	if req.From.Run != "" {
@@ -557,6 +578,7 @@ func (r *Router) List(f Filter) []Message {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := []Message{}
+	f.Seat = r.normalize(f.Seat) // seat@<own instance> is the local seat, as in a send
 	for _, m := range r.msgs {
 		if f.Seat != "" && m.From != f.Seat && m.To != f.Seat {
 			continue

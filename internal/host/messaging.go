@@ -136,6 +136,7 @@ func (h *Host) initMessaging() error {
 	if h.fed, err = federation.Load(peersConfigPath(h.cfg.Root), h.cfg.Instance); err != nil {
 		return err
 	}
+	h.fed.Log = h.log
 	h.msg.SetRemote(h.fed)
 	h.log.Info("seat messaging federation", "instance", h.cfg.Instance, "peers", h.fed.Instances())
 	return nil
@@ -190,7 +191,8 @@ func localToolDefs(federated bool) []map[string]any {
 	listDesc := "List the seats: id, name, one-line summary, shape (continuity or concurrent), whether a session is open, and self: true on your own row."
 	toDesc := "seat id (see list_seats)"
 	if federated {
-		listDesc += " Seats on peer seat hosts are listed as seat@instance (offline: true when that host does not answer)."
+		listDesc += " Seats on peer seat hosts are listed as seat@instance (offline: true when that host does not answer)," +
+			" and peers lists each peer host: instance, reachable, and reason (not_allowed: it refused this host's token; unreachable) when it is not."
 		toDesc = "seat id, or seat@instance for a seat on a peer seat host (see list_seats)"
 	}
 	return []map[string]any{
@@ -234,13 +236,15 @@ func (h *Host) localTool(s *session, current *turn, id json.RawMessage, name str
 			out = append(out, row{ID: info.ID, Name: firstNonEmptyStr(info.Display, info.ID), Summary: info.Summary, Shape: info.Kind,
 				SessionOpen: info.State != messaging.StateNoSession && info.State != messaging.StateOffline, Self: info.ID == self})
 		}
-		if h.fed != nil {
-			for _, rs := range h.fed.RemoteSeats(context.Background()) {
-				out = append(out, row{ID: rs.ID, Name: firstNonEmptyStr(rs.Name, rs.ID), Summary: rs.Summary, Shape: rs.Shape,
-					SessionOpen: rs.SessionOpen, Offline: rs.Offline})
-			}
+		if h.fed == nil {
+			return toolResult(id, map[string]any{"seats": out}, false)
 		}
-		return toolResult(id, map[string]any{"seats": out}, false)
+		remote, peers := h.fed.RemoteSeats(context.Background())
+		for _, rs := range remote {
+			out = append(out, row{ID: rs.ID, Name: firstNonEmptyStr(rs.Name, rs.ID), Summary: rs.Summary, Shape: rs.Shape,
+				SessionOpen: rs.SessionOpen, Offline: rs.Offline})
+		}
+		return toolResult(id, map[string]any{"seats": out, "peers": peers}, false)
 	case toolSendToSeat:
 		var in struct {
 			To      string `json:"to"`

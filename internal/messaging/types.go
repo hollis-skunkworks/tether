@@ -183,6 +183,8 @@ type Config struct {
 	RefusedHours int `json:"refused_hours"`  // refused entries (kept without their text) are pruned after this
 	TickMillis   int `json:"tick_millis"`    // how often waiting messages are retried
 	RetryMillis  int `json:"retry_millis"`   // wait after a delivery error
+	PeerPerHour  int `json:"peer_per_hour"`  // inbound from one peer host, all its seats together
+	PeerPerDay   int `json:"peer_per_day"`
 }
 
 func (c Config) withDefaults() Config {
@@ -202,6 +204,8 @@ func (c Config) withDefaults() Config {
 	d(&c.RefusedHours, 24)
 	d(&c.TickMillis, 250)
 	d(&c.RetryMillis, 5000)
+	d(&c.PeerPerHour, 30)
+	d(&c.PeerPerDay, 120)
 	return c
 }
 
