@@ -507,7 +507,15 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		return nil, errors.New("agent is not running")
 	}
 	t := newTurn(s, c, sid, tn.RunID, profileFor(seat.ACP.Adapter).Provider, seat.Model)
-	t.pipeline = s.h.pipeline.Start(s.rec.Seat, s.rec.ID, tn.RunID, true)
+	var stamp struct {
+		Revision uint64 `json:"surface_rev"`
+	}
+	_ = json.Unmarshal(tn.Meta, &stamp)
+	conversation := tn.ConversationID
+	if conversation == "" {
+		conversation = s.rec.ConversationID
+	}
+	t.pipeline = s.h.pipeline.StartTurn(s.rec.Seat, s.rec.ID, conversation, tn.RunID, "", stamp.Revision, true)
 	t.prevCost = s.lastCost
 	notice, tools := s.notice, s.mcpTools
 	s.notice = false

@@ -106,7 +106,7 @@ func (s *session) reattach() {
 	s.startedAt, s.lastEvent = now, now
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
 		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
-		t.pipeline = s.h.pipeline.StartRecovered(rec.Seat, rec.ID, rec.ActiveRun)
+		t.pipeline = s.h.pipeline.StartTurn(rec.Seat, rec.ID, rec.ConversationID, "", rec.ActiveRun, 0, true)
 		t.prevCost = s.lastCost
 		s.cur = t
 	}

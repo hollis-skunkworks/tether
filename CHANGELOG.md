@@ -1,0 +1,21 @@
+# Changelog
+
+## v0.1.0 — 2026-11-29
+
+First tagged seat-host release, including the existing ACP seat lifecycle, shim recovery,
+chat/approval endpoints, queue and reliability controls, seat naming and usage telemetry.
+
+The shadow pipeline now implements `agent/pipeline v0.1.0`:
+
+- Immutable deterministic decisions, partial-output semantics and explicit coverage gaps.
+- A durable shared event sequence, paginated reads and resumable SSE with retention gaps.
+- Idempotent log-only feedback with server-derived identity and time.
+- Surface-assigned policy revisions, writer adoption, canonical digests and scope expiry.
+- Exact tool restrictions with a mandatory safety floor and honest enforcement status.
+- Historical replay using verified original chat text, with bound candidate/report digests.
+- Transactional migration preserving legacy evidence and restrictions. Legacy glob policies
+  require conversion to reviewed exact names before upgrade; migrated writers require adoption.
+
+Deployment requires a coordinated Surface client upgrade. Recovered chat run IDs remain
+unobservable at the host tap with chat v0.3.1; ambiguous recovered identities produce gaps
+or unavailable replay input. No live fleet enforcement or observation-window claim is made.

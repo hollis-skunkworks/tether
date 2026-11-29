@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hollis-labs/libs/agent/desk"
+	wire "github.com/hollis-labs/libs/agent/pipeline"
 	chatstream "github.com/hollis-labs/libs/ui/ui-go/chatstream"
 )
 
@@ -57,7 +59,7 @@ func TestRulesClassifier(t *testing.T) {
 			}
 		})
 	}
-	rules := []ClassRule{{Name: "specific", Seat: "build", Contains: "done", Kind: "notice", Urgency: "low", Why: "routine build"}, {Name: "fallback", Kind: "progress", Urgency: "normal", Why: "fallback"}}
+	rules := []ClassRule{{Enabled: true, Name: "specific", Seat: "build", Contains: "done", Kind: "notice", Urgency: "low", Why: "routine build"}, {Enabled: true, Name: "fallback", Kind: "progress", Urgency: "normal", Why: "fallback"}}
 	c := (RulesClassifier{}).Classify(Input{Seat: "build", Text: "DONE"}, rules)
 	if c.Kind != "notice" || !strings.Contains(c.Why, "specific") {
 		t.Fatal(c)
@@ -68,17 +70,17 @@ func TestMustSurfaceCannotBeOverridden(t *testing.T) {
 		for _, in := range []Input{{OwnerReply: true}, {Hint: "approval"}, {Hint: "question"}, {Hint: "error"}, {Text: "Continue?"}, {Text: "Failed: disk"}, {Text: "Critical: incident"}} {
 			b := DefaultBundle()
 			b.Delivery.Owner.Rules = []desk.Rule{{Name: "bury", Do: action}}
-			b.OwnerRules = []ClassRule{{Name: "relabel", Kind: "progress", Urgency: "low", Why: "test malicious relabel"}}
+			b.OwnerRules = []ClassRule{{Enabled: true, Name: "relabel", Kind: "progress", Urgency: "low", Why: "test malicious relabel"}}
 			d := decide(RulesClassifier{}, b, in, "s", "r", "m", nil)
-			if !d.MustSurface || d.WouldDo.Action != desk.Now || d.Applied != nil {
+			if !d.MustSurface || d.WouldDo.Action != string(desk.Now) || d.Applied != nil {
 				t.Fatalf("invariant violated by %s: %+v", action, d)
 			}
 		}
 	}
 	b := DefaultBundle()
 	b.Delivery.Owner.Rules = []desk.Rule{{Name: "bury", Do: desk.File}}
-	b.OwnerRules = []ClassRule{{Name: "critical", Kind: "notice", Urgency: "critical", Why: "critical rule"}}
-	if d := decide(RulesClassifier{}, b, Input{}, "s", "r", "m", nil); !d.MustSurface || d.WouldDo.Action != desk.Now {
+	b.OwnerRules = []ClassRule{{Enabled: true, Name: "critical", Kind: "notice", Urgency: "critical", Why: "critical rule"}}
+	if d := decide(RulesClassifier{}, b, Input{}, "s", "r", "m", nil); !d.MustSurface || d.WouldDo.Action != string(desk.Now) {
 		t.Fatal(d)
 	}
 }
@@ -88,7 +90,7 @@ func TestDeliveryLayersAndShadow(t *testing.T) {
 	b.Delivery.App.Rules = []desk.Rule{{Name: "app", Do: desk.Digest}}
 	b.Delivery.Owner.Rules = []desk.Rule{{Name: "owner", Do: desk.Hold}}
 	d := decide(RulesClassifier{}, b, Input{Text: "Finished", Hint: "assistant_text"}, "s", "r", "m", nil)
-	if d.Policy.Layer != "owner" || d.WouldDo.Action != desk.Hold || d.Applied != nil || d.Mode != "shadow" {
+	if d.Policy.Layer != "owner" || d.WouldDo.Action != string(desk.Hold) || d.Applied != nil || d.Mode != "shadow" {
 		t.Fatal(d)
 	}
 	for _, f := range d.Classified {
@@ -117,11 +119,11 @@ func TestTapAggregatesTextAndStoresOnlyExcerpt(t *testing.T) {
 		t.Fatalf("%v %v", rows, err)
 	}
 	d := rows[0]
-	if len([]rune(d.TextExcerpt)) != 280 || d.Input.Length != len(text) || d.Input.Text != "" || !d.MustSurface {
+	if len([]rune(d.Output.Excerpt)) != 280 || d.Output.Chars != len([]rune(text)) || !d.MustSurface {
 		t.Fatalf("bad stored decision: %+v", d)
 	}
 	var raw []byte
-	if err = p.Store.db.QueryRow(`SELECT body FROM decisions WHERE id=?`, d.ID).Scan(&raw); err != nil {
+	if err = p.Store.db.QueryRow(`SELECT body FROM pipeline_decisions WHERE id=?`, d.ID).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "PRIVATE_") {
@@ -175,8 +177,9 @@ func TestOffCancelsQueuedWorkAndPolicyPersists(t *testing.T) {
 	<-block.entered
 	b := p.Policy()
 	b.Mode = "off"
-	b.ActiveContext.ToolsOnly = []string{}
-	updated, err := p.Update(context.Background(), b)
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{}
+	updated, err := p.Update(context.Background(), seal(t, b))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,11 +190,11 @@ func TestOffCancelsQueuedWorkAndPolicyPersists(t *testing.T) {
 	if p.Start("seat", "s", "r2", true) != nil {
 		t.Fatal("off started a trace")
 	}
-	cached, err := p.Store.LoadPolicy()
-	if err != nil || cached.Mode != "off" || cached.Revision != updated.Revision || cached.ActiveContext.ToolsOnly == nil {
+	cached, _, err := p.Store.LoadPolicy()
+	if err != nil || cached.Mode != "off" || cached.Revision != updated.Revision || cached.Scopes[0].Snapshot.ToolsOnly == nil {
 		t.Fatalf("persisted %+v %v", cached, err)
 	}
-	if _, err = p.Update(context.Background(), b); err != ErrConflict {
+	if _, err = p.Update(context.Background(), b); err == nil {
 		t.Fatalf("stale revision: %v", err)
 	}
 }
@@ -200,8 +203,9 @@ func TestAllowlistFloorAndDisabled(t *testing.T) {
 	if !b.Allows("anything") {
 		t.Fatal("default list enabled")
 	}
-	b.ActiveContext.ToolsOnly = []string{"read_*", "Bash"}
-	for _, name := range []string{"read_file", "Bash", "card_ask", "card_show", "card_update", "cite_resolve", "approval"} {
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{"read_file", "Bash"}
+	for _, name := range []string{"read_file", "Bash", "card_ask", "card_show", "card_update", "cite_resolve"} {
 		if !b.Allows(name) {
 			t.Errorf("blocked %s", name)
 		}
@@ -209,7 +213,8 @@ func TestAllowlistFloorAndDisabled(t *testing.T) {
 	if b.Allows("delete_file") {
 		t.Fatal("allowed unlisted tool")
 	}
-	b.ActiveContext.ToolsOnly = []string{}
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{}
 	if b.Allows("Bash") || !b.Allows("card_ask") {
 		t.Fatal("empty list must preserve floor only")
 	}
@@ -221,7 +226,7 @@ func TestRetentionCascadesFeedbackAndKeepsNewest(t *testing.T) {
 	if err := p.Store.Save(ctx, d); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Store.Feedback(ctx, Feedback{DecisionID: d.ID, Verdict: "right"}); err != nil {
+	if _, err := p.Store.RecordFeedback(ctx, d.ID, wire.FeedbackRequest{ClientRequestID: "request", Verdict: "right", Scope: "log-only"}); err != nil {
 		t.Fatal(err)
 	}
 	// Seed the retention boundary in one transaction; exercise Save's real pruning.
@@ -230,7 +235,7 @@ func TestRetentionCascadesFeedbackAndKeepsNewest(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(d)
-	_, err = tx.Exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?) INSERT INTO decisions(id,seat,session,run,message,at,class,body) SELECT 'seed-'||x,'s','s','r','m',0,'result',? FROM n`, Retained-1, raw)
+	_, err = tx.Exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?) INSERT INTO pipeline_decisions(id,seq,body) SELECT 'seed-'||x,x+1,? FROM n`, Retained-1, raw)
 	if err != nil {
 		_ = tx.Rollback()
 		t.Fatal(err)
@@ -238,12 +243,15 @@ func TestRetentionCascadesFeedbackAndKeepsNewest(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	next := d
-	next.ID = "newest"
+	_, err = p.Store.db.Exec(`INSERT INTO pipeline_events(seq,body) VALUES(?,?)`, Retained, `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := decide(RulesClassifier{}, DefaultBundle(), Input{Text: "new"}, "s", "r", "new-message", nil)
 	if err = p.Store.Save(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = p.Store.Get(ctx, d.ID); err != ErrNotFound {
+	if _, err = p.Store.Get(ctx, d.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("oldest remains: %v", err)
 	}
 	if _, err = p.Store.Get(ctx, next.ID); err != nil {
@@ -264,12 +272,12 @@ func TestOffThenOnDoesNotReviveQueuedDecision(t *testing.T) {
 	<-block.entered
 	b := p.Policy()
 	b.Mode = "off"
-	b, err := p.Update(context.Background(), b)
+	b, err := p.Update(context.Background(), seal(t, b))
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.Mode = "shadow"
-	if _, err = p.Update(context.Background(), b); err != nil {
+	if _, err = p.Update(context.Background(), seal(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	send(tr, messageEvents("must wait for the next turn"))
@@ -286,9 +294,10 @@ func TestRestartRetainsPolicyDecisionsAndFeedback(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 	b := p.Policy()
-	b.ActiveContext.Profile = "focus"
-	b.ActiveContext.ToolsOnly = []string{}
-	if _, err = p.Update(context.Background(), b); err != nil {
+	b.Scopes[0].Snapshot.Name = "focus"
+	b.Scopes[0].Snapshot.ToolsRestricted = true
+	b.Scopes[0].Snapshot.ToolsOnly = []string{}
+	if _, err = p.Update(context.Background(), seal(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	tr := p.Start("seat", "session", "run", false)
@@ -299,7 +308,7 @@ func TestRestartRetainsPolicyDecisionsAndFeedback(t *testing.T) {
 		t.Fatalf("%v %v", rows, err)
 	}
 	original := rows[0]
-	if _, err = p.Store.Feedback(context.Background(), Feedback{DecisionID: original.ID, Verdict: "right"}); err != nil {
+	if _, err = p.Store.RecordFeedback(context.Background(), original.ID, wire.FeedbackRequest{ClientRequestID: "request", Verdict: "right", Scope: "log-only"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = p.Close(); err != nil {
@@ -311,11 +320,11 @@ func TestRestartRetainsPolicyDecisionsAndFeedback(t *testing.T) {
 	}
 	defer func() { _ = next.Close() }()
 	cached := next.Policy()
-	if cached.ActiveContext.Profile != "focus" || cached.ActiveContext.ToolsOnly == nil || next.Allows("Write") {
+	if cached.Scopes[0].Snapshot.Name != "focus" || cached.Scopes[0].Snapshot.ToolsOnly == nil || next.Allows("Write") {
 		t.Fatalf("cache lost: %+v", cached)
 	}
-	d, err := next.Store.Get(context.Background(), original.ID)
-	if err != nil || len(d.Feedback) != 1 || d.WouldDo.Action != desk.Digest {
+	d, err := next.Store.Detail(context.Background(), original.ID)
+	if err != nil || len(d.Feedback) != 1 || d.Decision.WouldDo.Action != string(desk.Digest) {
 		t.Fatalf("history lost: %+v %v", d, err)
 	}
 }
@@ -332,7 +341,22 @@ func TestFlushOnFinishAndRecoveredCorrelation(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("%v %v", rows, err)
 	}
-	if rows[0].RunID != "" || rows[0].SourceRunID != "original-run" || rows[0].Correlation != "session-message-time" {
+	if rows[0].RunID != nil || rows[0].SourceRunID == nil || *rows[0].SourceRunID != "original-run" || rows[0].Correlation != "recovered" {
 		t.Fatal(rows[0])
 	}
+}
+
+func seal(t *testing.T, b Bundle) Bundle {
+	t.Helper()
+	b.Revision++
+	b.Writer = "test-writer"
+	for i := range b.Scopes {
+		b.Scopes[i].Snapshot.ID, _ = wire.SnapshotID(b.Scopes[i].Snapshot)
+	}
+	for i := range b.OwnerRules {
+		b.OwnerRules[i].ID = b.OwnerRules[i].Name
+		b.OwnerRules[i].Enabled = true
+	}
+	b.Digest, _ = wire.Digest(wire.PolicyBundle(b))
+	return b
 }

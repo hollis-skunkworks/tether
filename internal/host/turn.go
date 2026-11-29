@@ -102,6 +102,15 @@ func isTerminal(v chatstream.Verb) bool {
 func (t *turn) push(evs []chatstream.Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	completion := ""
+	for _, ev := range evs {
+		if ev.Verb == chatstream.VerbRunAbort {
+			completion = "aborted"
+		}
+		if ev.Verb == chatstream.VerbRunError {
+			completion = "errored"
+		}
+	}
 	for _, ev := range evs {
 		if t.ended {
 			return
@@ -110,7 +119,7 @@ func (t *turn) push(evs []chatstream.Event) {
 			continue // upstream frames the UI does not render; the log stays small
 		}
 		ev = t.normalize(ev)
-		t.pipeline.Push(ev)
+		t.pipeline.Push(ev, completion)
 		t.q = append(t.q, ev)
 		if isTerminal(ev.Verb) {
 			t.ended = true

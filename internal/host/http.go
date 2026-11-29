@@ -262,7 +262,11 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/mcp/s/") && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "unauthorized", "message": "bearer token required"})
+			if pipelinePath(r.URL.Path) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"schema": "pipeline.error/1", "code": "unauthorized", "message": "bearer token required", "retryable": false, "details": map[string]any{}})
+			} else {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "unauthorized", "message": "bearer token required"})
+			}
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -290,4 +294,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "lease", http.StatusConflict
 	}
 	writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
+}
+
+func pipelinePath(path string) bool {
+	return path == "/policy" || strings.HasPrefix(path, "/policy/") || path == "/decisions" || strings.HasPrefix(path, "/decisions/") || path == "/events" || path == "/denials" || path == "/replays"
 }
