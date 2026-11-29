@@ -39,16 +39,15 @@ const (
 	// Session routing. Each message goes to one session of its recipient seat, never to whichever
 	// sibling happens to be free. These are refusals at send time, and held reasons for a message
 	// already waiting (its target changed while it waited).
-	ReasonUnknownSession  = "unknown_session"            // no such session of that seat
-	ReasonSessionClosed   = "session_closed"             // the session is archived
-	ReasonUnassigned      = "session_unassigned"         // the session has had no assignment yet: no peer turns until it has
-	ReasonSessionPaused   = "session_paused"             // the owner stopped the session (its queue is paused)
-	ReasonSessionCrashed  = "session_crashed"            // the session's agent crashed and is not running
-	ReasonAmbiguous       = "ambiguous_session"          // a seat-only send to a seat with more than one open session
-	ReasonNoOpenSession   = "no_open_session"            // the seat has no open session
-	ReasonWrongSession    = "reply_wrong_session"        // reply_to names a message delivered to another session of your seat
-	ReasonSessionMismatch = "reply_session_mismatch"     // session and reply_to name different sessions
-	ReasonRemoteSession   = "remote_session_unsupported" // a session cannot be named on a peer host (yet); reply_to routes back
+	ReasonUnknownSession  = "unknown_session"        // no such session of that seat
+	ReasonSessionClosed   = "session_closed"         // the session is archived
+	ReasonUnassigned      = "session_unassigned"     // the session has had no assignment yet: no peer turns until it has
+	ReasonSessionPaused   = "session_paused"         // the owner stopped the session (its queue is paused)
+	ReasonSessionCrashed  = "session_crashed"        // the session's agent crashed and is not running
+	ReasonAmbiguous       = "ambiguous_session"      // a seat-only send to a seat with more than one open session
+	ReasonNoOpenSession   = "no_open_session"        // the seat has no open session
+	ReasonWrongSession    = "reply_wrong_session"    // reply_to names a message delivered to another session of your seat
+	ReasonSessionMismatch = "reply_session_mismatch" // session and reply_to name different sessions
 
 	// Federation (seat@instance) refusals.
 	ReasonUnknownPeer     = "unknown_peer"     // the instance is not in this host's peer list

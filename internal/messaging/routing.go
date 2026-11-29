@@ -26,10 +26,13 @@ import (
 func (r *Router) routeLocked(m *Message, req Request, orig *Message, inst string) Result {
 	want := strings.TrimSpace(req.Session)
 	if inst != "" {
+		// A session on the peer is the peer's to check: it travels in the envelope (to_session)
+		// and the peer delivers there or nowhere. A reply needs none: the peer resolves reply_to
+		// in its own log.
 		if want != "" {
-			return refuseWith(m, ReasonRemoteSession, "a session on another host cannot be named; send to the seat, or answer with reply_to, which goes back to the session that sent the message")
+			m.ToSession, m.Route = want, RouteExplicit
 		}
-		return Result{ID: m.ID, Status: StatusQueued}
+		return Result{ID: m.ID, Status: StatusQueued, Session: m.ToSession}
 	}
 	route := RouteExplicit
 	if orig != nil && orig.From == m.To && orig.FromSession != "" {

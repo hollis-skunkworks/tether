@@ -425,14 +425,11 @@ func TestAssignedBy(t *testing.T) {
 
 // Acceptance 4 across hosts (PR #7's peer routes, real HTTP): each host resolves reply_to in its
 // own log, so the answer comes back to the session that asked, and a sibling at either end never
-// takes it. Naming a session on another host is refused rather than dropped on the way.
+// takes it.
 func TestRoutingAcrossHostsKeepsSessions(t *testing.T) {
 	alpha, beta := fedPair(t)
 	ac1, ac2 := alpha.opened("c", "Alpha one"), alpha.opened("c", "Alpha two")
 	bc1, bc2 := beta.opened("c", "Beta one"), beta.opened("c", "Beta two")
-	if r := alpha.send(ac1.ID, "c@beta", "for a session over there", map[string]any{"session": bc1.ID}); status(r) != "refused" || reason(r) != messaging.ReasonRemoteSession {
-		t.Fatalf("%v", r)
-	}
 	q := alpha.send(ac1.ID, "c@beta", "a question from alpha's first session", nil)
 	if status(q) != "held" || reason(q) != messaging.ReasonAmbiguous {
 		t.Fatalf("seat-only to a two-session seat on the peer: %v", q)
@@ -475,5 +472,48 @@ func TestRoutingAcrossHostsKeepsSessions(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if len(beta.peerTurns(bc2)) != 0 || len(alpha.peerTurns(ac2)) != 0 || len(beta.peerTurns(bc1)) != 2 || len(alpha.peerTurns(ac1)) != 1 {
 		t.Fatalf("ac1=%d ac2=%d bc1=%d bc2=%d", len(alpha.peerTurns(ac1)), len(alpha.peerTurns(ac2)), len(beta.peerTurns(bc1)), len(beta.peerTurns(bc2)))
+	}
+}
+
+// Acceptance 4 across hosts: a session named on the peer travels in the envelope (to_session) and
+// the peer delivers there or nowhere. Its free sibling never gets it; a session the peer does not
+// have is refused, and the sender sees why.
+func TestRoutingAcrossHostsNamedSession(t *testing.T) {
+	alpha, beta := fedPair(t)
+	ac1 := alpha.opened("c", "Alpha one")
+	bc1, bc2 := beta.opened("c", "Beta one"), beta.opened("c", "Beta two")
+	beta.busy(bc2) // the named one is busy; its sibling is free
+	got := alpha.send(ac1.ID, "c@beta", "for beta's second session only", map[string]any{"session": bc2.ID})
+	if status(got) != "queued" || sessionOf(got) != bc2.ID {
+		t.Fatalf("%v", got)
+	}
+	in := beta.h.Messages().List(messaging.Filter{Seat: "c@alpha"})
+	if len(in) != 1 || in[0].ToSession != bc2.ID || in[0].Route != messaging.RouteExplicit {
+		t.Fatalf("beta: %+v", in)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if len(beta.peerTurns(bc1)) != 0 {
+		t.Fatal("the named session's free sibling took it")
+	}
+	eventually(t, func() bool { return len(beta.peerTurns(bc2)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if len(beta.peerTurns(bc1)) != 0 || len(beta.peerTurns(bc2)) != 1 {
+		t.Fatalf("bc1=%d bc2=%d", len(beta.peerTurns(bc1)), len(beta.peerTurns(bc2)))
+	}
+	// bc2 answers; the answer comes back to ac1.
+	if r := beta.send(bc2.ID, "c@alpha", "answer from beta's second session", map[string]any{"reply_to": in[0].ID}); status(r) != "delivered" {
+		t.Fatalf("%v", r)
+	}
+	eventually(t, func() bool { return len(alpha.peerTurns(ac1)) == 1 })
+	// A session beta does not have, or one of another seat, is refused by beta.
+	for _, sess := range []string{"c.nope", bc1.ID + "x"} {
+		if r := alpha.send(ac1.ID, "c@beta", "for a session beta does not have", map[string]any{"session": sess}); status(r) != "refused" || reason(r) != messaging.ReasonUnknownSession {
+			t.Fatalf("%s: %v", sess, r)
+		}
+	}
+	// The peer route checks the field itself.
+	code, _ := peerCall(t, "POST", beta.pl.url()+"/peer/messages", tokAlphaToBeta, `{"key":"k-bad","from":"c","to":"c","text":"a bad session id","to_session":"c one"}`)
+	if code != 400 {
+		t.Fatalf("to_session with a space: %d", code)
 	}
 }

@@ -297,9 +297,6 @@ func TestRoutingAcrossHostsRepliesKeepSessions(t *testing.T) {
 	alpha, beta := fedPair(t)
 	alpha.dir.sessions("c", "ac1", "ac2")
 	beta.dir.sessions("c", "bc1", "bc2")
-	if res := sendAs(alpha.r, "c", "ac1", "c@beta", "for one of you", toSession("bc1")); res.Status != StatusRefused || res.Reason != ReasonRemoteSession {
-		t.Fatalf("remote session: %+v", res)
-	}
 	q := sendAs(alpha.r, "c", "ac1", "c@beta", "a question from ac1")
 	if q.Status != StatusHeld || q.Reason != ReasonAmbiguous {
 		t.Fatalf("ambiguous at the peer: %+v", q)
@@ -347,5 +344,36 @@ func TestRoutingAcrossHostsRepliesKeepSessions(t *testing.T) {
 	}
 	if got := batchesFor(beta.del); got["bc1"] != 2 || got["bc2"] != 0 {
 		t.Fatalf("beta: %v", got)
+	}
+}
+
+// Across hosts, a named session travels in the envelope: the peer delivers there or nowhere,
+// whichever of its siblings is free, and refuses a session it does not have.
+func TestRoutingAcrossHostsNamedSession(t *testing.T) {
+	alpha, beta := fedPair(t)
+	beta.dir.sessions("c", "bc1", "bc2")
+	beta.dir.setSession("bc2", TargetBusy)
+	res := sendAs(alpha.r, "c", "ac1", "c@beta", "for bc2 only", toSession("bc2"))
+	if res.Status != StatusQueued || res.Session != "bc2" {
+		t.Fatalf("%+v", res)
+	}
+	in := beta.r.List(Filter{})
+	if len(in) != 1 || in[0].ToSession != "bc2" || in[0].Route != RouteExplicit {
+		t.Fatalf("beta: %+v", in)
+	}
+	beta.r.Tick(context.Background())
+	if beta.del.calls != 0 {
+		t.Fatal("delivered while bc2 was busy")
+	}
+	beta.dir.setSession("bc2", "")
+	beta.r.Tick(context.Background())
+	if got := batchesFor(beta.del); got["bc2"] != 1 || got["bc1"] != 0 {
+		t.Fatalf("beta: %v", got)
+	}
+	if res := sendAs(alpha.r, "c", "ac1", "c@beta", "for a session beta does not have", toSession("bc9")); res.Status != StatusRefused || res.Reason != ReasonUnknownSession || res.Detail == "" {
+		t.Fatalf("%+v", res)
+	}
+	if out := alpha.r.List(Filter{Status: StatusQueued}); len(out) != 1 || out[0].ToSession != "bc2" || out[0].PeerID == "" {
+		t.Fatalf("alpha: %+v", out)
 	}
 }

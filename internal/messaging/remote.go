@@ -26,6 +26,10 @@ type Envelope struct {
 	ReplyTo string `json:"reply_to,omitempty"` // an id in the receiving host's log
 	Hop     int    `json:"hop"`
 	Chain   string `json:"chain,omitempty"`
+	// ToSession is the recipient session on the receiving host when the sender named one; the
+	// receiver delivers there or nowhere. Empty: the receiver routes it (reply_to, or the seat's
+	// only open, assigned session). A receiver that predates session routing ignores it.
+	ToSession string `json:"to_session,omitempty"`
 }
 
 // Remote is the router's view of other seat hosts.
@@ -130,6 +134,9 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 	}
 	seat, inst := SplitAddr(to)
 	env := Envelope{Key: m.Batch, ID: m.ID, From: m.From, To: seat, Text: m.Text, Ref: m.Ref, Hop: m.Hop, Chain: m.Chain}
+	if m.Route == RouteExplicit {
+		env.ToSession = m.ToSession // the session the sender named on the peer
+	}
 	// reply_to names an id in this log; the peer knows the message by its own id (our Origin).
 	if o := r.byIDLocked(m.ReplyTo); m.ReplyTo != "" && o != nil && o.Origin != "" && o.From == m.To {
 		env.ReplyTo = o.Origin
@@ -165,6 +172,7 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 			}
 		}
 	case res.Status == StatusRefused:
+		m.Detail = res.Detail
 		refuse(m, firstNonEmpty(res.Reason, ReasonDeliveryError))
 		m.Batch, m.PeerID = "", res.ID
 	default: // delivered, queued or held at the peer: it is the peer's now
