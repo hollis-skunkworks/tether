@@ -300,7 +300,9 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
   a restart) is answered with that message's status on the receiver and is not delivered again.
 - **Receiving.** The sender's instance is the one whose token authenticated the request; the body
   cannot name it (a `from` with `@` is refused). The message is logged as from `seat@instance` and
-  framed as `[Message from <name> (seat <seat>@<instance>, <id>) …]`. It goes through this host's
+  framed as `[Message from <seat>@<instance> (seat <seat>@<instance>, <id>) …]`, with the chat label
+  (`meta.auto`) `Message from <seat>@<instance>`: the peer controls no display name the recipient
+  sees (the sender's display name is not sent). It goes through this host's
   router and guards like a local one (size, rate per remote sender, bare acknowledgements, hop).
   A message for a third host is refused (`unknown_seat`): there is no relay.
 - **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of

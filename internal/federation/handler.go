@@ -37,13 +37,16 @@ func Handler(p *Peers, router *messaging.Router, dir messaging.Directory) http.H
 		}
 		// The sender's instance comes from the token; a from that names one is refused, never trusted.
 		if !validSeat(e.From) || e.Key == "" || len(e.Key) > 128 || len(e.ID) > 128 || len(e.Chain) > 128 ||
-			len(e.FromDisplay) > 256 || len(e.ReplyTo) > 128 || e.To == "" || len(e.To) > 200 {
+			len(e.ReplyTo) > 128 || e.To == "" || len(e.To) > 200 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "from must be a bare seat id; key, to required"})
 			return
 		}
 		// A sender that gives up waiting must not turn a local delivery into an unknown outcome.
+		// The peer controls no part of the label: the name the recipient sees (framing and
+		// meta.auto) is the authenticated seat@instance; any display name in the body is ignored.
+		from := e.From + "@" + instance
 		res := router.Send(context.WithoutCancel(r.Context()), messaging.Request{
-			From: messaging.Caller{Seat: e.From + "@" + instance, Display: e.FromDisplay},
+			From: messaging.Caller{Seat: from, Display: from},
 			To:   e.To, Text: e.Text, Ref: e.Ref, ReplyTo: e.ReplyTo,
 			Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain,
 		})

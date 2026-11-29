@@ -17,16 +17,15 @@ var ErrUnreachable = errors.New("peer unreachable")
 
 // Envelope is one message on its way to another host.
 type Envelope struct {
-	Key         string `json:"key"` // idempotency key, stable across retries
-	ID          string `json:"id"`  // the sending host's message id (the receiver keeps it as Origin)
-	From        string `json:"from"`
-	FromDisplay string `json:"from_display,omitempty"`
-	To          string `json:"to"` // the recipient's seat id on the receiving host
-	Text        string `json:"text"`
-	Ref         string `json:"ref,omitempty"`
-	ReplyTo     string `json:"reply_to,omitempty"` // an id in the receiving host's log
-	Hop         int    `json:"hop"`
-	Chain       string `json:"chain,omitempty"`
+	Key     string `json:"key"`  // idempotency key, stable across retries
+	ID      string `json:"id"`   // the sending host's message id (the receiver keeps it as Origin)
+	From    string `json:"from"` // the sender's bare seat id; the receiver adds the instance it authenticated
+	To      string `json:"to"`   // the recipient's seat id on the receiving host
+	Text    string `json:"text"`
+	Ref     string `json:"ref,omitempty"`
+	ReplyTo string `json:"reply_to,omitempty"` // an id in the receiving host's log
+	Hop     int    `json:"hop"`
+	Chain   string `json:"chain,omitempty"`
 }
 
 // Remote is the router's view of other seat hosts.
@@ -99,7 +98,7 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 		m.Batch = newID("batch")
 	}
 	seat, inst := SplitAddr(to)
-	env := Envelope{Key: m.Batch, ID: m.ID, From: m.From, FromDisplay: m.FromDisplay, To: seat, Text: m.Text, Ref: m.Ref, Hop: m.Hop, Chain: m.Chain}
+	env := Envelope{Key: m.Batch, ID: m.ID, From: m.From, To: seat, Text: m.Text, Ref: m.Ref, Hop: m.Hop, Chain: m.Chain}
 	// reply_to names an id in this log; the peer knows the message by its own id (our Origin).
 	if o := r.byIDLocked(m.ReplyTo); m.ReplyTo != "" && o != nil && o.Origin != "" && o.From == m.To {
 		env.ReplyTo = o.Origin

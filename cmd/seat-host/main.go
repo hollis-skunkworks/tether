@@ -49,9 +49,8 @@ func main() {
 	instance := flag.String("instance", "", "this host's instance name for seat messaging between hosts (seat@instance); empty: federation off. Peers are read from <root>/data/peers.json")
 	peerAddr := flag.String("peer-addr", "", "listen address for the peer-only routes (e.g. a tailnet IP:port); needs -instance. Empty: no peer listener")
 	flag.Parse()
-	if *peerAddr != "" && *instance == "" {
-		log0 := slog.New(slog.NewTextHandler(os.Stderr, nil))
-		log0.Error("seat-host", "err", "-peer-addr needs -instance")
+	if err := checkPeerFlags(*instance, *peerAddr); err != nil {
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("seat-host", "err", err)
 		os.Exit(2)
 	}
 
@@ -159,6 +158,15 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 	h.Shutdown()
 	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		return err
+	}
+	return nil
+}
+
+// checkPeerFlags: a peer listener without an instance name would accept peers' messages with no
+// name for this host, so it is refused at start.
+func checkPeerFlags(instance, peerAddr string) error {
+	if peerAddr != "" && instance == "" {
+		return errors.New("-peer-addr needs -instance")
 	}
 	return nil
 }
