@@ -433,6 +433,13 @@ func (t *turn) Cancel() {
 	_ = t.conn.Notify("session/cancel", map[string]any{"sessionId": t.sid})
 }
 
+// wasCancelled reports whether Stop (or the stall watchdog) cancelled this turn.
+func (t *turn) wasCancelled() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cancelled
+}
+
 // Answer implements chat.Run: pick the offered option matching the decision.
 func (t *turn) Answer(_ context.Context, approvalID string, d chat.Decision) error {
 	t.mu.Lock()

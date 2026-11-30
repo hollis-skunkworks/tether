@@ -549,6 +549,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	if err := s.ensureRunning(); err != nil {
 		return nil, err
 	}
+	if err := s.settleStopped(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	if s.cur != nil {
 		s.mu.Unlock()
@@ -630,6 +633,44 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		s.turnDone(t, c, seat)
 	}()
 	return t, nil
+}
+
+// stoppedSettle is how long a new turn waits for a stopped turn's prompt to be answered.
+var stoppedSettle = 15 * time.Second
+
+// settleStopped makes room for a new turn after Stop. The chat run of a stopped turn ends after
+// the Service's cancel grace, but the agent may answer its session/prompt later; until then the
+// session would refuse new turns while the chat reads idle. So a new turn waits for that answer,
+// up to stoppedSettle, and then leaves the old prompt to end on its own (the adapter queues the
+// next prompt behind it). A turn that was not stopped is never displaced: that is ErrBusy.
+func (s *session) settleStopped() error {
+	s.mu.Lock()
+	old := s.cur
+	s.mu.Unlock()
+	if old == nil {
+		return nil
+	}
+	if !old.wasCancelled() {
+		return chat.ErrBusy
+	}
+	deadline := time.Now().Add(stoppedSettle)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		cur := s.cur
+		s.mu.Unlock()
+		if cur != old {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.h.log.Warn("a stopped turn was not answered; the next turn starts anyway", "session", s.record().ID)
+	old.fail(errors.New("the stopped turn was not answered by the agent"))
+	s.mu.Lock()
+	if s.cur == old {
+		s.cur = nil
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
