@@ -512,3 +512,26 @@ fleet enforcement. Surface must adopt the shared types, keep run/message IDs in 
 use the global decision stream, push complete scoped bundles, enforce its browser proxy
 allowlist and own the candidate/approval flow. Cross-project acceptance and the seven-day
 coverage/latency observation window require a coordinated deployment and real-seat review.
+
+### Existing systemd user unit (worker-2)
+
+Use the explicit `linux-seat-host-systemd` fleet target when the host is managed
+by `seat-host.service` directly rather than a Cerberus resource. Its drop-in sets
+`KillMode=process` before restarting the host, preserving the live agent shims.
+Do not use the Cerberus target on that installation or restart individual sessions
+as part of a host-binary upgrade.
+
+Before deployment, back up host JSON/config privately and use SQLite backups for
+both databases. Capture session/native/conversation IDs, agent PIDs and pending
+queue/card/message IDs without printing prompts, credentials or process arguments.
+Check pending ACP approvals immediately before rollout: their in-memory callbacks
+are not covered by the normal shim-recovery guarantee. Wait for normal resolution
+if any are pending. Held application cards are a different, persisted state.
+
+Run the fleet dry run, then deploy the reviewed main build. Verify effective
+`KillMode=process`, the expected health version and preservation of every existing
+agent PID/conversation after reattachment. The first fleet installation records
+an existing executable symlink as a legacy rollback point. Roll back the binary
+with current compatible state; restoring an older whole data snapshot can lose
+new input or replay consumed output. Never run a rehearsal host against a copied
+`sessions.json` that still references live production shim sockets.
