@@ -16,10 +16,13 @@
   workstreams' traffic as their first turn.
 - **Session admission.** A concurrent seat's session takes peer turns only once assigned, by the
   owner's own first input or a `POST /seats/{seat}/send` (persisted as `assigned` in the session
-  record); open, rename, restart and reset never assign (reset clears it). Continuity sessions are
-  always admitted. `POST /seats/{seat}/send` without `session` no longer prefers an idle session (most
-  recently active, as before otherwise). **Upgrade:** existing concurrent-seat sessions are unassigned
-  until the owner's next input in each; their messages wait as `session_unassigned`.
+  record); peer batches and automatic turns (`auto`) never do; open, rename, restart and reset never
+  assign (a new or reset session is recorded `unassigned`). Continuity sessions are always admitted.
+  `POST /seats/{seat}/send` without `session` no longer prefers an idle session (most recently
+  active, as before otherwise). **Upgrade:** sessions from an earlier version are decided once, on the
+  first start, from their stored chat log: assigned (`by: "history"`, with the run and message) if it
+  holds an owner turn (no `kind: "peer"`, no `auto`; `forwarded: true` counts), otherwise unassigned
+  until the owner's next input. The decision is recorded and never re-inferred.
 - Federation: a session named on a peer travels as `to_session` in the envelope (checked by the peer
   route) and the peer delivers there or refuses `unknown_session`. Both hosts need this version; an
   older receiver ignores `to_session`.

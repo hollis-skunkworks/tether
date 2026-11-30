@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
@@ -24,37 +25,121 @@ import (
 // never assigns it, and the presence of waiting messages never does. A continuity seat's one
 // session is the seat's only workstream and is always admitted.
 
-// Assignment records how and when a session was given its work.
+// Assignment records how and when a session was given its work (Record.Assigned), or that it
+// was checked and had none (Record.Unassigned). Either is final: a session's history is scanned
+// at most once, when a host first loads a session from before session routing.
 type Assignment struct {
-	At  time.Time `json:"at"`
-	By  string    `json:"by"`            // AssignedByOwner | AssignedByHostSend
-	Run string    `json:"run,omitempty"` // the run of the turn that assigned it
+	At      time.Time `json:"at"`
+	By      string    `json:"by"`                // AssignedBy* (Assigned) | UnassignedBy* (Unassigned)
+	Run     string    `json:"run,omitempty"`     // the run of the turn that assigned it
+	Message string    `json:"message,omitempty"` // for By history: the user message in the chat log
 }
 
 // How a session was assigned.
 const (
 	AssignedByOwner    = "owner_input" // the owner's own turn in the session's chat
 	AssignedByHostSend = "host_send"   // a send through the host API (owner, or a parent with a brief)
+	AssignedByHistory  = "history"     // a session from before session routing with an owner turn in its log
 )
 
-// assignedBy says whether a turn assigns the session it starts in, and how: "" for a peer
-// message and for the host's own errands (late card answers), which never do.
-func assignedBy(meta json.RawMessage) string {
-	var m struct {
-		Kind      string `json:"kind"`
-		Errand    string `json:"errand"`
-		Forwarded bool   `json:"forwarded"`
+// Why a session is marked unassigned.
+const (
+	UnassignedByCreated = "created" // opened by this version, not yet given its work
+	UnassignedByReset   = "reset"   // its conversation was reset
+	UnassignedByHistory = "history" // from before session routing, and its log has no owner turn
+)
+
+// ownerTurn: a user turn with this meta is the owner's (or a host-API send), not a peer batch
+// (kind "peer") or one of the host's own automatic turns (auto: a peer label, a late card answer,
+// a restart continuation). It is what assigns a session.
+func ownerTurn(meta map[string]json.RawMessage) bool {
+	var kind string
+	_ = json.Unmarshal(meta["kind"], &kind)
+	if kind == "peer" {
+		return false
 	}
+	switch a := strings.TrimSpace(string(meta["auto"])); a {
+	case "", "null", "false", `""`:
+		return true
+	}
+	return false
+}
+
+// assignedBy says whether a turn assigns the session it starts in, and how: "" for a peer
+// message and for the host's own automatic turns, which never do.
+func assignedBy(meta json.RawMessage) string {
+	m := map[string]json.RawMessage{}
 	if len(meta) > 0 && json.Unmarshal(meta, &m) != nil {
 		return AssignedByOwner // not ours to read: it came through the owner's chat
 	}
-	switch {
-	case m.Kind == "peer" || m.Errand != "":
+	if !ownerTurn(m) {
 		return ""
-	case m.Forwarded:
+	}
+	if string(m["forwarded"]) == "true" {
 		return AssignedByHostSend
 	}
 	return AssignedByOwner
+}
+
+// migrateAssignments gives each session that has neither an Assigned nor an Unassigned record
+// (one from before session routing) its record, once, from its chat log: assigned (by history,
+// with the run and message) if the log has at least one owner turn (ownerTurn), else unassigned.
+// It runs before the router's first tick. A log that cannot be read is left for the next start.
+func (h *Host) migrateAssignments(ctx context.Context) {
+	h.mu.Lock()
+	var ss []*session
+	for _, s := range h.sessions {
+		if r := s.record(); r.Assigned == nil && r.Unassigned == nil {
+			ss = append(ss, s)
+		}
+	}
+	h.mu.Unlock()
+	if len(ss) == 0 {
+		return
+	}
+	sortSessions(ss)
+	for _, s := range ss {
+		rec := s.record()
+		found, run, msg, err := h.firstOwnerTurn(ctx, rec.ConversationID)
+		if err != nil {
+			h.log.Warn("session routing: could not read the log to assign a session; it stays unassigned for now", "session", rec.ID, "err", err)
+			continue
+		}
+		now := time.Now().UTC()
+		s.mu.Lock()
+		if found {
+			s.rec.Assigned = &Assignment{At: now, By: AssignedByHistory, Run: run, Message: msg}
+		} else {
+			s.rec.Unassigned = &Assignment{At: now, By: UnassignedByHistory}
+		}
+		s.mu.Unlock()
+		h.log.Info("session routing: assignment from history", "session", rec.ID, "assigned", found, "run", run)
+	}
+	_ = h.persist()
+}
+
+// firstOwnerTurn scans a conversation's log, newest window first, for its earliest owner turn.
+func (h *Host) firstOwnerTurn(ctx context.Context, conv string) (found bool, run, msg string, err error) {
+	if conv == "" {
+		return false, "", "", nil
+	}
+	var before uint64
+	for {
+		hist, err := h.svc.History(ctx, conv, chat.HistoryOptions{Before: before, Runs: chat.MaxHistoryRuns})
+		if err != nil {
+			return false, "", "", err
+		}
+		for _, ev := range hist.Events {
+			if string(ev.Verb) == "message.start" && ev.Role == "user" && ownerTurn(ev.Meta) {
+				found, run, msg = true, ev.RunID, ev.MessageID
+				break // the earliest in this window; an older window may hold an earlier one
+			}
+		}
+		if !hist.More || hist.From == 0 || (before != 0 && hist.From >= before) {
+			return found, run, msg, nil
+		}
+		before = hist.From
+	}
 }
 
 // admitted: the session may take peer turns (when it is free).

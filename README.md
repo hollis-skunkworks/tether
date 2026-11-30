@@ -230,17 +230,23 @@ delivered, refused, on another host, or already in a delivery attempt to its ses
 A concurrent seat's session takes peer turns only once it is **assigned**, and only a turn that is
 not a peer message assigns it: the owner's own first input in its chat (`assigned.by:
 "owner_input"`), or a send through `POST /seats/{seat}/send` (the owner, or a parent seat starting it
-with a brief; `"host_send"`). Opening, renaming, restarting or resetting a session never assigns it
-(reset clears it), and waiting messages never do. Assignment happens in the same step that starts
-that first turn, so anything waiting for the session arrives after it. It is persisted as
-`assigned {at, by, run}` in the session record (`GET /sessions/{id}`). A continuity seat's one
-session is always admitted. Late card answers (`errand: late-answer`) do not assign.
+with a brief; `"host_send"`). A turn whose meta has `kind: "peer"` or `auto` (a peer batch, a late
+card answer, a restart continuation) never assigns. Opening, renaming, restarting or resetting a
+session never assigns it, and waiting messages never do. Assignment happens in the same step that
+starts that first turn, so anything waiting for the session arrives after it. It is persisted in the
+session record (`GET /sessions/{id}`) as `assigned {at, by, run}`; a session opened by this version,
+or reset, carries `unassigned {at, by: "created" | "reset"}` until then. A continuity seat's one
+session is always admitted.
 
-**Upgrade.** Sessions of concurrent seats that exist before this version have no `assigned` record:
-they take no peer turns until the owner's next input in each of them. Messages for them wait as
-`session_unassigned` (visible in `GET /messages`); nothing is inferred from past turns. Messages
-logged by an earlier version without a session are bound by the rules above at the next tick; one
-already in a delivery attempt is retried with its key once bound.
+**Upgrade.** Sessions that exist before this version have neither record. On its first start this
+version decides each of them once, from its stored chat log (`<root>/data/chat.db`), before the
+router's first tick: if the log has at least one user turn whose meta has neither `kind: "peer"` nor
+`auto` (a `forwarded: true` send counts as the owner's), the session is recorded `assigned {by:
+"history", run, message}` (its earliest such turn); otherwise `unassigned {by: "history"}`, and its
+messages wait as `session_unassigned` until the owner's next input there. Either record is final:
+later starts never read the log again. A log that cannot be read is logged as a warning and tried
+again at the next start. Messages logged by an earlier version without a session are bound by the
+rules above at the next tick; one already in a delivery attempt is retried with its key once bound.
 
 ### Delivery
 

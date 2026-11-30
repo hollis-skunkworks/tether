@@ -181,6 +181,9 @@ func (h *Host) SetService(svc *chat.Service) {
 		}
 	}
 	if h.answersStop == nil {
+		// Sessions from before session routing get their assignment from their history, once,
+		// before the router's first tick.
+		h.migrateAssignments(context.Background())
 		h.answersStop = make(chan struct{})
 		if h.cfg.SurfaceMCP != "" {
 			h.background.Add(1)
@@ -391,7 +394,9 @@ func (h *Host) OpenSessionFor(ctx context.Context, seatID, surfaceMCP string) (S
 		h.mu.Unlock()
 		return Status{}, ErrLimit
 	}
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: time.Now().UTC(), SurfaceMCP: surfaceMCP})
+	now := time.Now().UTC()
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, SurfaceMCP: surfaceMCP,
+		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()
 
@@ -460,7 +465,8 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 		r.NativeRef, r.Continue, r.ConversationID, r.Title = "", true, v.ConversationID, ""
 		r.Queue = nil
 		r.QueuePaused = false
-		r.Assigned = nil // a fresh conversation has not been given its work: no peer turns until it is
+		// A fresh conversation has not been given its work: no peer turns until it is.
+		r.Assigned, r.Unassigned = nil, &Assignment{At: time.Now().UTC(), By: UnassignedByReset}
 	})
 	go func() { _ = s.ensureRunning() }()
 	return s.status(), nil
