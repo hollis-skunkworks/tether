@@ -14,6 +14,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 	"github.com/hollis-labs/libs/agent/chat/memstore"
+	"github.com/hollis-labs/libs/ui/ui-go/chatstream"
 	"github.com/hollis-labs/libs/ui/ui-go/streamhub"
 )
 
@@ -357,5 +358,46 @@ func TestStandingGrantDoesNotCrossSeats(t *testing.T) {
 	})
 	if len(pending) != 1 || pending[0].Seat != "skills" {
 		t.Fatalf("approval escaped seat scope: %+v", pending)
+	}
+}
+
+// After Stop, a turn whose prompt the agent never answers must not leave the session refusing new
+// turns while the chat reads idle (busy-wire check 7). A turn that was not stopped still refuses.
+func TestNewTurnAfterStopIsNotRefused(t *testing.T) {
+	h := testHost(t)
+	reliabilityService(t, h, false)
+	prev := stoppedSettle
+	stoppedSettle = 300 * time.Millisecond
+	t.Cleanup(func() { stoppedSettle = prev })
+	first, err := h.SendToSeatQueued(context.Background(), "designer", "", "deaf", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := h.session(first.Session)
+	eventually(t, func() bool { return s.status().State == StateRunning })
+	if _, err := s.Start(context.Background(), chat.Turn{Text: "hello", RunID: "run_x"}); !errors.Is(err, chat.ErrBusy) {
+		t.Fatalf("a turn that was not stopped must keep the session busy: %v", err)
+	}
+	s.mu.Lock()
+	old := s.cur
+	s.mu.Unlock()
+	old.Cancel() // the agent ignores it: its prompt is never answered
+	began := time.Now()
+	run, err := s.Start(context.Background(), chat.Turn{Text: "hello", RunID: "run_2"})
+	if err != nil {
+		t.Fatalf("new turn after Stop: %v", err)
+	}
+	if waited := time.Since(began); waited < stoppedSettle {
+		t.Fatalf("the new turn did not wait for the stopped one (%v)", waited)
+	}
+	var last chatstream.Event
+	for ev, err := range run.Events() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = ev
+	}
+	if last.Verb != chatstream.VerbRunFinish {
+		t.Fatalf("new turn ended with %s", last.Verb)
 	}
 }

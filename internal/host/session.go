@@ -60,6 +60,8 @@ type Record struct {
 	MCPTools []string  `json:"mcp_tools,omitempty"`
 	// AgentInfo is what the agent said of itself at initialize.
 	AgentInfo json.RawMessage `json:"agent_info,omitempty"`
+	// Steering is true when the agent advertised ACP steering at initialize (send now).
+	Steering bool `json:"steering,omitempty"`
 	// ActivePrompt and ActiveRun name the turn in flight (its session/prompt request id), so a
 	// host that restarts mid-turn picks the rest of it up.
 	// SurfaceMCP, when set, is the Surface app this session's cards and tool calls go to (a dev
@@ -118,6 +120,10 @@ type session struct {
 	notice     bool       // send the Surface guidance in the next prompt (resumed, grant changed)
 	nameNotice bool       // tell the agent its display name in the next prompt (the owner renamed the seat)
 	lastCost   *float64   // the session's cumulative cost after its last turn (usage_update)
+	bg         []bgTask   // the agent's live background tasks (agentturn.go)
+	bgVer      uint64     // bumped on each change of bg
+	bgSent     uint64     // the bg version last published
+	bgPub      sync.Mutex // serializes background publishes
 }
 
 func newSession(h *Host, rec Record) *session {
@@ -216,11 +222,22 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 		s.mu.Unlock()
 		switch m.Method {
 		case "session/update":
+			u, _ := readUpdate(m.Params)
+			if t == nil {
+				t = s.agentTurnFor(c, u)
+			}
 			if t != nil {
 				t.observeUpdate(m.Params)
 				t.feedLine(raw)
+				t.afterUpdate(u)
 			}
+			s.trackBackground(u)
 		case "session/request_permission":
+			if t == nil && m.HasID() {
+				// A request with no turn in flight (a background subagent, or the agent's own
+				// follow-up): it opens a run, so it reaches the approvals queue.
+				t = s.openAgentTurn(c, "", "")
+			}
 			if t != nil && m.HasID() {
 				t.addPerm(m)
 				if t.denyContextTool(m) || t.answerGranted(m) {
@@ -340,10 +357,15 @@ func (s *session) start(rec Record) error {
 	var init struct {
 		ProtocolVersion int             `json:"protocolVersion"`
 		AgentInfo       json.RawMessage `json:"agentInfo"`
+		Meta            struct {
+			Steering struct {
+				Supported bool `json:"supported"`
+			} `json:"steering"`
+		} `json:"_meta"`
 	}
 	if _, err := c.Call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+		"clientCapabilities": map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}, "terminal": false, "_meta": clientMeta},
 		"clientInfo":         map[string]any{"name": "seat-host", "version": Version},
 	}, &init); err != nil {
 		return fail(fmt.Errorf("initialize: %w", err))
@@ -436,6 +458,7 @@ func (s *session) start(rec Record) error {
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
+	s.rec.Steering = init.Meta.Steering.Supported
 	conv := s.rec.ConversationID
 	s.mu.Unlock()
 	if rec.MaintenanceHold {
@@ -476,7 +499,16 @@ func (s *session) exited(c *acp.Conn) {
 		}
 		wait = s.restartBackoff()
 	}
+	agentTurn, seat := s.cur, s.seat
+	if agentTurn != nil && !agentTurn.agentStarted {
+		agentTurn = nil // an owner turn ends with its prompt (Start)
+	}
 	s.mu.Unlock()
+	if agentTurn != nil {
+		agentTurn.fail(fmt.Errorf("agent exited during the turn: %v", c.Err()))
+		s.turnDone(agentTurn, c, seat)
+	}
+	s.clearBackground()
 	_ = s.h.persist()
 	s.h.log.Info("agent exited", "session", s.rec.ID, "err", c.Err())
 	if unexpected && wait > 0 && !s.h.detaching.Load() {
@@ -547,6 +579,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	}
 	defer done()
 	if err := s.ensureRunning(); err != nil {
+		return nil, err
+	}
+	if err := s.settleStopped(); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -632,6 +667,44 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	return t, nil
 }
 
+// stoppedSettle is how long a new turn waits for a stopped turn's prompt to be answered.
+var stoppedSettle = 15 * time.Second
+
+// settleStopped makes room for a new turn after Stop. The chat run of a stopped turn ends after
+// the Service's cancel grace, but the agent may answer its session/prompt later; until then the
+// session would refuse new turns while the chat reads idle. So a new turn waits for that answer,
+// up to stoppedSettle, and then leaves the old prompt to end on its own (the adapter queues the
+// next prompt behind it). A turn that was not stopped is never displaced: that is ErrBusy.
+func (s *session) settleStopped() error {
+	s.mu.Lock()
+	old := s.cur
+	s.mu.Unlock()
+	if old == nil {
+		return nil
+	}
+	if !old.wasCancelled() {
+		return chat.ErrBusy
+	}
+	deadline := time.Now().Add(stoppedSettle)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		cur := s.cur
+		s.mu.Unlock()
+		if cur != old {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.h.log.Warn("a stopped turn was not answered; the next turn starts anyway", "session", s.record().ID)
+	old.fail(errors.New("the stopped turn was not answered by the agent"))
+	s.mu.Lock()
+	if s.cur == old {
+		s.cur = nil
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
@@ -668,11 +741,20 @@ func (s *session) agentInfoCopy() json.RawMessage {
 	return s.agentInfo
 }
 
-// Info implements chat.Runner.
+// Info implements chat.Runner. Steer is what the agent advertised at its last initialize; before
+// the agent has started, what its adapter is known to do (send now falls back to an ordinary
+// turn should it not).
 func (s *session) Info(context.Context, string) (chat.Info, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return chat.Info{Deltas: true, Approvals: true, RunnerRef: s.rec.NativeRef}, nil
+	steer, started, seatID := s.rec.Steering, s.conn != nil || len(s.rec.AgentInfo) > 0, s.rec.Seat
+	ref := s.rec.NativeRef
+	s.mu.Unlock()
+	if !started {
+		if seat, ok := s.h.seat(seatID); ok {
+			steer = profileFor(seat.ACP.Adapter).Steering
+		}
+	}
+	return chat.Info{Deltas: true, Approvals: true, Steer: steer, RunnerRef: ref}, nil
 }
 
 // Record implements chat.Runner; the host never answers turns itself.

@@ -17,10 +17,13 @@ type adapterProfile struct {
 	Env []string
 	// ClaudeMeta: the adapter takes Agent SDK options in session/new _meta.claudeCode.
 	ClaudeMeta bool
+	// Steering: the adapter is known to serve ACP _session/steering (send now). What a running
+	// agent advertised at initialize takes precedence.
+	Steering bool
 }
 
 var adapterProfiles = map[string]adapterProfile{
-	"claude": {Provider: "claude-agent-acp", EffortOption: "effort", AskMode: "default", ClaudeMeta: true},
+	"claude": {Provider: "claude-agent-acp", EffortOption: "effort", AskMode: "default", ClaudeMeta: true, Steering: true},
 	// codex-acp (agentclientprotocol/codex-acp): modes read-only, workspace-write, agent,
 	// agent-full-access; options model, reasoning_effort. NO_BROWSER keeps it from offering a
 	// browser login on a headless host (it uses the account in CODEX_HOME).

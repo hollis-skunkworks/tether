@@ -54,6 +54,15 @@ func fakeAgent() {
 	usage := map[string]any{"inputTokens": 3, "outputTokens": 5, "cachedReadTokens": 100, "cachedWriteTokens": 7, "totalTokens": 115}
 
 	cancels := make(chan struct{}, 4)
+	steers := make(chan string) // unbuffered: a steer is taken only while a "hold-steer" turn waits
+	var air string
+	autonomous := func(sid, task, cause, text string) { // a turn the agent starts by itself (asyncTasks)
+		update(sid, map[string]any{"sessionUpdate": "async_task_spawned", "asyncTaskId": task, "name": "Claude is working", "taskType": "turn", "description": cause})
+		chunk(sid, text)
+		update(sid, map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": task, "state": "completed"})
+		update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 1000, "cost": map[string]any{"amount": 0.01, "currency": "USD"},
+			"_meta": map[string]any{"_claude/origin": map[string]any{"kind": "task-notification"}}})
+	}
 	perms := make(chan json.RawMessage, 4)
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 1<<20), 1<<24)
@@ -64,8 +73,40 @@ func fakeAgent() {
 		}
 		switch m.Method {
 		case "initialize":
+			// Like claude-agent-acp: steering is advertised to every client. This fake only takes
+			// steers and reports background work when the client declared the AIR capabilities
+			// the host relies on, so the busy tests also check that declaration.
+			var ip struct {
+				ClientCapabilities struct {
+					Meta struct {
+						JetBrains struct {
+							Air struct {
+								Capabilities []string `json:"capabilities"`
+							} `json:"air"`
+						} `json:"jetbrains"`
+					} `json:"_meta"`
+				} `json:"clientCapabilities"`
+			}
+			_ = json.Unmarshal(m.Params, &ip)
+			air = strings.Join(ip.ClientCapabilities.Meta.JetBrains.Air.Capabilities, ",")
 			reply(m.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "fake-acp", "version": "0"},
-				"agentCapabilities": map[string]any{"loadSession": true}})
+				"agentCapabilities": map[string]any{"loadSession": true},
+				"_meta":             map[string]any{"steering": map[string]any{"supported": strings.Contains(air, "asyncTasks")}}})
+		case "_session/steering":
+			var sp struct {
+				Prompt []map[string]any `json:"prompt"`
+			}
+			_ = json.Unmarshal(m.Params, &sp)
+			text := ""
+			if len(sp.Prompt) > 0 {
+				text, _ = sp.Prompt[0]["text"].(string)
+			}
+			select {
+			case steers <- text:
+				reply(m.ID, map[string]any{"outcome": "injected"})
+			default:
+				reply(m.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"})
+			}
 		case "session/new":
 			if os.Getenv("SEATHOST_FAKE_MCP_PROBE") != "" {
 				probeMCP(m.Params)
@@ -116,6 +157,47 @@ func fakeAgent() {
 						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})
 					<-perms
 					chunk(sid, "answered")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+				case strings.HasPrefix(text, "bg-shell"): // a background command; the agent reacts when it ends
+					update(sid, map[string]any{"sessionUpdate": "async_task_spawned", "asyncTaskId": "b1", "name": "Run the build", "taskType": "shell", "description": "Run the build"})
+					update(sid, map[string]any{"sessionUpdate": "async_task_spawned", "asyncTaskId": "b2", "name": "Watch the logs", "taskType": "monitor", "description": "Watch the logs"})
+					chunk(sid, "launched")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+					time.Sleep(600 * time.Millisecond)
+					update(sid, map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "b1", "state": "completed"})
+					autonomous(sid, "autonomous-turn-1", "Background command \"Run the build\" completed (exit code 0)", "the build passed")
+					time.Sleep(300 * time.Millisecond)
+					update(sid, map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "b2", "state": "stopped"})
+				case strings.HasPrefix(text, "bg-subagent"): // a background subagent works after the reply
+					chunk(sid, "started")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+					time.Sleep(300 * time.Millisecond)
+					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "sub1", "title": "Bash", "kind": "execute", "status": "pending",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash", "parentToolUseId": "toolu_agent"}}})
+					update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "sub1", "status": "completed",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash", "parentToolUseId": "toolu_agent"}}})
+					time.Sleep(900 * time.Millisecond)
+					autonomous(sid, "autonomous-turn-2", "subagent finished", "the subagent is done")
+				case strings.HasPrefix(text, "bg-perm"): // after the reply, background work asks for permission
+					chunk(sid, "started")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+					time.Sleep(300 * time.Millisecond)
+					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t9", "title": "Bash git push", "kind": "execute", "status": "pending",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash", "parentToolUseId": "toolu_agent"}}})
+					send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t9", "title": "Bash git push"},
+						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})
+					<-perms
+					update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t9", "status": "completed",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash", "parentToolUseId": "toolu_agent"}}})
+				case strings.HasPrefix(text, "hold-steer"): // works until a steer arrives, then answers it in the same turn
+					chunk(sid, "working")
+					select {
+					case st := <-steers:
+						chunk(sid, " then: "+st)
+					case <-time.After(5 * time.Second):
+						chunk(sid, " no steer")
+					}
 					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
 				case strings.HasPrefix(text, "deaf"):
 					chunk(sid, "working without cancellation support")

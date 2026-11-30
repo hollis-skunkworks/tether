@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Busy means the agent is working on a turn.** The host declares the Claude adapter's AIR
+  capabilities `backgroundSubagents` and `asyncTasks`: a run ends at the agent's reply even while
+  background work goes on. A turn the agent starts by itself is published as a run of its own
+  (`run.start` meta `origin`, `started_by: "agent"`, `cause`; no user message); before, its output
+  was dropped and its approvals were cancelled. Send now (`delivery: "now"`) reaches the running
+  turn through `_session/steering`. The conversation carries the agent's background commands as
+  `agent.background`. After Stop, a new turn no longer meets `run_active` while the chat reads idle.
+  Needs agent/chat v0.4.0.
 - **Seat messaging: the hop limit counts answers between two seats, not the whole chain.** A message
   sent during a peer-started run used to take the chain's hop + 1 whoever it went to, so a hand-over
   to a third seat, or an Orchestrator's fan-out, ran into `hop_limit` after three links (37 refusals
