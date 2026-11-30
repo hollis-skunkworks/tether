@@ -66,6 +66,11 @@ func New(path string, cfg Config, dir Directory, del Deliverer, log *slog.Logger
 		if err := json.Unmarshal(b, &ms); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		for _, m := range ms {
+			if m.Depth < m.Hop { // logged before depth: hop was the chain length
+				m.Depth = m.Hop
+			}
+		}
 		r.msgs = ms
 	}
 	return r, nil
@@ -149,6 +154,7 @@ func (r *Router) Receive(ctx context.Context, req Request) (Result, error) {
 func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, error) {
 	now := r.now()
 	req.To = r.normalize(req.To)
+	req = r.sessionInTo(req)
 	m := &Message{ID: newID("msg"), From: req.From.Seat, FromDisplay: req.From.Display, To: req.To, Text: req.Text,
 		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued,
 		Origin: req.Origin, Key: req.Key, FromSession: req.From.Session, FromRun: req.From.Run}
@@ -189,6 +195,36 @@ func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason, Session: m.ToSession, Detail: m.Detail}, nil
+}
+
+// sessionInTo reads a session id given as the recipient ("orchestrator.mx2r74uk08b80d", or with
+// @instance) as that session of its seat, when no session is named: senders told to "send again
+// with that session" often put the id in to. A session id is its seat id, a dot and a suffix
+// without dots. A real seat of that name wins, and a local seat that does not exist is left alone
+// (unknown_seat as before); Target then checks the session.
+func (r *Router) sessionInTo(req Request) Request {
+	if strings.TrimSpace(req.Session) != "" || req.Key != "" {
+		return req
+	}
+	addr, inst := SplitAddr(req.To)
+	i := strings.LastIndex(addr, ".")
+	if i <= 0 || i == len(addr)-1 {
+		return req
+	}
+	seat := addr[:i]
+	if r.remoteInstance(req.To) == "" {
+		if _, ok := r.dir.Seat(addr); ok {
+			return req
+		}
+		if _, ok := r.dir.Seat(seat); !ok {
+			return req
+		}
+		req.To = seat
+	} else {
+		req.To = seat + "@" + inst
+	}
+	req.Session = addr
+	return req
 }
 
 // guardLocked fills m (hop, chain, kind) and returns a refusal, or a queued result.
@@ -264,22 +300,42 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 			return refuse(m, ReasonRateLimited)
 		}
 	}
-	// Hop: a message sent during a run that a peer batch started continues that chain.
+	// Hop and depth: a message sent during a run that a peer batch started continues that chain.
+	// Depth grows with every link; hop grows only when the message answers the seat whose message
+	// started the run, so a hand-over or fan-out to another seat does not use up the hop budget.
 	if req.From.Run != "" {
 		for _, o := range r.msgs {
-			if o.RunID == req.From.Run && o.To == m.From && o.Status == StatusDelivered && o.Hop+1 > m.Hop {
-				m.Hop, m.Chain = o.Hop+1, o.Chain
+			if o.RunID != req.From.Run || o.To != m.From || o.Status != StatusDelivered {
+				continue
+			}
+			if o.Depth+1 > m.Depth {
+				m.Depth, m.Chain = o.Depth+1, o.Chain
+			}
+			if o.From == m.To && o.Hop+1 > m.Hop {
+				m.Hop = o.Hop + 1
 			}
 		}
 	}
-	if req.Key != "" && req.Hop >= m.Hop { // from another host: the larger hop, and that chain
-		m.Hop = req.Hop
-		if req.Chain != "" {
-			m.Chain = req.Chain
+	if req.Key != "" { // from another host: the larger of its counts and ours, and its chain
+		depth := req.Depth
+		if depth == 0 {
+			depth = req.Hop // a host that predates depth sends its chain length as hop
+		}
+		if req.Hop > m.Hop {
+			m.Hop = req.Hop
+		}
+		if depth >= m.Depth {
+			m.Depth = depth
+			if req.Chain != "" {
+				m.Chain = req.Chain
+			}
 		}
 	}
 	if m.Hop >= r.cfg.HopLimit {
-		return refuse(m, ReasonHopLimit)
+		return refuseWith(m, ReasonHopLimit, fmt.Sprintf("you and %s have answered each other %d times in a row without the owner; stop here, or put what is left in a handoff for the owner", m.To, m.Hop))
+	}
+	if m.Depth >= r.cfg.DepthLimit {
+		return refuseWith(m, ReasonDepthLimit, fmt.Sprintf("this chain of messages is %d links deep without the owner; put what is left in a handoff for the owner", m.Depth))
 	}
 	return r.routeLocked(m, req, orig, inst)
 }

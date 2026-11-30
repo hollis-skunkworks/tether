@@ -422,7 +422,14 @@ func TestMessagingSurvivesRestart(t *testing.T) { // check 6
 }
 
 func TestMessagingHopLimit(t *testing.T) { // check 7: A>B, B>A, A>B, B>A refused hop_limit
-	e := newMsgEnv(t, "", "", true)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "data", "messaging.json"), []byte(`{"hop_limit":3}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e := newMsgEnv(t, "", root, true)
 	a, b := e.warm("a"), e.warm("b")
 	if got := e.send(a.ID, "b", "start the chain #slow#", nil); status(got) != "delivered" {
 		t.Fatalf("1: %v", got)

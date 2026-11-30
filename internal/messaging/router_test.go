@@ -279,6 +279,7 @@ func TestRestartKeepsQueuedAndDeliversOnce(t *testing.T) {
 
 func TestHopLimitChain(t *testing.T) {
 	r, _, del, _ := fixture(t)
+	r.cfg.HopLimit = 3
 	// A sends to B (human-origin, hop 0); B answers during the run that batch started, and so on.
 	steps := []struct{ from, to, run string }{{"a", "b", ""}, {"b", "a", ""}, {"a", "b", ""}, {"b", "a", ""}}
 	lastRun := ""
@@ -298,6 +299,72 @@ func TestHopLimitChain(t *testing.T) {
 	// A fresh chain from a run that was not started by a peer is unaffected.
 	if res := send(r, "a", "run-from-owner", "b", "new topic entirely"); res.Status != StatusDelivered {
 		t.Fatalf("%+v", res)
+	}
+}
+
+// A hand-over to a seat other than the one that started the run does not use up the hop budget;
+// depth still counts every link, so a ring of seats stops at depth_limit.
+func TestHandOverKeepsHopsDepthStopsARing(t *testing.T) {
+	r, dir, del, _ := fixture(t)
+	dir.seats["d"] = SeatInfo{ID: "d", Display: "Delta", Kind: KindContinuity, State: StateIdle}
+	r.cfg.HopLimit, r.cfg.DepthLimit = 2, 4
+	ring := []string{"a", "b", "d", "a", "b"}
+	lastRun := ""
+	var results []Result
+	for i := 0; i+1 < len(ring); i++ {
+		results = append(results, send(r, ring[i], lastRun, ring[i+1], "hand the work on to "+ring[i+1]))
+		lastRun = fmt.Sprintf("run%d", del.run)
+	}
+	for i := 0; i < 4; i++ {
+		if results[i].Status != StatusDelivered {
+			t.Fatalf("link %d: %+v", i+1, results[i])
+		}
+	}
+	for i, m := range r.List(Filter{}) {
+		if m.Hop != 0 || m.Depth != i {
+			t.Fatalf("link %d: hop %d depth %d", i+1, m.Hop, m.Depth)
+		}
+	}
+	// The fifth link is depth 4: refused, and the sender is told what to do instead.
+	res := send(r, "b", lastRun, "d", "and round again")
+	if res.Status != StatusRefused || res.Reason != ReasonDepthLimit || !strings.Contains(res.Detail, "handoff") {
+		t.Fatalf("%+v", res)
+	}
+	// Answering the seat that started the run does count: b answers a (hop 1), a answers b (hop 2: refused).
+	r2, _, del2, _ := fixture(t)
+	r2.cfg.HopLimit = 2
+	send(r2, "a", "", "b", "a question for b")
+	run := fmt.Sprintf("run%d", del2.run)
+	if res := send(r2, "b", run, "a", "the answer for a"); res.Status != StatusDelivered {
+		t.Fatalf("%+v", res)
+	}
+	run = fmt.Sprintf("run%d", del2.run)
+	if res := send(r2, "a", run, "b", "a follow-up for b"); res.Status != StatusRefused || res.Reason != ReasonHopLimit || !strings.Contains(res.Detail, "b") {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// A message logged before depth existed takes its hop as its depth when the log is read.
+func TestLoadTakesOldHopAsDepth(t *testing.T) {
+	_, dir, del, path := fixture(t)
+	old := `[{"id":"msg_old","from":"a","to":"b","text":"from an older host","hop":3,"chain":"msg_root","status":"delivered","created_at":"2026-11-30T00:00:00Z","run_id":"run-old"}]`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(path, Config{}, dir, del, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms := r.List(Filter{}); len(ms) != 1 || ms[0].Depth != 3 || ms[0].Hop != 3 {
+		t.Fatalf("%+v", ms)
+	}
+	// b sends on to a third seat in that run: depth 4, hop 0.
+	dir.seats["d"] = SeatInfo{ID: "d", Kind: KindContinuity, State: StateIdle}
+	if res := send(r, "b", "run-old", "d", "handing this on"); res.Status != StatusDelivered {
+		t.Fatalf("%+v", res)
+	}
+	if m := r.List(Filter{Seat: "d"})[0]; m.Depth != 4 || m.Hop != 0 || m.Chain != "msg_root" {
+		t.Fatalf("%+v", m)
 	}
 }
 

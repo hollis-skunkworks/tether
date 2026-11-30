@@ -24,7 +24,8 @@ type Envelope struct {
 	Text    string `json:"text"`
 	Ref     string `json:"ref,omitempty"`
 	ReplyTo string `json:"reply_to,omitempty"` // an id in the receiving host's log
-	Hop     int    `json:"hop"`
+	Hop     int    `json:"hop"`                // answers in a row between the two seats
+	Depth   int    `json:"depth,omitempty"`    // links in the chain; absent from a host that predates it (its hop is the depth)
 	Chain   string `json:"chain,omitempty"`
 	// ToSession is the recipient session on the receiving host when the sender named one; the
 	// receiver delivers there or nowhere. Empty: the receiver routes it (reply_to, or the seat's
@@ -133,7 +134,7 @@ func (r *Router) forwardTarget(ctx context.Context, to string, wait bool) {
 		m.Batch = newID("batch")
 	}
 	seat, inst := SplitAddr(to)
-	env := Envelope{Key: m.Batch, ID: m.ID, From: m.From, To: seat, Text: m.Text, Ref: m.Ref, Hop: m.Hop, Chain: m.Chain}
+	env := Envelope{Key: m.Batch, ID: m.ID, From: m.From, To: seat, Text: m.Text, Ref: m.Ref, Hop: m.Hop, Depth: m.Depth, Chain: m.Chain}
 	if m.Route == RouteExplicit {
 		env.ToSession = m.ToSession // the session the sender named on the peer
 	}

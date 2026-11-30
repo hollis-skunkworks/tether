@@ -377,3 +377,30 @@ func TestRoutingAcrossHostsNamedSession(t *testing.T) {
 		t.Fatalf("alpha: %+v", out)
 	}
 }
+
+// A session id given as the recipient is that session of its seat: the sender who was told to
+// "send again with session set" and put the id in to reaches it, not unknown_seat.
+func TestSessionIDAsRecipient(t *testing.T) {
+	r, dir, _, _ := fixture(t)
+	dir.sessions("c", "c.mx1", "c.mx2")
+	if res := sendAs(r, "a", "a.1", "c", "seat-only to a seat with two sessions"); res.Status != StatusHeld || res.Reason != ReasonAmbiguous {
+		t.Fatalf("%+v", res)
+	}
+	if res := sendAs(r, "a", "a.1", "c.mx2", "to the second session by its id"); res.Status == StatusRefused || res.Session != "c.mx2" {
+		t.Fatalf("%+v", res)
+	}
+	if m := r.List(Filter{})[1]; m.To != "c" || m.ToSession != "c.mx2" || m.Route != RouteExplicit {
+		t.Fatalf("%+v", m)
+	}
+	// A session the seat does not have is unknown_session; a seat that does not exist stays unknown_seat.
+	if res := sendAs(r, "a", "a.1", "c.mx9", "to a session that is not open"); res.Reason != ReasonUnknownSession {
+		t.Fatalf("%+v", res)
+	}
+	if res := sendAs(r, "a", "a.1", "nosuch.mx1", "to nobody"); res.Reason != ReasonUnknownSeat {
+		t.Fatalf("%+v", res)
+	}
+	// session and an id in to: the named session wins, the id is taken as the seat (unknown).
+	if res := sendAs(r, "a", "a.1", "c.mx2", "both", toSession("c.mx1")); res.Reason != ReasonUnknownSeat {
+		t.Fatalf("%+v", res)
+	}
+}

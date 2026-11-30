@@ -212,6 +212,7 @@ func TestRemoteUnreachableRefusesAfterMaxAttempts(t *testing.T) {
 
 func TestRemoteHopPingPongAndReplyTo(t *testing.T) {
 	alpha, beta := fedPair(t)
+	alpha.r.cfg.HopLimit, beta.r.cfg.HopLimit = 3, 3
 	// alpha.a -> b@beta (hop 0); b answers in the run it started, and so on.
 	r1 := send(alpha.r, "a", "", "b@beta", "start the chain")
 	run := fmt.Sprintf("run%d", beta.del.run)
@@ -239,6 +240,19 @@ func TestRemoteHopPingPongAndReplyTo(t *testing.T) {
 	// The receiver uses the larger hop: a carried hop at the limit is refused there.
 	if res := beta.r.Send(context.Background(), Request{From: Caller{Seat: "a@alpha"}, To: "b", Text: "claims a deep chain", Key: "k-deep", Hop: 3}); res.Reason != ReasonHopLimit {
 		t.Fatalf("%+v", res)
+	}
+	// A carried depth counts the same way. A host that predates depth sends none: its hop is the depth.
+	if res := beta.r.Send(context.Background(), Request{From: Caller{Seat: "a@alpha"}, To: "b", Text: "a long hand-over chain", Key: "k-depth", Hop: 0, Depth: 16}); res.Reason != ReasonDepthLimit {
+		t.Fatalf("%+v", res)
+	}
+	beta.r.cfg.HopLimit = 10
+	if res := beta.r.Send(context.Background(), Request{From: Caller{Seat: "a@alpha"}, To: "b", Text: "from an older host", Key: "k-old", Hop: 2}); res.Status == StatusRefused {
+		t.Fatalf("%+v", res)
+	}
+	for _, m := range beta.r.List(Filter{}) {
+		if m.Key == "k-old" && (m.Depth != 2 || m.Hop != 2) {
+			t.Fatalf("%+v", m)
+		}
 	}
 }
 

@@ -341,8 +341,13 @@ rules above at the next tick; one already in a delivery attempt is retried with 
 - **Busy costs nothing.** A session the router sees as busy or held is skipped with an in-memory
   check each tick: no host call and no log write until its state changes.
 - **Guards** (`<root>/data/messaging.json`, JSON, zero or missing means the default):
-  `hop_limit` 3 (a message sent during a run that a peer batch started continues that chain; the
-  fourth link is refused), `pair_per_hour` 6, `sender_per_day` 60 (`rate_limited`), bare
+  `hop_limit` 6 and `depth_limit` 16. A message sent during a run that a peer batch started
+  continues that chain. Its depth is one more than the message that started the run, every time.
+  Its hop is one more only when it answers the seat that sent that message; a hand-over or fan-out
+  to any other seat starts at hop 0. So `hop_limit` stops two seats answering each other without
+  the owner (`hop_limit`), and `depth_limit` stops a longer ring (`depth_limit`); each refusal's
+  `detail` tells the sender to stop or hand the rest to the owner. An owner-started turn starts a
+  new chain at hop 0, depth 0. Messages logged before depth existed take their hop as their depth. `pair_per_hour` 6, `sender_per_day` 60 (`rate_limited`), bare
   courtesy refused (`no_content`: only thanks/ok/got it/noted-style words, under 20 characters, no
   reference; answers like "yes" or "done" are content), `max_text_bytes` 4096 (`too_long`: put long content in a
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
@@ -471,8 +476,10 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
   sending seat sees. Local messages are not affected.
   A message for a third host is refused (`unknown_seat`): there is no relay. A `to` with no seat
   part (`@beta`) is refused `unknown_seat` by the sender and never posted.
-- **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of
-  the carried and its own count, so a two-host ping-pong stops at `hop_limit`.
+- **Hop and depth limits across hosts.** Hop, depth and chain travel with the message; the receiver
+  uses the larger of the carried and its own counts, so a two-host ping-pong stops at `hop_limit`
+  and a ring at `depth_limit`. A host that predates depth sends none; its hop (then the chain
+  length) is taken as both hop and depth.
 - **reply_to across hosts.** A received message keeps the sender's id (`origin`). Replying to it
   sends that id as `reply_to`, so it resolves in the original sender's log, and the answer goes to
   the session that sent the original there. On the receiving host, only the session the message was
