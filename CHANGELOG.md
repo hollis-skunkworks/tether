@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **Seat messaging routes to one session, never a free sibling.** A peer message is for exactly one
+  session of its recipient seat: the one `send_to_seat`'s new `session` names, the one that sent the
+  original for a `reply_to` (durable, across restarts and hosts), or the seat's only open session if
+  it is assigned. Otherwise it is held with a reason and a `detail` (`no_open_session`,
+  `session_unassigned`, `ambiguous_session`, `session_paused`, `session_crashed`, `session_closed`,
+  `unknown_session`); a busy session queues for itself. New send refusals `unknown_session`,
+  `session_closed`, `reply_wrong_session`, `reply_session_mismatch`. The send result carries the
+  destination `session`; messages log `from_session`, `from_run`, `to_session`, `route`, `detail`.
+  `list_seats` lists each local seat's open sessions (`id`, `title`, `state`, `assigned`, `self`).
+  New owner route `POST /messages/{id}/route {session}` settles a held message. Previously a seat-only
+  message went to whichever open session was idle, so newly opened, unbriefed sessions took other
+  workstreams' traffic as their first turn.
+- **Session admission.** A concurrent seat's session takes peer turns only once assigned, by the
+  owner's own first input or a `POST /seats/{seat}/send` (persisted as `assigned` in the session
+  record); peer batches and automatic turns (`auto`) never do; open, rename, restart and reset never
+  assign (a new or reset session is recorded `unassigned`). Continuity sessions are always admitted.
+  `POST /seats/{seat}/send` without `session` no longer prefers an idle session (most recently
+  active, as before otherwise). **Upgrade:** sessions from an earlier version are decided once, on the
+  first start, from their stored chat log: assigned (`by: "history"`, with the run and message) if it
+  holds an owner turn (no `kind: "peer"`, no `auto`; `forwarded: true` counts), otherwise unassigned
+  until the owner's next input. The decision is recorded and never re-inferred.
+- Federation: a session named on a peer travels as `to_session` in the envelope (checked by the peer
+  route) and the peer delivers there or refuses `unknown_session`. Both hosts need this version; an
+  older receiver ignores `to_session`.
+- `Shutdown` sets `closed` under the persist lock, so no `sessions.json` write lands after it returns.
+- Internal: `messaging.Directory.State` is replaced by `Target(seat, session)` and `Resolve(seat)`;
+  `Batch` carries `Session`; `OutNoSession` is replaced by `OutHeld` with a reason.
+
 - Seat messaging between seat hosts (experimental POC): `send_to_seat` to `seat@instance`, with
   `-instance`, a peer-only listener `-peer-addr` (`GET /peer/seats`, `POST /peer/messages`) and a static,
   mutual peer list in `<root>/data/peers.json` with one token file per direction. Same statuses as local

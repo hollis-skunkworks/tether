@@ -20,9 +20,19 @@ import (
 var (
 	ErrNotFound       = errors.New("message not found")
 	ErrNotCancellable = errors.New("only a queued or held message that has not been attempted can be cancelled")
+	// ErrNotRoutable: Route takes only a local message still waiting, with no attempt in flight
+	// to the session it is bound to.
+	ErrNotRoutable = errors.New("only a waiting message for a local seat, with no delivery attempt to its session, can be routed")
 )
 
-// Router owns the message log and delivers pending messages one batch per recipient per idle point.
+// SessionError is Route's answer for a session that cannot take the message: Reason is
+// ReasonUnknownSession or ReasonSessionClosed.
+type SessionError struct{ Reason string }
+
+func (e *SessionError) Error() string { return "session: " + e.Reason }
+
+// Router owns the message log and delivers pending messages one batch per recipient session per
+// idle point.
 type Router struct {
 	cfg  Config
 	dir  Directory
@@ -105,7 +115,13 @@ func (r *Router) saveLocked() error {
 func refuse(m *Message, reason string) Result {
 	m.Status, m.Reason = StatusRefused, reason
 	m.Text, m.Ref = "", ""
-	return Result{ID: m.ID, Status: StatusRefused, Reason: reason}
+	return Result{ID: m.ID, Status: StatusRefused, Reason: reason, Detail: m.Detail}
+}
+
+// refuseWith is refuse with the actionable detail for the sender.
+func refuseWith(m *Message, reason, detail string) Result {
+	m.Detail = detail
+	return refuse(m, reason)
 }
 
 // ErrNotSaved: a message from another host could not be saved durably, so it was neither
@@ -135,7 +151,7 @@ func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, 
 	req.To = r.normalize(req.To)
 	m := &Message{ID: newID("msg"), From: req.From.Seat, FromDisplay: req.From.Display, To: req.To, Text: req.Text,
 		Ref: strings.TrimSpace(req.Ref), ReplyTo: strings.TrimSpace(req.ReplyTo), Created: now, Status: StatusQueued,
-		Origin: req.Origin, Key: req.Key}
+		Origin: req.Origin, Key: req.Key, FromSession: req.From.Session, FromRun: req.From.Run}
 	m.Chain = m.ID
 	var to SeatInfo
 	var found bool
@@ -144,7 +160,7 @@ func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, 
 	}
 	r.mu.Lock()
 	if o := r.byKeyLocked(req); o != nil { // a replay from the sending host: answer, never deliver again
-		res := Result{ID: o.ID, Status: o.Status, Reason: o.Reason}
+		res := Result{ID: o.ID, Status: o.Status, Reason: o.Reason, Session: o.ToSession, Detail: o.Detail}
 		r.mu.Unlock()
 		return res, nil
 	}
@@ -172,7 +188,7 @@ func (r *Router) send(ctx context.Context, req Request, mustSave bool) (Result, 
 	r.deliverTarget(ctx, m.To)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason}, nil
+	return Result{ID: m.ID, Status: m.Status, Reason: m.Reason, Session: m.ToSession, Detail: m.Detail}, nil
 }
 
 // guardLocked fills m (hop, chain, kind) and returns a refusal, or a queued result.
@@ -203,8 +219,16 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	if len(req.Text) > r.cfg.MaxText {
 		return refuse(m, ReasonTooLong)
 	}
-	if o := r.byIDLocked(m.ReplyTo); m.ReplyTo != "" && (o == nil || o.To != m.From) {
-		return refuse(m, ReasonUnknownReply) // only a message addressed to you can be replied to
+	var orig *Message // the message replied to
+	if m.ReplyTo != "" {
+		orig = r.byIDLocked(m.ReplyTo)
+		if orig == nil || orig.To != m.From {
+			return refuse(m, ReasonUnknownReply) // only a message addressed to you can be replied to
+		}
+		// ... and only by the session it was for: a sibling never takes over another's thread.
+		if orig.ToSession != "" && req.From.Session != "" && orig.ToSession != req.From.Session {
+			return refuseWith(m, ReasonWrongSession, "message "+orig.ID+" was for session "+orig.ToSession+" of your seat; only that session can reply to it")
+		}
 	}
 	var pair, day int
 	for _, o := range r.msgs {
@@ -257,7 +281,7 @@ func (r *Router) guardLocked(m *Message, req Request, to SeatInfo, found bool, n
 	if m.Hop >= r.cfg.HopLimit {
 		return refuse(m, ReasonHopLimit)
 	}
-	return Result{ID: m.ID, Status: StatusQueued}
+	return r.routeLocked(m, req, orig, inst)
 }
 
 const maxRefusedEntries = 500
@@ -425,25 +449,10 @@ func batchMeta(ms []*Message) json.RawMessage {
 	return b
 }
 
-// settleWaitingLocked sets the status of waiting messages for a seat with no open session:
-// held for a concurrent seat, queued for a continuity seat. It reports whether anything changed.
-func settleWaitingLocked(ms []*Message) bool {
-	changed := false
-	for _, m := range ms {
-		st, reason := StatusQueued, "no_open_session"
-		if m.ToKind == KindConcurrent {
-			st = StatusHeld
-		}
-		if m.Status != st || m.Reason != reason {
-			m.Status, m.Reason, changed = st, reason, true
-		}
-	}
-	return changed
-}
-
-// deliverTarget delivers one batch of the recipient's waiting messages, if it can be taken now.
-// A recipient the directory reports busy, or with no open session, costs one in-memory check:
-// nothing is written and the host is not called.
+// deliverTarget delivers, for each session of the recipient with waiting messages, one batch of
+// them, if that session can take a turn now. Messages not yet bound to a session are bound first
+// (routeWaitingLocked), or stay held. A session the directory reports busy, or held, costs one
+// in-memory check: nothing is written and the host is not called.
 func (r *Router) deliverTarget(ctx context.Context, to string) {
 	if r.remoteInstance(to) != "" {
 		r.forwardTarget(ctx, to, true)
@@ -452,12 +461,35 @@ func (r *Router) deliverTarget(ctx context.Context, to string) {
 	tl := r.targetLock(to)
 	tl.Lock()
 	defer tl.Unlock()
+	r.mu.Lock()
+	if r.routeWaitingLocked(to) {
+		if err := r.saveLocked(); err != nil {
+			r.log.Error("messages: save", "err", err)
+		}
+	}
+	var sessions []string
+	seen := map[string]bool{}
+	for _, m := range r.msgs {
+		if m.To == to && waiting(m) && m.ToSession != "" && !seen[m.ToSession] {
+			seen[m.ToSession] = true
+			sessions = append(sessions, m.ToSession)
+		}
+	}
+	r.mu.Unlock()
+	for _, sess := range sessions {
+		r.deliverSession(ctx, to, sess)
+	}
+}
+
+// deliverSession delivers one batch of the messages waiting for one session of a local seat.
+// Callers hold the seat's target lock.
+func (r *Router) deliverSession(ctx context.Context, to, sess string) {
 	now := r.now()
 	r.mu.Lock()
 	var pending []*Message
 	retry := ""
 	for _, m := range r.msgs {
-		if m.To == to && waiting(m) {
+		if m.To == to && m.ToSession == sess && waiting(m) {
 			pending = append(pending, m)
 			if retry == "" {
 				retry = m.Batch // a batch whose attempt may have landed is retried first, unchanged
@@ -468,13 +500,17 @@ func (r *Router) deliverTarget(ctx context.Context, to string) {
 		r.mu.Unlock()
 		return
 	}
-	if retry == "" { // a fresh batch: only if the seat can take a turn now
-		switch r.dir.State(to) {
-		case StateBusy:
+	if retry == "" { // a fresh batch: only if the session can take a turn now
+		switch st := r.dir.Target(to, sess); st {
+		case TargetIdle:
+		case TargetBusy:
+			if setWaitingLocked(pending, StatusQueued, "", "") {
+				_ = r.saveLocked()
+			}
 			r.mu.Unlock()
 			return
-		case StateNoSession:
-			if settleWaitingLocked(pending) {
+		default: // held: unassigned, paused, closed, crashed, gone. Never another session.
+			if setWaitingLocked(pending, StatusHeld, st, heldDetail(st, to, sess)) {
 				_ = r.saveLocked()
 			}
 			r.mu.Unlock()
@@ -499,7 +535,7 @@ func (r *Router) deliverTarget(ctx context.Context, to string) {
 			m.Batch = bid
 		}
 	}
-	b := Batch{ID: bid, To: to, Text: batchText(batch), Meta: batchMeta(batch)}
+	b := Batch{ID: bid, To: to, Session: sess, Text: batchText(batch), Meta: batchMeta(batch)}
 	for _, m := range batch {
 		b.MsgIDs = append(b.MsgIDs, m.ID)
 	}
@@ -533,14 +569,18 @@ func (r *Router) deliverTarget(ctx context.Context, to string) {
 		case out.Result == OutDelivered:
 			dirty = true
 			t := now
-			m.Status, m.Reason, m.Delivered, m.RunID, m.Batch, m.LastError, m.Errors = StatusDelivered, "", &t, out.RunID, "", "", 0
+			m.Status, m.Reason, m.Detail, m.Delivered, m.RunID, m.Batch, m.LastError, m.Errors = StatusDelivered, "", "", &t, out.RunID, "", "", 0
 		case out.Result == OutBusy:
 			// Nothing reached the recipient: forget the batch in memory. The file keeps the batch
 			// id, which is harmless (a retry reuses it and cannot double deliver).
 			m.Batch, m.LastError, m.Errors = "", "", 0
-		case out.Result == OutNoSession:
+		case out.Result == OutHeld:
+			// The host checked the session before admitting anything: nothing reached it. The
+			// message stays held for that session, visibly, and is never offered to another.
+			reason := firstNonEmpty(out.Reason, ReasonUnknownSession)
 			m.Batch, m.LastError, m.Errors = "", "", 0
-			dirty = settleWaitingLocked([]*Message{m}) || dirty
+			m.Status, m.Reason, m.Detail = StatusHeld, reason, heldDetail(reason, to, sess)
+			dirty = true
 		default: // refused
 			m.Status, m.Reason, m.Batch = StatusRefused, firstNonEmpty(out.Reason, ReasonDeliveryError), ""
 			m.Text, m.Ref = "", ""
@@ -670,6 +710,6 @@ func (r *Router) Cancel(id string) error {
 	if !waiting(m) || m.Batch != "" {
 		return ErrNotCancellable
 	}
-	m.Status, m.Reason = StatusCancelled, "cancelled"
+	m.Status, m.Reason, m.Detail = StatusCancelled, "cancelled", ""
 	return r.saveLocked()
 }

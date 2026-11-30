@@ -47,7 +47,7 @@ func (l *link) Forward(ctx context.Context, inst string, e Envelope) (Result, er
 		return Result{}, fmt.Errorf("%w: connection refused", ErrUnreachable)
 	}
 	res, err := peer.Receive(ctx, Request{From: Caller{Seat: e.From + "@" + l.self, Display: e.From + "@" + l.self}, To: e.To, Text: e.Text, Ref: e.Ref,
-		ReplyTo: e.ReplyTo, Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain})
+		ReplyTo: e.ReplyTo, Session: e.ToSession, Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain})
 	if err != nil {
 		return Result{}, err
 	}

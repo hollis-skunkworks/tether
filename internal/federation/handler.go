@@ -37,8 +37,8 @@ func Handler(p *Peers, router *messaging.Router, dir messaging.Directory) http.H
 		}
 		// The sender's instance comes from the token; a from that names one is refused, never trusted.
 		if !validSeat(e.From) || e.Key == "" || len(e.Key) > 128 || len(e.ID) > 128 || len(e.Chain) > 128 ||
-			len(e.ReplyTo) > 128 || e.To == "" || len(e.To) > 200 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "from must be a bare seat id; key, to required"})
+			len(e.ReplyTo) > 128 || e.To == "" || len(e.To) > 200 || (e.ToSession != "" && (len(e.ToSession) > 200 || !validSeat(e.ToSession))) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "from must be a bare seat id; key, to required; to_session a session id"})
 			return
 		}
 		// A sender that gives up waiting must not turn a local delivery into an unknown outcome.
@@ -47,7 +47,7 @@ func Handler(p *Peers, router *messaging.Router, dir messaging.Directory) http.H
 		from := e.From + "@" + instance
 		res, err := router.Receive(context.WithoutCancel(r.Context()), messaging.Request{
 			From: messaging.Caller{Seat: from, Display: from},
-			To:   e.To, Text: e.Text, Ref: e.Ref, ReplyTo: e.ReplyTo,
+			To:   e.To, Text: e.Text, Ref: e.Ref, ReplyTo: e.ReplyTo, Session: e.ToSession,
 			Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain,
 		})
 		if err != nil {

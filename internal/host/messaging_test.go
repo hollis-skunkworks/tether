@@ -301,10 +301,24 @@ func TestMessagingConcurrentSeatWithoutSessionIsHeldNotStarted(t *testing.T) { /
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Opening it does not assign it: the message waits for the owner's own first input.
+	time.Sleep(700 * time.Millisecond)
+	if n := len(e.turns(c)); n != 0 {
+		t.Fatalf("an unbriefed session took %d turns", n)
+	}
+	if ms := e.h.Messages().List(messaging.Filter{Status: "held"}); len(ms) != 1 || ms[0].Reason != messaging.ReasonUnassigned {
+		t.Fatalf("%+v", ms)
+	}
+	if _, err := e.svc.Submit(context.Background(), e.h.session(c.ID).record().ConversationID, chat.Turn{Text: "brief: the c workstream"}); err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, func() bool { return len(e.peerTurns(c)) == 1 })
 	time.Sleep(600 * time.Millisecond)
 	if n := len(e.peerTurns(c)); n != 1 {
 		t.Fatalf("delivered %d times", n)
+	}
+	if turns := e.turns(c); len(turns) != 2 || turns[0].Text != "brief: the c workstream" {
+		t.Fatalf("the owner's turn must come first: %+v", turns)
 	}
 	if sessionsOf() != 1 {
 		t.Fatalf("sessions=%d", sessionsOf())
@@ -680,35 +694,9 @@ func TestMessagingHeldExpiryIsOwnerOnly(t *testing.T) { // check 17
 	}
 }
 
-// Review 5: a concurrent seat is idle when any session is, and the message goes to that session,
-// not to a busier, more recently active sibling.
-func TestMessagingTargetsTheIdleSession(t *testing.T) {
-	e := newMsgEnv(t, "", "", true)
-	a := e.warm("a")
-	c1, err := e.h.OpenSession(context.Background(), "c")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c2, err := e.h.OpenSession(context.Background(), "c")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c1.ID == c2.ID {
-		t.Fatal("want two sessions")
-	}
-	if _, err := e.svc.Submit(context.Background(), c2.ConversationID, chat.Turn{Text: "slow work"}); err != nil { // the newer one is busy
-		t.Fatal(err)
-	}
-	eventually(t, func() bool { return e.h.session(c2.ID).status().ActiveRun != "" })
-	got := e.send(a.ID, "c", "for whichever session is free", nil)
-	if status(got) != "delivered" {
-		t.Fatalf("%v", got)
-	}
-	eventually(t, func() bool { return len(e.peerTurns(c1)) == 1 })
-	if len(e.peerTurns(c2)) != 0 {
-		t.Fatal("delivered into the busy session")
-	}
-}
+// Review 5 (replaced): a concurrent seat's free session no longer takes a message meant for the
+// seat or for a busy sibling. The session-routing tests in routing_test.go pin the behaviour that
+// replaced it: TestRoutingIncidentFourSessions and TestRoutingTargetWaitsForItsBusySession.
 
 // Review 6: a send retried after a restart, with its key already accepted, delivers nothing more.
 func TestSendKeySurvivesRestart(t *testing.T) {

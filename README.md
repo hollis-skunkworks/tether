@@ -58,7 +58,7 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `GET /usage?since=RFC3339` | every seat's turns and tokens (per model) for runs ended since then, by seat id |
 | `GET /approvals` · `POST /approvals/answer` | every session's pending tool approvals; answer them in bulk |
 | `POST /seats/{seat}/send` `{text, session?, queue?, start?, client_request_id?}` | hand text to a seat as a turn (forward to agent). `start:false` answers `409 no_open_session` instead of opening a session; a repeated `client_request_id` lands once (`duplicate: true`, the first answer replayed) |
-| `GET /messages?seat=&status=&since=` · `POST /messages/{id}/cancel` | the owner's view of seat-to-seat messages; cancel a queued or held one (never a delivered one). Agents cannot reach these (host token only) |
+| `GET /messages?seat=&status=&since=` · `POST /messages/{id}/cancel` · `POST /messages/{id}/route` `{session}` | the owner's view of seat-to-seat messages; cancel a queued or held one (never a delivered one); route a waiting one to one session of its seat (see Seat messaging). Agents cannot reach these (host token only) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |
 
 ## Data root
@@ -176,35 +176,108 @@ bypass host approval requests; use the session's ask mode when approvals should 
 ## Seat messaging
 
 Seats message each other through two tools the MCP proxy answers itself (they never reach Surface):
-`list_seats {}` and `send_to_seat {to, text, ref?, reply_to?}`. The sender is the session's seat, taken
-from its bearer; a tool argument cannot name another. Every send returns `delivered`, `queued`,
-`held` or `refused` (with a reason), never a silent ok.
+`list_seats {}` and `send_to_seat {to, text, ref?, reply_to?, session?}`. The sender is the
+session's seat **and the session itself**, both taken from its bearer: a tool argument cannot name
+another sender. Every send returns `delivered`, `queued`, `held` or `refused`, with a `reason` and an
+actionable `detail` when it is not delivered, and `session`: the session the message is actually
+for, once known. There is never a silent ok.
 
-- **Delivery.** The message reaches the recipient as one labelled turn (`Turn.Meta`
-  `{auto: "Message from <name>", kind: "peer", from, msgs}`, or "Messages from N seats" for several senders) when its run is idle, through the normal send path with
-  `start:false`: no message ever opens a session. A busy recipient: `queued`. A concurrent seat with no
-  open session: `held` (a continuity seat with none waits as `queued`). Messages waiting for one
-  recipient are combined into one turn, in order, at most 10 at a time. There is no unread state,
-  reminder or boot check; the owner's chat shows each delivered turn. A seat is `idle` when any of
-  its open sessions is (no run in flight, none of the owner's queued input), and a peer send goes to
-  an idle session first, else the most recently active one.
+### Which session a message goes to
+
+A seat can have several open sessions (a concurrent seat), each its own workstream. A message is for
+exactly one of them, and only that one ever takes it as a turn. The session is chosen once, in this
+order:
+
+1. **Named.** `session` names it: a session id from `list_seats` (never a title).
+2. **Reply.** With `reply_to`, the answer goes back to the session that sent the original message.
+   The link is the host's durable message log, so it holds across restarts and, across hosts, each
+   host resolves `reply_to` in its own log.
+3. **Only session.** A seat-only message goes to the seat's only open session, if that session is
+   already assigned (below).
+
+Anything else is **held** with a reason:
+
+| Reason | Means | Clears |
+|---|---|---|
+| `no_open_session` | the seat has no open session (a continuity seat waits as `queued`) | on its own, once the seat has one open, assigned session |
+| `session_unassigned` | the session (or the seat's only one) has not been given its work yet | on its own, after the owner's first input there |
+| `ambiguous_session` | a seat-only message to a seat with more than one open session | only by the owner: `POST /messages/{id}/route`, cancel, or expiry. Never by the seat dropping back to one session |
+| `session_paused` | the owner stopped the session | when it is started again |
+| `session_crashed` | the session's agent crashed and is not running | when it runs again |
+| `session_closed` | the session was archived while the message waited | when it is restored (and started) |
+| `unknown_session` | the session went away while the message waited | only by the owner (route or cancel) |
+
+A message for a busy session (a run in flight, or the owner's queued input ahead of it) is `queued`
+**for that session** and delivered when that session is free, whatever its siblings are doing.
+Nothing is ever redirected to another session.
+
+Refusals at send time: `unknown_session` (no such session of that seat), `session_closed` (archived),
+`reply_wrong_session` (`reply_to` names a message delivered to another session of your seat: only
+that session can answer it), `reply_session_mismatch` (`session` and `reply_to` name different
+sessions).
+
+**`list_seats`** lists, for each seat on this host, its open sessions: `id` (what `session` takes),
+`title` (for people only), `state`, `assigned`, and `self: true` on the caller's own session.
+
+**`POST /messages/{id}/route` `{"session": "<id>"}`** (host token): the owner settles a waiting
+message by binding it to one session of its seat; it is then delivered like a named one (and stays
+held if that session is unassigned or stopped). `404` for no such message; `409` with `code`
+`unknown_session` or `session_closed` for a bad session, or `not_routable` for a message that is
+delivered, refused, on another host, or already in a delivery attempt to its session.
+
+### Admission: which sessions take peer turns
+
+A concurrent seat's session takes peer turns only once it is **assigned**, and only a turn that is
+not a peer message assigns it: the owner's own first input in its chat (`assigned.by:
+"owner_input"`), or a send through `POST /seats/{seat}/send` (the owner, or a parent seat starting it
+with a brief; `"host_send"`). A turn whose meta has `kind: "peer"` or `auto` (a peer batch, a late
+card answer, a restart continuation) never assigns. Opening, renaming, restarting or resetting a
+session never assigns it, and waiting messages never do. Assignment happens in the same step that
+starts that first turn, so anything waiting for the session arrives after it. It is persisted in the
+session record (`GET /sessions/{id}`) as `assigned {at, by, run}`; a session opened by this version,
+or reset, carries `unassigned {at, by: "created" | "reset"}` until then. A continuity seat's one
+session is always admitted.
+
+**Upgrade.** Sessions that exist before this version have neither record. On its first start this
+version decides each of them once, from its stored chat log (`<root>/data/chat.db`), before the
+router's first tick: if the log has at least one user turn whose meta has neither `kind: "peer"` nor
+`auto` (a `forwarded: true` send counts as the owner's), the session is recorded `assigned {by:
+"history", run, message}` (its earliest such turn); otherwise `unassigned {by: "history"}`, and its
+messages wait as `session_unassigned` until the owner's next input there. Either record is final:
+later starts never read the log again. A log that cannot be read is logged as a warning and tried
+again at the next start. Messages logged by an earlier version without a session are bound by the
+rules above at the next tick; one already in a delivery attempt is retried with its key once bound.
+
+### Delivery
+
+- **Turn.** The message reaches its session as one labelled turn (`Turn.Meta`
+  `{auto: "Message from <name>", kind: "peer", from, msgs}`, or "Messages from N seats" for several
+  senders). A message never opens a session, and never starts one the owner stopped (held
+  `session_paused`); a session whose agent is merely not running (after a host restart without shims)
+  is started for the turn, as for any other input. Messages
+  waiting for one session are combined into one turn, in order, at most 10 at a time. There is no
+  unread state, reminder or boot check; the owner's chat shows each delivered turn.
 - **Framing.** Each message is its label line, the body with every line quoted (`> `), and an
   `[End of message msg_x ...]` line. The label and end line are the only unquoted lines, so nothing in
   a body can pose as a header, whatever it spells. The sender's display name, `reply_to` and
   reference are forced onto one line.
 - **Visibility.** Only delivered messages show in the recipient's chat. Queued, held, refused,
-  expired and unknown ones are visible only through `GET /messages` (host token); there is no screen
-  for the log yet. Refused entries keep no text, at most 500 are kept and they are pruned after 24 h.
+  expired and unknown ones are visible only through `GET /messages` (host token), with `from_session`,
+  `to_session`, `route` (`explicit`, `reply`, `sole` or `owner`), `reason` and `detail`; there is no
+  screen for the log yet. Refused entries keep no text, at most 500 are kept and they are pruned
+  after 24 h.
 - **Run end.** The router runs inside the host: it retries waiting messages every 250 ms (no HTTP
-  polling) and once at send time, so a recipient that has just finished is delivered to within a tick.
-- **Retry safety.** Each batch carries a stable id as `client_request_id`, remembered with the
-  session after the turn is accepted; a batch whose attempt may have landed (a lost 202, an error,
-  a restart) is retried unchanged and cannot deliver twice. A crash between the host accepting the
-  turn and writing the key to `sessions.json` can deliver that one batch again on restart: delivery
-  is at-least-once across a crash, exactly-once otherwise. After `max_attempts` consecutive errors a
-  message is marked `unknown` (it may have landed), never `refused`.
-- **Busy costs nothing.** A recipient the router sees as busy or with no open session is skipped
-  with an in-memory check each tick: no host call and no log write until its state changes.
+  polling) and once at send time, so a session that has just finished is delivered to within a tick.
+- **Retry safety.** Each batch carries a stable id, its idempotency key, remembered with the session
+  after the turn is accepted. The host checks the key before anything else, so a batch whose attempt
+  may have landed (a lost answer, an error, a restart) is retried unchanged, to the same session, and
+  cannot deliver twice; and an answer of busy or held always means nothing reached the session. A
+  crash between the host accepting the turn and writing the key to `sessions.json` can deliver that
+  one batch again on restart: delivery is at-least-once across a crash, exactly-once otherwise. After
+  `max_attempts` consecutive errors a message is marked `unknown` (it may have landed), never
+  `refused`.
+- **Busy costs nothing.** A session the router sees as busy or held is skipped with an in-memory
+  check each tick: no host call and no log write until its state changes.
 - **Guards** (`<root>/data/messaging.json`, JSON, zero or missing means the default):
   `hop_limit` 3 (a message sent during a run that a peer batch started continues that chain; the
   fourth link is refused), `pair_per_hour` 6, `sender_per_day` 60 (`rate_limited`), bare
@@ -213,18 +286,21 @@ from its bearer; a tool argument cannot name another. Every send returns `delive
   Tesseract handoff and send its reference in `ref`), and `unknown_seat`, `self`, `offline`
   refusals. Also `hold_hours` 168 (queued or held messages then show as `expired`, to the owner only),
   `max_batch`, `max_attempts`, `retain_days`, `refused_hours`, `tick_millis`, `retry_millis`, and for messages between hosts `peer_per_hour` 30, `peer_per_day` 120 and `replay_hours` 24 (see Seat messaging between hosts).
-  `reply_to` must name a message addressed to the sender. The numbers are starting
-  values, not measured.
+  `reply_to` must name a message addressed to the sender's seat (and, once delivered, to the
+  sender's session). The numbers are starting values, not measured.
 - **Policy.** The tools are in the seat's default Surface grant but not in the pipeline's always-allowed
   floor: an active context with `tools_only` must list them, or they are not offered and a direct call
   is denied and audited.
-- **Authority.** The turn is labelled as information from a colleague. Peer text never authorises an
-  outward action; the recipient's approvals are unchanged.
-- **Upgrade.** An agent that outlived a restart with a grant from before this version gets the
+- **Authority.** The turn is labelled as information from a colleague, not a new instruction from the
+  owner. Delegated work keeps the owner's existing authorization within its scope; a peer message
+  cannot expand that scope, lift an explicit hold or authorize new spend, and the recipient's
+  approvals and enforced policy are unchanged.
+- **Tool upgrade.** An agent that outlived a restart with a grant from before this version gets the
   seat's current grant and is told once in its next prompt that its tools changed; one that cached
-  its tool list may need a restart to see the new tools.
+  its tool list may need a restart to see the new tools (and the new `session` parameter).
 - **Liftable.** `internal/messaging` imports nothing from `internal/host`; the host supplies a
-  `Directory` and a `Deliverer`. Addresses are opaque strings (seat ids today).
+  `Directory` (`Target(seat, session)`, `Resolve(seat)`) and a `Deliverer` (one batch, one session).
+  Addresses are opaque strings (seat ids today) and session ids are the host's.
 
 ## Seat messaging between hosts (seat@instance)
 
@@ -336,7 +412,18 @@ seat-host -addr 127.0.0.1:8790 -instance basalisk -peer-addr 100.64.0.2:8791 …
 - **Hop limit across hosts.** Hop and chain travel with the message; the receiver uses the larger of
   the carried and its own count, so a two-host ping-pong stops at `hop_limit`.
 - **reply_to across hosts.** A received message keeps the sender's id (`origin`). Replying to it
-  sends that id as `reply_to`, so it resolves in the original sender's log.
+  sends that id as `reply_to`, so it resolves in the original sender's log, and the answer goes to
+  the session that sent the original there. On the receiving host, only the session the message was
+  delivered to can answer it.
+- **Sessions across hosts.** `send_to_seat {to: "x@peer", session}` names a session on the peer: it
+  travels in the envelope as `to_session` (a plain id, at most 200 bytes, or the peer answers 400) and
+  the peer delivers there or nowhere, under its own admission rules; a session it does not have is
+  refused `unknown_session`, which the sender sees. Without `session` (and without `reply_to`) the
+  peer routes it like a local seat-only message: to its only open, assigned session, otherwise held
+  there (for example `ambiguous_session`), for that host's owner to route. The sender's answer
+  carries the peer's `session` once the peer reports it. Both hosts must run this version: an older
+  receiver ignores `to_session` and routes the message as seat-only. `list_seats` does not list a
+  peer's sessions.
 - **list_seats** adds each peer's seats as `seat@instance`, fetched with `GET /peer/seats` and cached
   for 30 s. When a peer does not answer, its last known seats show `session_open: false,
   offline: true`. Local rows are unchanged. With federation on, the result also has `peers`:

@@ -70,6 +70,14 @@ type Record struct {
 	HeldCards   []string     `json:"held_cards,omitempty"`
 	Queue       []QueuedTurn `json:"queue"`
 	QueuePaused bool         `json:"queue_paused"`
+	// Assigned is set by the first turn that is not a peer message (routing.go): until then a
+	// concurrent seat's session takes no peer turns. Persisted, so it holds across restarts.
+	Assigned *Assignment `json:"assigned,omitempty"`
+	// Unassigned marks a session checked and found unassigned: opened by this version, reset, or
+	// from before session routing with no owner turn in its log. Like Assigned it is final (its
+	// history is never scanned again); the first owner turn replaces it with Assigned. A record
+	// with neither is from before session routing: migrateAssignments decides it once.
+	Unassigned *Assignment `json:"unassigned,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,
@@ -117,6 +125,14 @@ func (s *session) recordLocked() Record {
 	if r.Shim != nil {
 		ref := *r.Shim
 		r.Shim = &ref
+	}
+	if r.Assigned != nil {
+		a := *r.Assigned
+		r.Assigned = &a
+	}
+	if r.Unassigned != nil {
+		a := *r.Unassigned
+		r.Unassigned = &a
 	}
 	return r
 }
@@ -525,6 +541,14 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	nameNotice := s.nameNotice
 	s.nameNotice = false
 	s.cur = t
+	// The owner's own input (or a host-API send) assigns the session, in the same step that makes
+	// it busy: whatever waited for it is delivered after this turn, never before or instead.
+	if s.rec.Assigned == nil {
+		if by := assignedBy(tn.Meta); by != "" {
+			s.rec.Assigned = &Assignment{At: time.Now().UTC(), By: by, Run: tn.RunID}
+			s.rec.Unassigned = nil
+		}
+	}
 	if s.rec.Title == "" {
 		s.rec.Title = title(tn.Text)
 	}

@@ -16,7 +16,7 @@ import (
 const (
 	StatusDelivered = "delivered" // handed to the recipient as turn input
 	StatusQueued    = "queued"    // waiting for the recipient's run to end
-	StatusHeld      = "held"      // concurrent recipient with no open session
+	StatusHeld      = "held"      // waiting on something only the owner or the recipient's owner can change; Reason says what
 	StatusRefused   = "refused"   // a guard said no; Reason says which
 	StatusExpired   = "expired"   // held or queued too long; the owner sees it, agents never do
 	StatusCancelled = "cancelled" // the owner cancelled it before delivery
@@ -35,6 +35,19 @@ const (
 	ReasonNoSender      = "no_sender"
 	ReasonUnknownReply  = "unknown_reply_to"
 	ReasonDeliveryError = "delivery_failed"
+
+	// Session routing. Each message goes to one session of its recipient seat, never to whichever
+	// sibling happens to be free. These are refusals at send time, and held reasons for a message
+	// already waiting (its target changed while it waited).
+	ReasonUnknownSession  = "unknown_session"        // no such session of that seat
+	ReasonSessionClosed   = "session_closed"         // the session is archived
+	ReasonUnassigned      = "session_unassigned"     // the session has had no assignment yet: no peer turns until it has
+	ReasonSessionPaused   = "session_paused"         // the owner stopped the session (its queue is paused)
+	ReasonSessionCrashed  = "session_crashed"        // the session's agent crashed and is not running
+	ReasonAmbiguous       = "ambiguous_session"      // a seat-only send to a seat with more than one open session
+	ReasonNoOpenSession   = "no_open_session"        // the seat has no open session
+	ReasonWrongSession    = "reply_wrong_session"    // reply_to names a message delivered to another session of your seat
+	ReasonSessionMismatch = "reply_session_mismatch" // session and reply_to name different sessions
 
 	// Federation (seat@instance) refusals.
 	ReasonUnknownPeer     = "unknown_peer"     // the instance is not in this host's peer list
@@ -76,7 +89,29 @@ type Message struct {
 	// FirstTry is when the first attempt to hand the message to another host was made: no attempt
 	// is made once the replay window has passed since then.
 	FirstTry time.Time `json:"first_try,omitzero"`
+
+	// Session routing. FromSession and FromRun are the sender's session and run, from the host's
+	// authenticated context (never from tool arguments); with From (seat, or seat@instance) they
+	// are the message's source. ToSession is the one session of To the message is for: set at send
+	// time from an explicit session, from reply_to (the session that sent the original), or as the
+	// seat's only open, assigned session; or later by the owner (Route). A message with a
+	// ToSession is only ever delivered to that session. For a message handed to another host it is
+	// the session the peer reported, for the record. Route says how ToSession was chosen.
+	FromSession string `json:"from_session,omitempty"`
+	FromRun     string `json:"from_run,omitempty"`
+	ToSession   string `json:"to_session,omitempty"`
+	Route       string `json:"route,omitempty"`
+	// Detail is the actionable text behind a held or refused Reason.
+	Detail string `json:"detail,omitempty"`
 }
+
+// How a message's ToSession was chosen.
+const (
+	RouteExplicit = "explicit" // the sender named the session
+	RouteReply    = "reply"    // reply_to: the session that sent the original
+	RouteSole     = "sole"     // the seat's only open session, already assigned
+	RouteOwner    = "owner"    // the owner routed a held message
+)
 
 // SeatInfo is a seat as the Directory describes it.
 type SeatInfo struct {
@@ -97,29 +132,43 @@ const (
 	StateNoSession = "no_session"
 )
 
+// Session target states (Directory.Target); anything else Target answers is a held reason.
+const (
+	TargetIdle = "idle" // the session can take a peer turn now
+	TargetBusy = "busy" // a run is in flight, or the owner's queued input is ahead
+)
+
 // Directory resolves addresses. The host implements it over its seats.
 type Directory interface {
 	Seat(addr string) (SeatInfo, bool)
 	Seats() []SeatInfo
-	// State is the cheap per-seat state the router polls while messages wait: idle (a session
-	// can take a turn now), busy, no_session or offline. It must not scan or touch the disk.
-	State(addr string) string
+	// Target is the cheap state of one session of a local seat, polled while messages for it
+	// wait: TargetIdle, TargetBusy, or a held reason (ReasonUnknownSession, ReasonSessionClosed,
+	// ReasonUnassigned, ReasonSessionPaused, ReasonSessionCrashed). It must not scan or touch the
+	// disk.
+	Target(seat, session string) string
+	// Resolve picks the session a seat-only message goes to: the seat's only open session, if it
+	// is assigned. Otherwise it answers "" and why: ReasonNoOpenSession, ReasonUnassigned or
+	// ReasonAmbiguous (more than one open session). Never the idle one of several. It must not
+	// scan or touch the disk.
+	Resolve(seat string) (session, reason string)
 }
 
-// Batch is what a Deliverer delivers: one turn for one recipient.
+// Batch is what a Deliverer delivers: one turn for one session of one recipient seat.
 type Batch struct {
-	ID     string // idempotency key; stable across retries of the same batch
-	To     string
-	Text   string
-	Meta   json.RawMessage // under 1 KiB
-	MsgIDs []string
+	ID      string // idempotency key; stable across retries of the same batch
+	To      string
+	Session string // the session of To; the Deliverer delivers there or nowhere
+	Text    string
+	Meta    json.RawMessage // under 1 KiB
+	MsgIDs  []string
 }
 
 // Outcome results.
 const (
 	OutDelivered = "delivered"
 	OutBusy      = "busy"
-	OutNoSession = "no_session"
+	OutHeld      = "held" // nothing was delivered and the session cannot take it now; Reason says why
 	OutRefused   = "refused"
 )
 
@@ -127,19 +176,22 @@ const (
 type Outcome struct {
 	Result string
 	RunID  string
-	Reason string // for OutRefused
+	Reason string // for OutRefused and OutHeld
 }
 
-// Deliverer hands a batch to its recipient as one turn, never starting a session. A retry with
-// the same Batch.ID must not deliver twice.
+// Deliverer hands a batch to its recipient session as one turn, never starting a session and
+// never choosing another one. A retry with the same Batch.ID must not deliver twice: a batch
+// already accepted answers OutDelivered whatever the session's state now.
 type Deliverer interface {
 	Deliver(ctx context.Context, b Batch) (Outcome, error)
 }
 
-// Caller is the verified sender: the session's seat and the run it is in (for hop counting).
+// Caller is the verified sender: the session's seat, the session itself (replies come back to
+// it) and the run it is in (for hop counting). The host fills it from the session's bearer.
 type Caller struct {
 	Seat    string
 	Display string
+	Session string
 	Run     string
 }
 
@@ -150,6 +202,10 @@ type Request struct {
 	Text    string
 	Ref     string
 	ReplyTo string
+	// Session is the recipient session the sender names (optional). Without it a reply goes to
+	// the session that sent the original, and any other send to the seat's only open, assigned
+	// session; otherwise it is held.
+	Session string
 
 	// Set only for a message from another host (Key non-empty). From.Seat is then
 	// seat@instance, with the instance the host authenticated.
@@ -159,11 +215,14 @@ type Request struct {
 	Chain  string
 }
 
-// Result is what the sender sees.
+// Result is what the sender sees: the status, and the session the message is for once it is
+// known (the actual destination, whatever the sender named).
 type Result struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Reason string `json:"reason,omitempty"`
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Session string `json:"session,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 // Filter selects log entries for the owner.
