@@ -25,7 +25,8 @@ const (
 
 // Refusal reasons.
 const (
-	ReasonHopLimit      = "hop_limit"
+	ReasonHopLimit      = "hop_limit"   // two seats have answered each other too many times without the owner
+	ReasonDepthLimit    = "depth_limit" // a chain of messages has gone too deep without the owner
 	ReasonRateLimited   = "rate_limited"
 	ReasonNoContent     = "no_content"
 	ReasonTooLong       = "too_long"
@@ -58,21 +59,26 @@ const (
 
 // Message is one entry in the durable log.
 type Message struct {
-	ID          string     `json:"id"`
-	From        string     `json:"from"` // the verified caller; never taken from tool arguments
-	FromDisplay string     `json:"from_display,omitempty"`
-	To          string     `json:"to"`
-	ToKind      string     `json:"to_kind,omitempty"`
-	Text        string     `json:"text"`
-	Ref         string     `json:"ref,omitempty"`
-	ReplyTo     string     `json:"reply_to,omitempty"`
-	Hop         int        `json:"hop"`
-	Chain       string     `json:"chain"`
-	Status      string     `json:"status"`
-	Reason      string     `json:"reason,omitempty"`
-	Created     time.Time  `json:"created_at"`
-	Delivered   *time.Time `json:"delivered_at,omitempty"`
-	RunID       string     `json:"run_id,omitempty"`
+	ID          string `json:"id"`
+	From        string `json:"from"` // the verified caller; never taken from tool arguments
+	FromDisplay string `json:"from_display,omitempty"`
+	To          string `json:"to"`
+	ToKind      string `json:"to_kind,omitempty"`
+	Text        string `json:"text"`
+	Ref         string `json:"ref,omitempty"`
+	ReplyTo     string `json:"reply_to,omitempty"`
+	// Hop counts consecutive answers between the same two seats: a message sent during a run that
+	// a message from its recipient started is that message's hop + 1; a message to anyone else
+	// starts at 0. Depth counts every link of the chain (the message that started the sender's run
+	// + 1). An owner turn starts a new chain at 0, 0.
+	Hop       int        `json:"hop"`
+	Depth     int        `json:"depth"`
+	Chain     string     `json:"chain"`
+	Status    string     `json:"status"`
+	Reason    string     `json:"reason,omitempty"`
+	Created   time.Time  `json:"created_at"`
+	Delivered *time.Time `json:"delivered_at,omitempty"`
+	RunID     string     `json:"run_id,omitempty"`
 	// Batch is set while a delivery attempt may have reached the recipient (its id is the
 	// idempotency key); it is cleared when the attempt is known not to have.
 	Batch     string    `json:"batch,omitempty"`
@@ -212,6 +218,7 @@ type Request struct {
 	Key    string // the sending host's idempotency key: a replay answers with that message's status
 	Origin string // the sending host's id for the message
 	Hop    int    // the hop carried on the wire; the larger of it and the local count applies
+	Depth  int    // the depth carried on the wire; 0 from a host that predates depth (its Hop is then the depth)
 	Chain  string
 }
 
@@ -234,7 +241,8 @@ type Filter struct {
 
 // Config holds the guard numbers (starting values, not measured). Zero fields take defaults.
 type Config struct {
-	HopLimit     int `json:"hop_limit"`      // refuse a send whose hop would reach this
+	HopLimit     int `json:"hop_limit"`      // refuse a send whose hop (answers between the same two seats) would reach this
+	DepthLimit   int `json:"depth_limit"`    // refuse a send whose depth (links in the chain) would reach this
 	PairPerHour  int `json:"pair_per_hour"`  // per sender-recipient pair
 	SenderPerDay int `json:"sender_per_day"` // per sender
 	MaxText      int `json:"max_text_bytes"` // longer content goes in a handoff; the message carries its reference
@@ -256,7 +264,8 @@ func (c Config) withDefaults() Config {
 			*v = def
 		}
 	}
-	d(&c.HopLimit, 3)
+	d(&c.HopLimit, 6)
+	d(&c.DepthLimit, 16)
 	d(&c.PairPerHour, 6)
 	d(&c.SenderPerDay, 60)
 	d(&c.MaxText, 4096)

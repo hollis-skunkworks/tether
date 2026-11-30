@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Seat messaging: the hop limit counts answers between two seats, not the whole chain.** A message
+  sent during a peer-started run used to take the chain's hop + 1 whoever it went to, so a hand-over
+  to a third seat, or an Orchestrator's fan-out, ran into `hop_limit` after three links (37 refusals
+  on the agent-os host in a day, almost all of them ordinary work). Now `hop` grows only when the
+  message answers the seat whose message started the run (default `hop_limit` 6), and a new `depth`
+  counts every link, with its own `depth_limit` (default 16, refusal reason `depth_limit`). Both
+  refusals carry a `detail` that tells the sender what to do. Depth travels between hosts (`depth` in
+  the envelope); from a host that predates it, the carried hop counts as both. Messages already in
+  the log take their hop as their depth.
 - **Seat messaging routes to one session, never a free sibling.** A peer message is for exactly one
   session of its recipient seat: the one `send_to_seat`'s new `session` names, the one that sent the
   original for a `reply_to` (durable, across restarts and hosts), or the seat's only open session if

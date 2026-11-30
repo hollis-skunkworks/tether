@@ -103,7 +103,7 @@ func fedRoot(t *testing.T, peers []federation.PeerConfig) string {
 	if err := os.MkdirAll(filepath.Join(root, "data"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "data", "messaging.json"), []byte(`{"retry_millis":150,"tick_millis":50}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "data", "messaging.json"), []byte(`{"retry_millis":150,"tick_millis":50,"hop_limit":3}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if peers != nil {

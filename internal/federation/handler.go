@@ -48,7 +48,7 @@ func Handler(p *Peers, router *messaging.Router, dir messaging.Directory) http.H
 		res, err := router.Receive(context.WithoutCancel(r.Context()), messaging.Request{
 			From: messaging.Caller{Seat: from, Display: from},
 			To:   e.To, Text: e.Text, Ref: e.Ref, ReplyTo: e.ReplyTo, Session: e.ToSession,
-			Key: e.Key, Origin: e.ID, Hop: e.Hop, Chain: e.Chain,
+			Key: e.Key, Origin: e.ID, Hop: e.Hop, Depth: e.Depth, Chain: e.Chain,
 		})
 		if err != nil {
 			// Not saved, so not accepted: the sender retries with the same key.
