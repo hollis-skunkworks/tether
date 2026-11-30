@@ -26,6 +26,7 @@ type Launch struct {
 	Summary     string `json:"summary"`
 	Version     string `json:"version"`
 	Shape       string `json:"shape"`
+	Kind        string `json:"kind,omitempty"` // lead, specialist, orchestrator, reviewer or worker, as rendered; "" when absent
 	MaxSessions int    `json:"max_sessions"`
 	Runtime     string `json:"runtime"`
 	ACP         struct {
