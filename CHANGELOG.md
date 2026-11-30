@@ -11,6 +11,10 @@
   refusals carry a `detail` that tells the sender what to do. Depth travels between hosts (`depth` in
   the envelope); from a host that predates it, the carried hop counts as both. Messages already in
   the log take their hop as their depth.
+- **A session id as the recipient reaches that session.** `send_to_seat {to: "orchestrator.mx2r74uk08b80d"}`
+  (also with `@instance`) is read as `{to: "orchestrator", session: "orchestrator.mx2r74uk08b80d"}`
+  when no `session` is given and no seat has that exact id. Agents told to "send again with session
+  set" often did this, and were refused `unknown_seat`.
 - **Seat messaging routes to one session, never a free sibling.** A peer message is for exactly one
   session of its recipient seat: the one `send_to_seat`'s new `session` names, the one that sent the
   original for a `reply_to` (durable, across restarts and hosts), or the seat's only open session if
