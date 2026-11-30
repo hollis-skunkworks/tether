@@ -1,2 +1,5 @@
 /seat-host
 *.test
+
+# Fleet workflow writes build-info.json before Go records VCS provenance.
+/dist/
