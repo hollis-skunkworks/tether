@@ -182,6 +182,37 @@ fleet-install status seat-host --target linux-seat-host
 With shims enabled, a restart reattaches to running agents and publishes the remainder of an in-flight reply as a new run. Without shims, the ACP session resumes on its next turn.
 Runbook: Tesseract `project/hollis-labs/knowledge/runbooks/fleet-build-and-deploy-an-app`.
 
+## Busy: runs, agent-started turns, send now, background work
+
+A run is the agent working on a turn; once it has replied, the composer is free whatever runs in
+the background (decision tesseract:01M8PPBY1J1CZN4VN3HBVYQ1SM). The host declares the Claude
+adapter's AIR capabilities `backgroundSubagents` and `asyncTasks` at initialize
+(`clientCapabilities._meta.jetbrains.air`), so `session/prompt` ends at the reply even while
+background subagents or commands run (claude-agent-acp v0.113.0; an agent that was started by an
+earlier host keeps its old behaviour until it restarts).
+
+- **Agent-started turns.** When a background command or subagent reports back, the agent takes a
+  turn of its own, announced as an async task of `taskType: "turn"`. The host publishes it as a
+  run through `chat.Service.Observe`: `run.start` carries `meta.origin: "runner"`,
+  `started_by: "agent"`, `auto` and `cause` (the adapter's description, for example
+  `Background command "…" completed (exit code 0)`), and there is no user message. It ends when that
+  task ends. Output or an approval request with no turn and no marker opens such a run too, ended
+  after 10 s with nothing for it and no approval waiting. A background subagent's own traffic
+  (`parentToolUseId`) opens no run. Approvals in these runs reach the queue; they were cancelled
+  before. An owner turn during one is `409 run_active` like any run.
+- **Send now.** `POST /chat/v1/conversations/{id}/turns` with `"delivery": "now"` (agent/chat
+  v0.4.0) goes into the running turn through ACP `_session/steering`, without stopping it; the run
+  carries a `chat.steer` activity. `capabilities.steer` is what the agent advertised at
+  initialize (before it starts: true for the Claude adapter). With no turn running it is an
+  ordinary turn. A foreground command running when the message arrives is moved to the background
+  by the adapter, not stopped.
+- **Background line.** Conversation-level activity `agent.background` `{tasks: [{id, label, kind,
+  state}]}`, replace semantics, `[]` when none: the agent's background commands, workflows and
+  monitors (`asyncTasks`). Background subagents are not listed: the adapter does not report when
+  they end.
+- **After Stop.** A new turn waits up to 15 s for a stopped turn's prompt to be answered, then
+  starts anyway, so the session never reads idle while refusing turns.
+
 ## Reliability controls
 
 Agent stderr rotates in the writing process (the shim when enabled), including while the host is

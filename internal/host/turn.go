@@ -80,6 +80,12 @@ type turn struct {
 
 	partKinds map[string]string
 	streamed  map[string]bool
+
+	// An agent-started run (agentturn.go): agentTask is the async task that stands for it ("" when
+	// none, and agentIdle then ends it).
+	agentStarted bool
+	agentTask    string
+	agentIdle    *time.Timer
 }
 
 func newTurn(s *session, conn *acp.Conn, sid, runID, provider, model string) *turn {
