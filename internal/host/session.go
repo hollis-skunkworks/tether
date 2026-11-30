@@ -32,13 +32,18 @@ const (
 
 // Record is what is persisted about a session.
 type Record struct {
-	ID             string    `json:"id"`
-	Seat           string    `json:"seat"`
-	Title          string    `json:"title,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	NativeRef      string    `json:"native_ref,omitempty"` // the ACP sessionId
-	ConversationID string    `json:"conversation_id,omitempty"`
-	Archived       bool      `json:"archived,omitempty"`
+	// MaintenanceHold blocks turns while the operator checkpoints or changes runtime.
+	MaintenanceHold        bool      `json:"maintenance_hold"`
+	MaintenanceQueuePaused bool      `json:"maintenance_queue_paused,omitempty"`
+	StrictResume           bool      `json:"strict_resume,omitempty"`
+	PendingHandoff         string    `json:"pending_handoff,omitempty"`
+	ID                     string    `json:"id"`
+	Seat                   string    `json:"seat"`
+	Title                  string    `json:"title,omitempty"`
+	CreatedAt              time.Time `json:"created_at"`
+	NativeRef              string    `json:"native_ref,omitempty"` // the ACP sessionId
+	ConversationID         string    `json:"conversation_id,omitempty"`
+	Archived               bool      `json:"archived,omitempty"`
 	// Continue: the next fresh ACP session starts from the seat's continuity
 	// files (after a reset or a failed resume).
 	Continue bool `json:"continue,omitempty"`
@@ -85,6 +90,9 @@ type Record struct {
 type session struct {
 	h *Host
 
+	maintenanceMu   sync.Mutex // admission, lifecycle and MCP counts; never held across ACP calls
+	lifecycle       int
+	mcpActive       int
 	queueMu         sync.Mutex
 	maintenanceBusy atomic.Bool
 	startMu         sync.Mutex // serializes start/stop
@@ -233,12 +241,23 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 }
 
 // ensureRunning starts the agent and its ACP session if they are not running.
-func (s *session) ensureRunning() error {
+func (s *session) ensureRunning() error { return s.ensureRunningMode(false) }
+
+func (s *session) ensureRunningMode(operator bool) error {
+	done, err := s.beginLifecycle(operator)
+	if err != nil {
+		return err
+	}
+	defer done()
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 	s.mu.Lock()
 	if s.conn != nil {
+		held := s.rec.MaintenanceHold
 		s.mu.Unlock()
+		if held {
+			return s.h.persistDurable()
+		}
 		return nil
 	}
 	if s.rec.Archived {
@@ -253,7 +272,7 @@ func (s *session) ensureRunning() error {
 	rec := s.recordLocked()
 	s.mu.Unlock()
 
-	err := s.start(rec)
+	err = s.start(rec)
 	s.mu.Lock()
 	s.starting = false
 	if err != nil {
@@ -369,6 +388,9 @@ func (s *session) start(rec Record) error {
 			rp[k] = v
 		}
 		if _, err := c.Call(ctx, "session/resume", rp, &sess); err != nil {
+			if rec.StrictResume {
+				return fail(fmt.Errorf("strict resume: %w", err))
+			}
 			s.h.log.Warn("resume failed; starting a fresh ACP session", "session", rec.ID, "err", err)
 			replaced, cont = true, seat.Shape == seats.Continuity
 		} else {
@@ -416,7 +438,13 @@ func (s *session) start(rec Record) error {
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	conv := s.rec.ConversationID
 	s.mu.Unlock()
-	_ = s.h.persist()
+	if rec.MaintenanceHold {
+		if err := s.h.persistDurable(); err != nil {
+			return fmt.Errorf("persist held native state: %w", err)
+		}
+	} else {
+		_ = s.h.persist()
+	}
 	s.h.log.Info("session running", "session", rec.ID, "acp_session", sess.SessionID, "resumed", resumed, "pid", c.PID())
 	if replaced && conv != "" {
 		select {
@@ -490,6 +518,8 @@ func (s *session) restartBackoff() time.Duration {
 
 // stop ends the agent process. The ACP session stays resumable.
 func (s *session) stop() {
+	done, _ := s.beginLifecycle(true)
+	defer done()
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 	s.mu.Lock()
@@ -511,6 +541,11 @@ func (s *session) stop() {
 
 // Start implements chat.Runner.
 func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
+	done, err := s.beginLifecycle(false)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	if err := s.ensureRunning(); err != nil {
 		return nil, err
 	}
@@ -521,6 +556,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	}
 	c, seat, sid := s.conn, s.seat, s.rec.NativeRef
 	cont := s.rec.Continue
+	handoff := s.rec.PendingHandoff
 	if c == nil {
 		s.mu.Unlock()
 		return nil, errors.New("agent is not running")
@@ -557,6 +593,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	_ = s.h.persist()
 
 	prompt := promptBlocks(seat, tn, cont)
+	if handoff != "" {
+		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host checkpoint handoff]\n" + handoff}}, prompt...)
+	}
 	if notice {
 		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] Your chat gained tools since this session started. " + guidanceText(tools)}}, prompt...)
 	}
@@ -579,6 +618,11 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	go func() {
 		r, ok := <-ch
 		if ok {
+			// Keep the handoff for retry when the protocol response fails. A host
+			// crash before this acknowledgement can repeat context, never a turn.
+			if r.Msg.Error == nil && handoff != "" {
+				s.ackHandoff(handoff)
+			}
 			t.finishWith(r)
 		} else if !errors.Is(c.Err(), acp.ErrDetached) {
 			t.fail(fmt.Errorf("agent exited during the turn: %v", c.Err()))

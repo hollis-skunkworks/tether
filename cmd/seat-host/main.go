@@ -101,7 +101,7 @@ func run(log *slog.Logger, addr, bootRoot, root, claude string, more adapterFlag
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: st, Logger: log, Grants: h})
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: h.Control(st), Logger: log, Grants: h})
 	if err != nil {
 		return err
 	}

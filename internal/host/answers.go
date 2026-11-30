@@ -160,7 +160,7 @@ func (h *Host) deliverAnswers(ctx context.Context) {
 	h.mu.Unlock()
 	for _, s := range ss {
 		rec := s.record()
-		if len(rec.HeldCards) == 0 {
+		if rec.MaintenanceHold || len(rec.HeldCards) == 0 {
 			continue
 		}
 		if rec.Archived {

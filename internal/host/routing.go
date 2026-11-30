@@ -164,7 +164,7 @@ func (h *Host) targetState(s *session, seat string) string {
 		return messaging.ReasonSessionClosed
 	case !h.admitted(rec):
 		return messaging.ReasonUnassigned
-	case rec.QueuePaused:
+	case rec.QueuePaused || rec.MaintenanceHold:
 		return messaging.ReasonSessionPaused
 	}
 	st := s.status()
