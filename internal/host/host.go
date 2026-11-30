@@ -86,6 +86,7 @@ type Host struct {
 	cfg      Config
 	log      *slog.Logger
 	svc      *chat.Service
+	control  chat.Control // underlying store, installed once by Control before serving
 	grants   *grantStore
 	pipeline *pipeline.Processor
 	msg      *messaging.Router
@@ -200,7 +201,10 @@ func (h *Host) SetService(svc *chat.Service) {
 
 func (h *Host) storePath() string { return filepath.Join(h.cfg.Root, "data", "sessions.json") }
 
-func (h *Host) persist() error {
+func (h *Host) persist() error        { return h.persistMode(false) }
+func (h *Host) persistDurable() error { return h.persistMode(true) }
+
+func (h *Host) persistMode(durable bool) error {
 	h.persistMu.Lock()
 	defer h.persistMu.Unlock()
 	if h.closed.Load() {
@@ -218,8 +222,25 @@ func (h *Host) persist() error {
 		return err
 	}
 	tmp := h.storePath() + ".tmp"
-	if err = os.WriteFile(tmp, b, 0o600); err == nil {
+	if durable {
+		var f *os.File
+		if f, err = os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+			if _, err = f.Write(b); err == nil {
+				err = f.Sync()
+			}
+			err = errors.Join(err, f.Close())
+		}
+	} else {
+		err = os.WriteFile(tmp, b, 0o600)
+	}
+	if err == nil {
 		err = os.Rename(tmp, h.storePath())
+	}
+	if err == nil && durable {
+		var d *os.File
+		if d, err = os.Open(filepath.Dir(h.storePath())); err == nil {
+			err = errors.Join(d.Sync(), d.Close())
+		}
 	}
 	if err != nil {
 		h.log.Error("persist sessions", "err", err)
@@ -418,8 +439,14 @@ func (h *Host) Start(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(true)
+	if maintenanceErr != nil {
+		return s.status(), maintenanceErr
+	}
+	defer done()
 	s.pauseQueue(false)
-	err := s.ensureRunning()
+	err := s.ensureRunningMode(true)
 	return s.status(), err
 }
 
@@ -429,6 +456,12 @@ func (h *Host) Stop(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(true)
+	if maintenanceErr != nil {
+		return s.status(), maintenanceErr
+	}
+	defer done()
 	s.pauseQueue(true)
 	s.stop()
 	return s.status(), nil
@@ -440,10 +473,16 @@ func (h *Host) Restart(id string) (Status, error) {
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(true)
+	if maintenanceErr != nil {
+		return s.status(), maintenanceErr
+	}
+	defer done()
 	s.pauseQueue(true)
 	s.stop()
 	s.pauseQueue(false)
-	err := s.ensureRunning()
+	err := s.ensureRunningMode(true)
 	return s.status(), err
 }
 
@@ -454,6 +493,12 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(false)
+	if maintenanceErr != nil {
+		return s.status(), maintenanceErr
+	}
+	defer done()
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	v, err := h.svc.Reset(ctx, id, attachment)
@@ -478,6 +523,12 @@ func (h *Host) Archive(id string) error {
 	if s == nil {
 		return chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(false)
+	if maintenanceErr != nil {
+		return maintenanceErr
+	}
+	defer done()
 	s.pauseQueue(true)
 	s.stop()
 	s.update(func(r *Record) { r.Archived = true })
@@ -559,6 +610,12 @@ func (h *Host) Purge(id string) error {
 	if s == nil {
 		return chat.ErrNotFound
 	}
+
+	done, maintenanceErr := s.beginLifecycle(false)
+	if maintenanceErr != nil {
+		return maintenanceErr
+	}
+	defer done()
 	if !s.record().Archived {
 		return fmt.Errorf("%w: archive the session before deleting it", ErrConflict)
 	}

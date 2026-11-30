@@ -53,6 +53,8 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `DELETE /sessions/{id}` | stop and archive |
 | `GET /sessions/{id}/logs?lines=200` | agent stderr tail |
 | `PATCH /sessions/{id}` `{title?, ask?}` | rename; ask before tools (ACP mode `default`) instead of the seat's permission mode |
+| `PUT /sessions/{id}/maintenance` `{hold}` | acquire/release a durable per-session admission hold at an idle checkpoint; never cancels or stops an active agent |
+| `PATCH /sessions/{id}/native` `{native_ref, strict_resume, pending_handoff}` | select native state only while held and stopped; all three fields required |
 | `GET /seats/{seat}/archived` · `POST /sessions/{id}/restore` · `DELETE /sessions/{id}?purge=1` | archived sessions: list, restore (one live per continuity seat, within max_sessions), delete for good |
 | `GET /sessions/{id}/usage` | cost (cumulative and last turn), context window, token totals, `adapter`, and `models` (tokens per model, from the agent's model_usage), from the run records |
 | `GET /usage?since=RFC3339` | every seat's turns and tokens (per model) for runs ended since then, by seat id |
@@ -60,6 +62,66 @@ Use the pinned `claude-agent-acp` release binary; it bundles its own `claude` CL
 | `POST /seats/{seat}/send` `{text, session?, queue?, start?, client_request_id?}` | hand text to a seat as a turn (forward to agent). `start:false` answers `409 no_open_session` instead of opening a session; a repeated `client_request_id` lands once (`duplicate: true`, the first answer replayed) |
 | `GET /messages?seat=&status=&since=` · `POST /messages/{id}/cancel` · `POST /messages/{id}/route` `{session}` | the owner's view of seat-to-seat messages; cancel a queued or held one (never a delivered one); route a waiting one to one session of its seat (see Seat messaging). Agents cannot reach these (host token only) |
 | `/chat/v1/...` | the libs `agent/chat` wire. **The agent name is the session id**; `conversation_id` is in the session status |
+
+### Operator checkpoint maintenance
+
+`PUT /sessions/{id}/maintenance {"hold":true}` refuses with 409 while a chat
+run, agent turn, lifecycle operation, MCP request, queued input or held card is
+outstanding. Approval waits are active turns and must finish normally. Acquiring
+the hold does not stop an agent. It is atomic with chat run admission and reset,
+including direct GUI input and internal submissions; queue pause alone is not.
+Embedding hosts must pass `Control: h.Control(store)` to `chat.NewService` before
+`SetService`; the executable already does this. The wrapper preserves the
+store's optional generation-bumping contract.
+
+While held, the session remains visible with its conversation and history. New
+turns are refused, peer messages stay waiting, and card records are retained.
+MCP discovery (`initialize`, `notifications/initialized`, `tools/list`, `ping`)
+remains available, including asynchronous discovery after startup; all tool calls
+are blocked. The host cannot detect detached native background jobs or calls that
+bypass its MCP proxy: confirm those are idle as part of the seat's checkpoint.
+
+The operator can stop or explicitly start/restart the held session. These actions
+keep the hold and queue pause in place; automatic starts cannot bypass the hold.
+To switch a runtime, finish the seat's checkpoint and then:
+
+1. Acquire the hold. Back up session/native identity, native transcript, runtime
+   configuration and shim journal privately. Copy the journal **before stopping**:
+   shim shutdown deletes it and a subsequent startup truncates the same path.
+2. Stop the session. Apply the reviewed runtime configuration; `launch.json` is
+   seat-wide and affects later starts of its other sessions.
+3. PATCH its `/native` with `native_ref:""`, `strict_resume:true`, and the explicit
+   `pending_handoff`. Clearing the reference requests `session/new`; it never
+   submits the previous runtime's native ID to the replacement. The host does not
+   archive transcripts, render configuration, select models or start a model turn.
+4. Explicitly start while held and inspect the actual runtime/model/configuration.
+   Model/effort setter failures still follow ordinary startup's warning behavior;
+   startup success alone does not prove the requested model was selected.
+5. Release with `{ "hold": false }`. This restores the queue pause setting from
+   before the hold. The next accepted prompt includes the handoff, for either seat
+   shape. It does not automatically submit a turn.
+
+The handoff is consumed only after a successful ACP prompt response and a durable
+write. Protocol/transport or persistence failures retain it. A crash, host detach
+or lost acknowledgement can repeat checkpoint context in a later prompt; this is
+not exactly-once context delivery and never automatically replays the user turn.
+Keep the handoff descriptive rather than an instruction to repeat side effects.
+Native selection preserves the GUI conversation ID, history, generation and
+attachments. It does not transfer the old runtime's model context. A normal failed
+resume without `strict_resume` retains the older fallback/generation behavior.
+
+For rollback: hold, stop, restore the reviewed runtime configuration, and select
+the backed-up native reference with `strict_resume:true` and a current handoff.
+A failed strict resume stays stopped and retains that ID; it never silently falls
+back to a new session. Do not restore an older whole host database over newer input.
+After the replacement has worked, summarize that intervening work for the old
+runtime. Backups and rollback remain operator-run.
+
+Maintenance and native-selection writes are checked and synced. A failed hold
+release stays held in memory. A startup persistence failure can leave the newly
+initialized process **running but held** and returns an error: inspect status and
+use Stop before changing native state or rolling back. No automatic rollback is
+claimed. Holds survive host restart, including reattachment to an idle held agent.
 
 ## Data root
 

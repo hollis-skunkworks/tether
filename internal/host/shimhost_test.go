@@ -34,7 +34,7 @@ func startHost(t *testing.T, boot, root, shims string) liveHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: st})
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: h.Control(st)})
 	if err != nil {
 		t.Fatal(err)
 	}

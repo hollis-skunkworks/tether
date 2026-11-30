@@ -64,6 +64,9 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 	if rec.Archived {
 		return out, ErrConflict
 	}
+	if rec.MaintenanceHold {
+		return out, ErrMaintenance
+	}
 	if strings.TrimSpace(tn.Text) == "" {
 		return out, errors.New("text is empty")
 	}
@@ -118,7 +121,7 @@ func (s *session) drainQueue(ctx context.Context) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	rec := s.record()
-	if len(rec.Queue) == 0 || rec.QueuePaused || rec.Archived || s.h.closing.Load() {
+	if len(rec.Queue) == 0 || rec.QueuePaused || rec.MaintenanceHold || rec.Archived || s.h.closing.Load() {
 		return
 	}
 	item := rec.Queue[0]
@@ -140,7 +143,11 @@ func (s *session) drainQueue(ctx context.Context) {
 func (s *session) pauseQueue(paused bool) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	s.update(func(r *Record) { r.QueuePaused = paused })
+	s.update(func(r *Record) {
+		if !r.MaintenanceHold {
+			r.QueuePaused = paused
+		}
+	})
 }
 
 // DeleteQueued removes pending input, never an already submitted turn.

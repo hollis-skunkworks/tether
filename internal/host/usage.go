@@ -17,6 +17,11 @@ func (h *Host) SetAsk(ctx context.Context, id string, ask bool) (Status, error) 
 	if s == nil {
 		return Status{}, chat.ErrNotFound
 	}
+	done, err := s.beginLifecycle(false)
+	if err != nil {
+		return s.status(), err
+	}
+	defer done()
 	s.update(func(r *Record) { r.Ask = ask })
 	s.mu.Lock()
 	c, sid, seat := s.conn, s.rec.NativeRef, s.seat

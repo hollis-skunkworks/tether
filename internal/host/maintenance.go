@@ -73,6 +73,11 @@ func (s *session) checkStall(now time.Time) {
 
 // stopTurn only stops the process if the same stalled turn still owns it.
 func (s *session) stopTurn(t *turn) bool {
+	done, err := s.beginLifecycle(false)
+	if err != nil {
+		return false
+	}
+	defer done()
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 	s.mu.Lock()

@@ -145,6 +145,12 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		} `json:"params"`
 	}
 	_ = json.Unmarshal(body, &req)
+	done, err := s.beginMCP(req.Method)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "session is held for maintenance"}})
+		return
+	}
+	defer done()
 	policy := pipeline.DefaultBundle()
 	if h.pipeline != nil {
 		policy = h.pipeline.Policy()

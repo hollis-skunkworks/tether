@@ -161,6 +161,42 @@ func (h *Host) Handler(chatHandler http.Handler, token string) http.Handler {
 		}
 		writeJSON(w, 200, st)
 	})
+	mux.HandleFunc("PUT /sessions/{id}/maintenance", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Hold *bool `json:"hold"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil || body.Hold == nil {
+			writeJSON(w, 400, map[string]any{"code": "invalid_request", "message": "body: {hold: true|false}"})
+			return
+		}
+		st, err := h.SetMaintenance(r.Context(), r.PathValue("id"), *body.Hold)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
+	mux.HandleFunc("PATCH /sessions/{id}/native", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			NativeRef      *string `json:"native_ref"`
+			StrictResume   *bool   `json:"strict_resume"`
+			PendingHandoff *string `json:"pending_handoff"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 128<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil || body.NativeRef == nil || body.StrictResume == nil || body.PendingHandoff == nil {
+			writeJSON(w, 400, map[string]any{"code": "invalid_request", "message": "body: {native_ref, strict_resume, pending_handoff}; all fields required"})
+			return
+		}
+		st, err := h.SetNative(r.PathValue("id"), NativeState{*body.NativeRef, *body.StrictResume, *body.PendingHandoff})
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
 	for name, fn := range map[string]func(string) (Status, error){"start": h.Start, "stop": h.Stop, "restart": h.Restart} {
 		mux.HandleFunc("POST /sessions/{id}/"+name, func(w http.ResponseWriter, r *http.Request) {
 			st, err := fn(r.PathValue("id"))
@@ -299,6 +335,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "conflict", http.StatusConflict
 	case errors.Is(err, ErrLimit):
 		code, status = "session_limit", http.StatusConflict
+	case errors.Is(err, ErrMaintenance):
+		code, status = "maintenance_hold", http.StatusConflict
 	case errors.Is(err, chat.ErrBusy):
 		code, status = "run_active", http.StatusConflict
 	case strings.Contains(err.Error(), "lease"):
