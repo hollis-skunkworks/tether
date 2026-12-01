@@ -61,11 +61,11 @@ dependencies are verified and the owner approves.
 
 ## Evidence and open items
 
-- The throwaway smoke starts the actual binary from a temporary root, enforces
-  Substrate auth, checks local identity cookie and API-key auth, tests HTTP and
-  MCP scope refusal, starts Claude and Codex **fixture** ACP profiles, and
-  verifies their PIDs survive a SIGTERM host restart. It also checks hold,
-  restart and stop.
+- Run `python3 scripts/smoke_substrate.py` to verify local identity cookies and
+  API keys, HTTP and MCP scope enforcement, and process lifecycle against the
+  compiled binary in a temporary directory. The smoke uses Claude and Codex
+  **fixture** ACP profiles to check PID-preserving reattach after SIGTERM,
+  maintenance holds, restart and stop.
 - The Go tests cover ACP turn submission and steering, attachment/stream and
   approval events, shim reattachment and event replay, maintenance, strict
   native resume and proxy grants.
