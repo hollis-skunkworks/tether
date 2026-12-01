@@ -3,15 +3,13 @@ package host
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/messaging"
-	"github.com/hollis-skunkworks/seat-host/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 // Session routing, the host's side. A peer message is for one session (internal/messaging
@@ -154,29 +152,6 @@ func (h *Host) cachedShape(seat string) string {
 	return h.shapes[seat]
 }
 
-// targetState is Directory.Target for one session: idle, busy, or why it is held.
-func (h *Host) targetState(s *session, seat string) string {
-	rec := s.record()
-	switch {
-	case rec.Seat != seat:
-		return messaging.ReasonUnknownSession
-	case rec.Archived:
-		return messaging.ReasonSessionClosed
-	case !h.admitted(rec):
-		return messaging.ReasonUnassigned
-	case rec.QueuePaused || rec.MaintenanceHold:
-		return messaging.ReasonSessionPaused
-	}
-	st := s.status()
-	switch {
-	case st.State == StateCrashed:
-		return messaging.ReasonSessionCrashed
-	case sessionIdle(st):
-		return messaging.TargetIdle
-	}
-	return messaging.TargetBusy
-}
-
 // liveSessions are a seat's open (not archived) sessions, oldest first. In memory only.
 func (h *Host) liveSessions(seat string) []*session {
 	h.mu.Lock()
@@ -195,87 +170,6 @@ func sortSessions(ss []*session) {
 	sort.SliceStable(ss, func(i, j int) bool { return ss[i].record().CreatedAt.Before(ss[j].record().CreatedAt) })
 }
 
-// Target implements messaging.Directory: the state of one session, from memory only.
-func (d hostDirectory) Target(seat, session string) string {
-	s := d.h.session(session)
-	if s == nil {
-		return messaging.ReasonUnknownSession
-	}
-	return d.h.targetState(s, seat)
-}
-
-// Resolve implements messaging.Directory: the seat's only open session, if it is assigned. Never
-// the free one of several: with more than one open session a seat-only message is ambiguous.
-func (d hostDirectory) Resolve(seat string) (string, string) {
-	live := d.h.liveSessions(seat)
-	switch {
-	case len(live) == 0:
-		return "", messaging.ReasonNoOpenSession
-	case len(live) > 1:
-		return "", messaging.ReasonAmbiguous
-	case !d.h.admitted(live[0].record()):
-		return "", messaging.ReasonUnassigned
-	}
-	return live[0].record().ID, ""
-}
-
-// deliverPeer hands a batch to its session as one turn, or says why not. It never opens a
-// session, never starts a paused one and never chooses another.
-func (h *Host) deliverPeer(ctx context.Context, b messaging.Batch) (messaging.Outcome, error) {
-	s := h.session(b.Session)
-	if s == nil || s.record().Seat != b.To {
-		return messaging.Outcome{Result: messaging.OutHeld, Reason: messaging.ReasonUnknownSession}, nil
-	}
-	return s.submitPeer(ctx, chat.Turn{Text: b.Text, Meta: b.Meta}, b.ID)
-}
-
-// submitPeer submits a peer turn to this session. The batch key is checked first: a batch this
-// session already accepted answers delivered whatever its state now, so a retry never lands
-// twice and an answer of busy or held always means nothing reached the session. Admission is
-// checked under the queue lock, so an owner's Stop, Archive or Reset cannot slip in between.
-func (s *session) submitPeer(ctx context.Context, tn chat.Turn, key string) (messaging.Outcome, error) {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	rec := s.record()
-	for _, k := range rec.SendKeys {
-		if k.Key == key {
-			return messaging.Outcome{Result: messaging.OutDelivered, RunID: k.Result.RunID}, nil
-		}
-	}
-	if s.h.closing.Load() {
-		return messaging.Outcome{Result: messaging.OutBusy}, nil
-	}
-	switch st := s.h.targetState(s, rec.Seat); st {
-	case messaging.TargetIdle:
-	case messaging.TargetBusy:
-		return messaging.Outcome{Result: messaging.OutBusy}, nil
-	default:
-		return messaging.Outcome{Result: messaging.OutHeld, Reason: st}, nil
-	}
-	conv := rec.ConversationID
-	if conv == "" {
-		v, err := s.h.svc.EnsureConversation(ctx, rec.ID)
-		if err != nil {
-			return messaging.Outcome{}, err
-		}
-		conv = v.ConversationID
-		s.update(func(r *Record) { r.ConversationID = conv })
-	}
-	r, err := s.h.svc.Submit(ctx, conv, tn)
-	switch {
-	case errors.Is(err, chat.ErrBusy):
-		return messaging.Outcome{Result: messaging.OutBusy}, nil
-	case err != nil:
-		// Unknown outcome (a conversation not found yet, the agent failing to start): the router
-		// retries the same batch and marks it unknown after max_attempts.
-		return messaging.Outcome{}, err
-	}
-	s.rememberKey(key, SendResult{Session: rec.ID, RunID: r.RunID})
-	return messaging.Outcome{Result: messaging.OutDelivered, RunID: r.RunID}, nil
-}
-
-// sessionRow is one open session in list_seats: enough for a sender to name it. The title is
-// for people; the id is the address.
 type sessionRow struct {
 	ID       string `json:"id"`
 	Title    string `json:"title,omitempty"`

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hollis-skunkworks/seat-host/internal/shim"
+	"github.com/hollis-skunkworks/tether/internal/shim"
 )
 
 // TestMain doubles as a fake ACP agent: the test binary re-executed with

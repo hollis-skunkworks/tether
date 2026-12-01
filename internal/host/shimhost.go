@@ -13,8 +13,8 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/acp"
-	"github.com/hollis-skunkworks/seat-host/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 // Agents that outlive the host. With Config.Shim set, each agent runs under a shim (package
@@ -106,7 +106,6 @@ func (s *session) reattach() {
 	s.startedAt, s.lastEvent = now, now
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
 		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
-		t.pipeline = s.h.pipeline.StartTurn(rec.Seat, rec.ID, rec.ConversationID, "", rec.ActiveRun, 0, true)
 		t.prevCost = s.lastCost
 		s.cur = t
 	}

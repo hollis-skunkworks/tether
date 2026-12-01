@@ -14,9 +14,9 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/acp"
-	"github.com/hollis-skunkworks/seat-host/internal/rolling"
-	"github.com/hollis-skunkworks/seat-host/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/rolling"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 // Session states (design §5.4).
@@ -64,9 +64,6 @@ type Record struct {
 	Steering bool `json:"steering,omitempty"`
 	// ActivePrompt and ActiveRun name the turn in flight (its session/prompt request id), so a
 	// host that restarts mid-turn picks the rest of it up.
-	// SurfaceMCP, when set, is the Surface app this session's cards and tool calls go to (a dev
-	// copy of the app opened it), instead of the host's -surface-mcp.
-	SurfaceMCP   string `json:"surface_mcp,omitempty"`
 	ActivePrompt int64  `json:"active_prompt,omitempty"`
 	ActiveRun    string `json:"active_run,omitempty"`
 	// Ask runs the agent in its asking mode (ACP mode "default": it asks before tools, through
@@ -174,6 +171,7 @@ func (s *session) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Status{Record: s.recordLocked(), LastError: s.lastErr, Agent: s.agentInfo}
+	st.MCPToken = "" // persisted for reattach, never advertised by the session API
 	if !s.startedAt.IsZero() && s.conn != nil {
 		t := s.startedAt
 		st.StartedAt = &t
@@ -240,9 +238,6 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 			}
 			if t != nil && m.HasID() {
 				t.addPerm(m)
-				if t.denyContextTool(m) || t.answerGranted(m) {
-					return
-				}
 				t.feedLine(raw)
 				return
 			}
@@ -605,7 +600,6 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	if conversation == "" {
 		conversation = s.rec.ConversationID
 	}
-	t.pipeline = s.h.pipeline.StartTurn(s.rec.Seat, s.rec.ID, conversation, tn.RunID, "", stamp.Revision, true)
 	t.prevCost = s.lastCost
 	notice, tools := s.notice, s.mcpTools
 	s.notice = false
@@ -643,7 +637,6 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 	}
 	id, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {
-		t.pipeline.Finish()
 		s.mu.Lock()
 		s.cur = nil
 		s.mu.Unlock()
@@ -708,7 +701,6 @@ func (s *session) settleStopped() error {
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
-	t.pipeline.Finish()
 	s.mu.Lock()
 	if s.cur == t {
 		s.cur = nil

@@ -1,0 +1,21 @@
+app: tether
+variant: service
+profiles: [minimal]
+modules:
+  add: [cli, httphost, auth, database, identity, mcp]
+config:
+  auth: {mode: 'off'}
+  identity: {key_file: tether-data/identity-signing.key}
+  httphost: {addr: '127.0.0.1:8790'}
+  database:
+    sqlite: {path: tether-data/identity.db}
+    stores:
+      chat:
+        driver: sqlite
+        sqlite: {path: tether-data/data/chat.db}
+  tether:
+    boot_root: boot
+    root: tether-data
+    owner: operator
+    proxy_name: upstream
+    agents_outlive_host: true

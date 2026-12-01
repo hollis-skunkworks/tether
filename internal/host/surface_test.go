@@ -14,12 +14,12 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 func TestAllowedTools(t *testing.T) {
 	g := allowedTools(seats.Seat{Launch: seats.Launch{SurfaceTools: []string{"notes_*", "desk_open", " "}}})
-	for _, ok := range []string{"card_ask", "card_show", "card_update", "cite_resolve", "align_propose", "droppad_stage_files", "notes_read", "notes_search", "desk_open"} {
+	for _, ok := range []string{"notes_read", "notes_search", "desk_open"} {
 		if !g.allows(ok) {
 			t.Errorf("%s should be allowed", ok)
 		}
@@ -70,13 +70,16 @@ func TestMCPProxyFiltersAndGuards(t *testing.T) {
 	h := testHost(t)
 	h.cfg.SurfaceMCP = up.URL
 	s := newSession(h, Record{ID: "skills.x1", Seat: "skills", CreatedAt: time.Now()})
-	s.mcpToken, s.mcpTools = "tok", allowedTools(seats.Seat{})
+	s.mcpToken, s.mcpTools = "tok", allowedTools(seats.Seat{Launch: seats.Launch{SurfaceTools: []string{"card_ask", "card_show", "cite_resolve"}}})
 	h.sessions[s.rec.ID] = s
-	srv := httptest.NewServer(h.Handler(http.NotFoundHandler(), "host-token"))
+	if got := s.status().MCPToken; got != "" {
+		t.Fatal("session status exposed the proxy credential")
+	}
+	srv := httptest.NewServer(h.SessionHandler(http.NotFoundHandler()))
 	defer srv.Close()
 
 	post := func(token, body string) (int, map[string]any) {
-		req, _ := http.NewRequest("POST", srv.URL+"/mcp/s/skills.x1", strings.NewReader(body))
+		req, _ := http.NewRequest("POST", srv.URL+"/session-mcp/skills.x1", strings.NewReader(body))
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -100,7 +103,7 @@ func TestMCPProxyFiltersAndGuards(t *testing.T) {
 	for _, x := range v["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, x.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "card_ask,card_show,cite_resolve,list_seats,send_to_seat" {
+	if strings.Join(names, ",") != "card_ask,card_show,cite_resolve" {
 		t.Fatalf("filtered list = %v", names)
 	}
 	if _, v := post("tok", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desk_close"}}`); v["error"] == nil {
@@ -141,7 +144,7 @@ func TestSessionGetsSurfaceToolsAndTelemetry(t *testing.T) {
 	}
 	// session/new carried the proxy and the guidance
 	b, _ := os.ReadFile(params)
-	if !strings.Contains(string(b), `"name":"basalisk"`) || !strings.Contains(string(b), "/mcp/s/"+s.rec.ID) || !strings.Contains(string(b), `"systemPrompt"`) {
+	if !strings.Contains(string(b), `"name":"basalisk"`) || !strings.Contains(string(b), "/session-mcp/"+s.rec.ID) || !strings.Contains(string(b), `"systemPrompt"`) {
 		t.Fatalf("session/new params: %s", b)
 	}
 	// telemetry: two records, per-turn cost, named tool
@@ -170,7 +173,7 @@ func TestSessionGetsSurfaceToolsAndTelemetry(t *testing.T) {
 	if len(recs[1].Tools) != 1 || recs[1].Tools[0].Name != "Write" {
 		t.Fatalf("tool record: %+v", recs[1].Tools)
 	}
-	if len(recs[0].SurfaceTools) != len(DefaultSurfaceTools) {
+	if len(recs[0].SurfaceTools) != 3 {
 		t.Fatalf("surface tools: %v", recs[0].SurfaceTools)
 	}
 }
@@ -189,7 +192,7 @@ func TestProxyAcceptsTheAgentDuringSessionNew(t *testing.T) {
 	up := fakeSurfaceMCP(t, &calls)
 	defer up.Close()
 	h := testHost(t)
-	srv := httptest.NewServer(h.Handler(http.NotFoundHandler(), ""))
+	srv := httptest.NewServer(h.SessionHandler(http.NotFoundHandler()))
 	defer srv.Close()
 	h.cfg.SurfaceMCP, h.cfg.SurfaceName, h.cfg.SelfURL = up.URL, "basalisk", srv.URL
 	probe := filepath.Join(t.TempDir(), "probe")
