@@ -75,6 +75,9 @@ The guard scopes session routes to `tether.session`. The per-session proxy
 verifies its own bearer. Existing shims with an ACP proxy URL under `/mcp/s/{id}`
 reach the same proxy and must present the same session bearer.
 
+Terminal seats use `/terminal/` and share the `tether.session` scope.
+See [terminal sessions](terminal-shim.md) for launch, process control and replay.
+
 ## Tether MCP API
 
 The MCP tool transport is Streamable HTTP at `/mcp`. In enforce mode clients

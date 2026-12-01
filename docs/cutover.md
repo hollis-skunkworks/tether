@@ -69,9 +69,12 @@ dependencies are verified and the owner approves.
 - The Go tests cover ACP turn submission and steering, attachment/stream and
   approval events, shim reattachment and event replay, maintenance, strict
   native resume and proxy grants.
-- The non-ACP legacy terminal/shimcodex/shimagy/mcprecovery paths need their
-  own port. The included shim hosts ACP adapters, with recovery through ACP
-  resume and the shim journal. Verify real Claude and Codex wrappers before
-  scheduling cutover. A production-data backup rehearsal is still pending.
+- The [terminal session API](terminal-shim.md) uses the same session scope. If enabled at
+  cutover, exercise PTY launch, input, resize, replay, maintenance and
+  PID-preserving reattach. Preserve the terminal shim directory and journals
+  for any repeat deploy. The native legacy shimcodex, shimagy and mcprecovery
+  paths remain follow-ups.
+- Verify real Claude and Codex wrappers before scheduling cutover. A
+  production-data backup rehearsal is still pending.
 - Substrate BOM pins chat v0.2.0, while the preserved Seat Host engine needs
   v0.4.0. Resolve that upstream pin before enabling the BOM check as a CI gate.

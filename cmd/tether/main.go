@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/hollis-skunkworks/tether/internal/host"
 	"github.com/hollis-skunkworks/tether/internal/shim"
+	"github.com/hollis-skunkworks/tether/internal/terminalhost"
 )
 
 func main() {
@@ -174,6 +176,22 @@ func serve(ctx context.Context, app *module.App) error {
 		httphost.Mount{Pattern: "GET /health", Handler: routes, Open: true},
 		httphost.Mount{Pattern: "POST /session-mcp/{id}", Handler: routes, Open: true, Raw: true},
 	)
+	if len(hcfg.Shim) > 0 {
+		root := hcfg.ShimDir
+		if root == "" {
+			root = filepath.Join(hcfg.Root, "shims")
+		}
+		terminal, err := terminalhost.New(terminalhost.Config{
+			BootRoot: cfg.BootRoot, Root: filepath.Join(root, "term"), Adapters: cfg.Adapters,
+			Shim:          append(append([]string{}, hcfg.ShimLauncher...), hcfg.Shim...),
+			MaxConcurrent: cfg.MaxConcurrent, MaintenanceHeld: h.MaintenanceHeld,
+		})
+		if err != nil {
+			return err
+		}
+		scopes.Route("*", "/terminal/*", "tether.session")
+		mounts = append(mounts, httphost.Mount{Pattern: "/terminal/", Handler: terminal.Handler(), Raw: true})
+	}
 	handler, err := httphost.Handler(app, httphost.Options{Mounts: mounts, NotFound: httphost.NotFoundFlat})
 	if err != nil {
 		return err

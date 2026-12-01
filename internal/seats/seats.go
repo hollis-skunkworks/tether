@@ -33,6 +33,9 @@ type Launch struct {
 		Adapter  string `json:"adapter"`
 		Protocol int    `json:"protocol"`
 	} `json:"acp"`
+	Terminal *struct {
+		Adapter string `json:"adapter"`
+	} `json:"terminal,omitempty"`
 	Env            map[string]string `json:"env"`
 	EnvFiles       map[string]string `json:"env_files"`
 	MCPConfig      string            `json:"mcp_config"`
@@ -142,6 +145,8 @@ func Load(dir string) Seat {
 		s.Err = "unknown schema " + s.Schema
 	case s.Shape != Continuity && s.Shape != Concurrent:
 		s.Err = "unknown shape " + s.Shape
+	case s.Terminal != nil && (s.Terminal.Adapter == "" || s.ACP.Adapter != ""):
+		s.Err = "terminal needs an adapter and cannot also select an ACP adapter"
 	}
 	if s.Shape == Continuity || s.MaxSessions < 1 {
 		if s.Shape == Continuity {
