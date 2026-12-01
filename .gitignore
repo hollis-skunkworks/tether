@@ -1,4 +1,5 @@
-/seat-host
+/tether
+/tether-data/
 *.test
 
 # Fleet workflow writes build-info.json before Go records VCS provenance.

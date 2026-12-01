@@ -28,7 +28,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/hollis-skunkworks/seat-host/internal/rolling"
+	"github.com/hollis-skunkworks/tether/internal/rolling"
 	"io"
 	"net"
 	"os"

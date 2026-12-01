@@ -21,20 +21,15 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/federation"
-	"github.com/hollis-skunkworks/seat-host/internal/messaging"
-	"github.com/hollis-skunkworks/seat-host/internal/pipeline"
-	"github.com/hollis-skunkworks/seat-host/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 // Version is the seat host's version, set at build time.
 var Version = "dev"
 
-// Owner is the single owner every conversation reports.
-const Owner = "chrispian"
-
 // Config is the host's configuration.
 type Config struct {
+	Owner string
 	// BootRoot holds one rendered boot dir per seat.
 	BootRoot string
 	// Root is the host's data root: data/, telemetry/ and logs/ below it.
@@ -47,7 +42,7 @@ type Config struct {
 	SurfaceMCP string
 	// SurfaceName names that MCP server for the agent (its tools appear as mcp__<name>__<tool>).
 	SurfaceName string
-	// SelfURL is this host's own base URL as the agents reach it (the proxy lives at /mcp/s/{id}).
+	// SelfURL is this host's own base URL as the agents reach it (the proxy lives at /session-mcp/{id}).
 	SelfURL string
 	// Shim, when set, is the command that runs the shim (package shim), for example
 	// [seat-host shim]: each agent then runs under a shim and outlives this process, which
@@ -73,9 +68,6 @@ type Config struct {
 	StallAfter        time.Duration
 	StallCancelAfter  time.Duration
 	StallRestartAfter time.Duration
-	// Instance is this host's name to other seat hosts (seat@instance). Empty: federation off,
-	// and an address with '@' is just an unknown seat. Peers are read from Root/data/peers.json.
-	Instance string
 }
 
 // Host owns the sessions.
@@ -83,14 +75,10 @@ type Host struct {
 	namesMu sync.Mutex
 	names   map[string]string // the owner's names for seats (names.go)
 
-	cfg      Config
-	log      *slog.Logger
-	svc      *chat.Service
-	control  chat.Control // underlying store, installed once by Control before serving
-	grants   *grantStore
-	pipeline *pipeline.Processor
-	msg      *messaging.Router
-	fed      *federation.Peers // nil: federation off
+	cfg     Config
+	log     *slog.Logger
+	svc     *chat.Service
+	control chat.Control // underlying store, installed once by Control before serving
 
 	shapesMu sync.Mutex
 	shapes   map[string]string // seat -> shape, as of the last scan (routing.go reads it without disk access)
@@ -111,6 +99,9 @@ type Host struct {
 
 // New loads persisted sessions. Call Attach with the chat Service before use.
 func New(cfg Config) (*Host, error) {
+	if cfg.Owner == "" {
+		cfg.Owner = "operator"
+	}
 	if cfg.StallAfter == 0 {
 		cfg.StallAfter = 2 * time.Minute
 	}
@@ -134,11 +125,7 @@ func New(cfg Config) (*Host, error) {
 			return nil, err
 		}
 	}
-	g, err := loadGrants(cfg.Root)
-	if err != nil {
-		return nil, err
-	}
-	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}, grants: g}
+	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())
@@ -154,13 +141,6 @@ func New(cfg Config) (*Host, error) {
 		for _, r := range recs {
 			h.sessions[r.ID] = newSession(h, r)
 		}
-	}
-	if err = h.initMessaging(); err != nil {
-		return nil, err
-	}
-	h.pipeline, err = pipeline.New(filepath.Join(cfg.Root, "data", "pipeline.db"), h.log)
-	if err != nil {
-		return nil, err
 	}
 	return h, nil
 }
@@ -192,8 +172,6 @@ func (h *Host) SetService(svc *chat.Service) {
 		}
 		h.background.Add(1)
 		go func() { defer h.background.Done(); h.maintenanceLoop(h.answersStop) }()
-		h.background.Add(1)
-		go func() { defer h.background.Done(); h.msg.Run(h.answersStop) }()
 		h.background.Add(1)
 		go func() { defer h.background.Done(); h.compactLoop(h.answersStop) }()
 	}
@@ -261,7 +239,7 @@ func (h *Host) Agents(_ context.Context, name string) (chat.Agent, error) {
 	if seat, ok := h.seat(rec.Seat); ok {
 		kind = seat.Shape
 	}
-	return chat.Agent{Owner: Owner, Scope: rec.Seat, Kind: kind, Runner: s}, nil
+	return chat.Agent{Owner: h.cfg.Owner, Scope: rec.Seat, Kind: kind, Runner: s}, nil
 }
 
 // scan reads the seats, with the host's own limits applied.
@@ -377,17 +355,8 @@ func (h *Host) Seats() ([]SeatView, error) {
 // ErrLimit is returned when a seat is at its session limit.
 var ErrLimit = errors.New("seat is at its session limit")
 
-// OpenSession returns the continuity seat's session, or creates a new one, on the host's own
-// Surface app.
+// OpenSession returns the continuity seat's session or creates a new one.
 func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
-	return h.OpenSessionFor(ctx, seatID, "")
-}
-
-// OpenSessionFor is OpenSession for a new session whose cards and tool calls go to the given
-// Surface MCP endpoint (checkSurfaceTarget) instead of the host's; "" is the host's. An
-// existing continuity session keeps its own.
-// The agent is started in the background.
-func (h *Host) OpenSessionFor(ctx context.Context, seatID, surfaceMCP string) (Status, error) {
 	seat, ok := h.seat(seatID)
 	if !ok {
 		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
@@ -416,7 +385,7 @@ func (h *Host) OpenSessionFor(ctx context.Context, seatID, surfaceMCP string) (S
 		return Status{}, ErrLimit
 	}
 	now := time.Now().UTC()
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, SurfaceMCP: surfaceMCP,
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now,
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()
@@ -699,11 +668,7 @@ func (h *Host) Shutdown() {
 	}
 	wg.Wait()
 	h.background.Wait()
-	if h.pipeline != nil {
-		if err := h.pipeline.Close(); err != nil {
-			h.log.Error("pipeline close", "err", err)
-		}
-	}
+
 }
 
 func newID(seat string) string {

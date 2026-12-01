@@ -20,7 +20,7 @@ import (
 
 func reliabilityService(t *testing.T, h *Host, loop bool) *chat.Service {
 	t.Helper()
-	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Grants: h, Log: streamhub.NewMemoryLog(), Control: memstore.NewControl()})
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: streamhub.NewMemoryLog(), Control: memstore.NewControl()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestQueueHTTPAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := h.Handler(http.NotFoundHandler(), "token")
+	handler := h.SessionHandler(http.NotFoundHandler())
 	req := httptest.NewRequest("POST", "/seats/designer/send", strings.NewReader(`{"text":"next","queue":true}`))
 	req.Header.Set("Authorization", "Bearer token")
 	out := httptest.NewRecorder()
@@ -190,52 +190,6 @@ func TestQueueHTTPAndDelete(t *testing.T) {
 	handler.ServeHTTP(out, req)
 	if out.Code != 204 || len(h.session(first.Session).record().Queue) != 0 {
 		t.Fatalf("delete: %d", out.Code)
-	}
-}
-
-func TestStandingApprovalPersistApplyAndRevoke(t *testing.T) {
-	h := testHost(t)
-	reliabilityService(t, h, false)
-	ctx := context.Background()
-	first, err := h.SendToSeatQueued(ctx, "designer", "", "approve", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pending []ApprovalView
-	eventually(t, func() bool { pending, _ = h.Approvals(ctx); return len(pending) > 0 })
-	if pending[0].Tool != "Write" || !pending[0].Always {
-		t.Fatalf("descriptor: %+v", pending[0])
-	}
-	result := h.AnswerApprovals(ctx, []ApprovalRef{{ConversationID: pending[0].ConversationID, ApprovalID: pending[0].ApprovalID}}, chat.Decision{Allow: true, Scope: chat.ScopeAlways})
-	if result[0].Error != "" {
-		t.Fatal(result[0].Error)
-	}
-	g, err := loadGrants(h.cfg.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(g.items) != 1 || g.items[0].Seat != "designer" || g.items[0].Tool != "Write" {
-		t.Fatalf("grants: %+v", g.items)
-	}
-	s := h.session(first.Session)
-	eventually(t, func() bool { return s.status().State == StateIdle })
-	// The next permission is answered without a new pending approval.
-	eventually(t, func() bool {
-		_, err = h.SendToSeatQueued(ctx, "designer", first.Session, "approve again", false)
-		return err == nil
-	})
-	eventually(t, func() bool { u, _ := h.SessionUsage(first.Session); return u.Turns >= 2 })
-	if err := h.RevokeToolGrant("designer", "Write"); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, func() bool {
-		_, err = h.SendToSeatQueued(ctx, "designer", first.Session, "approve after revoke", false)
-		return err == nil
-	})
-	eventually(t, func() bool { pending, _ = h.Approvals(ctx); return len(pending) > 0 })
-	result = h.AnswerApprovals(ctx, []ApprovalRef{{ConversationID: pending[0].ConversationID, ApprovalID: pending[0].ApprovalID}}, chat.Decision{Allow: false, Scope: chat.ScopeOnce})
-	if result[0].Error != "" {
-		t.Fatal(result[0].Error)
 	}
 }
 
@@ -339,26 +293,6 @@ func TestQueueContinuesAfterHostReattachment(t *testing.T) {
 		s := b.h.session(first.Session)
 		return len(s.record().Queue) == 0 && strings.Contains(b.finalTexts(t, s.record().ConversationID), "blocks=1")
 	})
-}
-
-func TestStandingGrantDoesNotCrossSeats(t *testing.T) {
-	h := testHost(t)
-	reliabilityService(t, h, false)
-	h.grants.items = []ToolGrant{{Seat: "designer", Tool: "Write", CreatedAt: time.Now()}}
-	result, err := h.SendToSeatQueued(context.Background(), "skills", "", "approve", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, func() bool { return h.session(result.Session).status().State == StateWaiting })
-	// The session shows waiting a moment before its approval is listed: wait for the listing.
-	var pending []ApprovalView
-	eventually(t, func() bool {
-		pending, _ = h.Approvals(context.Background())
-		return len(pending) > 0
-	})
-	if len(pending) != 1 || pending[0].Seat != "skills" {
-		t.Fatalf("approval escaped seat scope: %+v", pending)
-	}
 }
 
 // After Stop, a turn whose prompt the agent never answers must not leave the session refusing new

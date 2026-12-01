@@ -3,7 +3,6 @@ package host
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,22 +83,4 @@ func nameLine(name string) string {
 		return ""
 	}
 	return "In this chat the owner calls you " + name + "."
-}
-
-// checkSurfaceTarget accepts a Surface MCP endpoint a client asks a new session to use: http
-// on a loopback address only, so a session's calls cannot be sent off the machine.
-func checkSurfaceTarget(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Host == "" {
-		return "", fmt.Errorf("surface_mcp must be an http URL, got %q", raw)
-	}
-	switch u.Hostname() {
-	case "127.0.0.1", "localhost", "::1":
-		return raw, nil
-	}
-	return "", fmt.Errorf("surface_mcp must be on a loopback address, got %q", u.Hostname())
 }

@@ -15,7 +15,6 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 	"github.com/hollis-labs/libs/agent/chat/memstore"
 	"github.com/hollis-labs/libs/ui/ui-go/streamhub"
-	"github.com/hollis-skunkworks/seat-host/internal/messaging"
 )
 
 func checkpointService(t *testing.T, h *Host, raw chat.Control, intercept chat.Intercept) *chat.Service {
@@ -280,7 +279,7 @@ func TestMaintenanceNativeStrictResumeAndHandoff(t *testing.T) {
 	}
 }
 
-func TestMaintenanceHoldPersistsAndPeerWaits(t *testing.T) {
+func TestMaintenanceHoldPersists(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
 	shims, err := os.MkdirTemp("", "hold-shim")
 	if err != nil {
@@ -315,13 +314,6 @@ func TestMaintenanceHoldPersistsAndPeerWaits(t *testing.T) {
 	if _, err := b.svc.Submit(ctx, rec.ConversationID, chat.Turn{Text: "blocked"}); !errors.Is(err, ErrMaintenance) {
 		t.Fatalf("restart admission = %v", err)
 	}
-	out, err := s.submitPeer(ctx, chat.Turn{Text: "peer"}, "pending-peer")
-	if err != nil || out.Result != messaging.OutHeld || out.Reason != messaging.ReasonSessionPaused {
-		t.Fatalf("peer = %+v %v", out, err)
-	}
-	if len(s.record().SendKeys) != 0 {
-		t.Fatal("waiting peer marked delivered")
-	}
 	if _, err := b.h.SetMaintenance(ctx, rec.ID, false); err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +331,7 @@ func TestMaintenanceHTTPAndMCP(t *testing.T) {
 	s.mcpToken = "fixture-token"
 	s.mu.Unlock()
 	ctx := context.Background()
-	handler := h.Handler(http.NotFoundHandler(), "owner")
+	handler := h.SessionHandler(http.NotFoundHandler())
 	call := func(method, path, body, token string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -354,7 +346,7 @@ func TestMaintenanceHTTPAndMCP(t *testing.T) {
 	if w := call("PUT", path+"/maintenance", `{"hold":true}`, "owner"); w.Code != 200 {
 		t.Fatalf("hold: %d %s", w.Code, w.Body.String())
 	}
-	if w := call("POST", "/mcp/s/"+s.rec.ID, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"card_ask"}}`, "fixture-token"); w.Code != 409 {
+	if w := call("POST", "/session-mcp/"+s.rec.ID, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"card_ask"}}`, "fixture-token"); w.Code != 409 {
 		t.Fatalf("MCP: %d", w.Code)
 	}
 	if _, err := h.Stop(s.rec.ID); err != nil {
@@ -402,7 +394,7 @@ func TestMaintenanceWaitsForMCPResponseAndRetainsCard(t *testing.T) {
 	s.mcpToken = "fixture-token"
 	s.mcpTools = seatsTools{"card_ask"}
 	s.mu.Unlock()
-	r := httptest.NewRequest("POST", "/mcp/s/"+s.rec.ID, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"card_ask"}}`))
+	r := httptest.NewRequest("POST", "/session-mcp/"+s.rec.ID, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"card_ask"}}`))
 	r.SetPathValue("id", s.rec.ID)
 	r.Header.Set("Authorization", "Bearer fixture-token")
 	done := make(chan struct{})

@@ -118,9 +118,7 @@ type surfaceCard struct {
 
 // surfaceMCP is the Surface MCP endpoint a session's calls go to.
 func (s *session) surfaceMCP() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return firstNonEmptyStr(s.rec.SurfaceMCP, s.h.cfg.SurfaceMCP)
+	return s.h.cfg.SurfaceMCP
 }
 
 func firstNonEmptyStr(v ...string) string {

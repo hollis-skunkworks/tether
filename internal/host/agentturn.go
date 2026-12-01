@@ -9,7 +9,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
-	"github.com/hollis-skunkworks/seat-host/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/acp"
 )
 
 // Busy on the chat wire (decision tesseract:01M8PPBY1J1CZN4VN3HBVYQ1SM). The host declares the
@@ -111,7 +111,6 @@ func (s *session) openAgentTurn(c *acp.Conn, task, cause string) *turn {
 	seat := s.seat
 	t := newTurn(s, c, s.rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
 	t.agentTask, t.agentStarted = task, true
-	t.pipeline = s.h.pipeline.StartTurn(s.rec.Seat, s.rec.ID, conv, "", "", 0, false)
 	t.prevCost = s.lastCost
 	s.cur = t
 	s.mu.Unlock()

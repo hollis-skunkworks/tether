@@ -1,0 +1,217 @@
+// Command tether hosts agent sessions over ACP and serves the agent/chat wire.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	chat "github.com/hollis-labs/libs/agent/chat"
+	"github.com/hollis-labs/libs/agent/chat/sqlitestore"
+	"github.com/hollis-labs/substrate/boot"
+	"github.com/hollis-labs/substrate/module"
+	"github.com/hollis-labs/substrate/modules/auth"
+	"github.com/hollis-labs/substrate/modules/cli"
+	"github.com/hollis-labs/substrate/modules/database"
+	"github.com/hollis-labs/substrate/modules/httphost"
+	"github.com/hollis-labs/substrate/modules/identity"
+	"github.com/spf13/cobra"
+
+	"github.com/hollis-skunkworks/tether/internal/host"
+	"github.com/hollis-skunkworks/tether/internal/shim"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "shim" {
+		os.Exit(shim.Main(os.Args[2:]))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("tether", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) (err error) {
+	rt, err := boot.Start(ctx, substrateApp, substrateModules, substrateConfigJSON)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, rt.Stop(context.Background())) }()
+	root := cli.Root(rt.App)
+	root.RunE = func(cmd *cobra.Command, _ []string) error { return serve(cmd.Context(), rt.App) }
+	root.AddCommand(&cobra.Command{
+		Use:  "serve",
+		Args: cobra.NoArgs,
+		RunE: root.RunE,
+	})
+	return root.ExecuteContext(ctx)
+}
+
+type settings struct {
+	BootRoot      string              `json:"boot_root"`
+	Root          string              `json:"root"`
+	Owner         string              `json:"owner"`
+	Adapters      map[string][]string `json:"adapters"`
+	ProxyURL      string              `json:"proxy_url"`
+	ProxyName     string              `json:"proxy_name"`
+	PublicURL     string              `json:"public_url"`
+	Outlive       bool                `json:"agents_outlive_host"`
+	ShimDir       string              `json:"shim_dir"`
+	MaxConcurrent int                 `json:"max_concurrent"`
+}
+
+func readSettings(app *module.App) (settings, error) {
+	var cfg settings
+	raw, err := json.Marshal(app.Config["tether"])
+	if err != nil {
+		return cfg, fmt.Errorf("tether config: %w", err)
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("tether config: %w", err)
+	}
+	if cfg.BootRoot == "" || cfg.Root == "" || cfg.Owner == "" {
+		return cfg, errors.New("tether: boot_root, root and owner are required")
+	}
+	if cfg.ProxyURL != "" {
+		for _, v := range []struct{ key, value string }{{"proxy_url", cfg.ProxyURL}, {"public_url", cfg.PublicURL}} {
+			u, err := url.Parse(v.value)
+			if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				return cfg, fmt.Errorf("tether: %s must be an absolute HTTP(S) URL without credentials", v.key)
+			}
+		}
+	}
+	if cfg.MaxConcurrent < 0 {
+		return cfg, errors.New("tether: max_concurrent cannot be negative")
+	}
+	for name, command := range cfg.Adapters {
+		if strings.TrimSpace(name) == "" || len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+			return cfg, fmt.Errorf("tether adapters: %q needs a command", name)
+		}
+	}
+	return cfg, nil
+}
+
+func serve(ctx context.Context, app *module.App) error {
+	cfg, err := readSettings(app)
+	if err != nil {
+		return err
+	}
+	hcfg := host.Config{
+		BootRoot: cfg.BootRoot, Root: cfg.Root, Owner: cfg.Owner, Adapters: cfg.Adapters,
+		SurfaceMCP: cfg.ProxyURL, SurfaceName: cfg.ProxyName, SelfURL: cfg.PublicURL,
+		MaxConcurrent: cfg.MaxConcurrent, ShimDir: cfg.ShimDir,
+	}
+	if cfg.Outlive {
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		hcfg.Shim = []string{self, "shim"}
+		if runtime.GOOS == "linux" && os.Getenv("XDG_RUNTIME_DIR") != "" {
+			if systemd, err := exec.LookPath("systemd-run"); err == nil {
+				hcfg.ShimLauncher = []string{systemd, "--user", "--scope", "--quiet", "--collect"}
+			}
+		}
+	}
+	db, err := database.Named(app, "chat").Get()
+	if err != nil {
+		return err
+	}
+	st, err := sqlitestore.New(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	h, err := host.New(hcfg)
+	if err != nil {
+		return err
+	}
+	defer h.Shutdown()
+	svc, err := chat.NewService(chat.Config{Agents: h.Agents, Log: st, Control: h.Control(st), Logger: slog.Default()})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		h.BeginShutdown()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = svc.Close(shutdown)
+	}()
+	ch, err := chat.NewHandler(svc, func(context.Context, string, chat.Permission) error { return nil })
+	if err != nil {
+		return err
+	}
+	h.SetService(svc)
+	registerTools(app, h)
+
+	routes := h.SessionHandler(stopChatStreams(ch))
+	scopes := auth.ScopeTable(app)
+	var mounts []httphost.Mount
+	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/chat/v1/"} {
+		pattern := strings.TrimSuffix(path, "/")
+		if pattern != path {
+			pattern += "/*"
+		}
+		scopes.Route("*", pattern, "tether.session")
+		mounts = append(mounts, httphost.Mount{Pattern: path, Handler: routes, Raw: true})
+	}
+	mounts = append(mounts,
+		httphost.Mount{Pattern: "GET /health", Handler: routes, Open: true},
+		httphost.Mount{Pattern: "POST /session-mcp/{id}", Handler: routes, Open: true, Raw: true},
+	)
+	handler, err := httphost.Handler(app, httphost.Options{Mounts: mounts, NotFound: httphost.NotFoundFlat})
+	if err != nil {
+		return err
+	}
+	return httphost.Serve(ctx, app, identity.From(app).Middleware(reattachProxyRoute(handler)), httphost.ServeOptions{})
+}
+
+// stopChatStreams releases long polls and event streams while the Substrate
+// listener drains, so closing the chat service can detach the live shims.
+func stopChatStreams(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stopping := httphost.Stopping(r)
+		if stopping == nil || !strings.HasSuffix(r.URL.Path, "/events") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go func() {
+			select {
+			case <-stopping:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// Old Seat Host shims can still have their original proxy URL in the ACP
+// session. Rewrite that path to the same session-token-authenticated endpoint.
+func reattachProxyRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := strings.CutPrefix(r.URL.Path, "/mcp/s/"); ok && id != "" && !strings.Contains(id, "/") {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/session-mcp/" + id
+			r.URL.RawPath = ""
+		}
+		next.ServeHTTP(w, r)
+	})
+}

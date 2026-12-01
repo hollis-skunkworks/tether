@@ -30,7 +30,8 @@ func writeSeat(t *testing.T, root, id, shape string) {
 	launch := map[string]any{
 		"schema": "seat-launch/0", "seat": id, "name": id, "shape": shape, "max_sessions": 2, "runtime": "claude",
 		"acp": map[string]any{"adapter": "claude", "protocol": 1}, "env": map[string]string{"SEATHOST_FAKE_ACP": "1"},
-		"mcp_config": ".mcp.json", "strict_mcp": true, "model": "opus", "effort": "high", "permission_mode": "auto",
+		"surface_tools": []string{"card_ask", "card_show", "cite_resolve"},
+		"mcp_config":    ".mcp.json", "strict_mcp": true, "model": "opus", "effort": "high", "permission_mode": "auto",
 		"continuity": map[string]any{"progress": "state/progress.md", "worklist": "state/worklist.json"}, "lock": "seat.lock",
 	}
 	b, _ := json.Marshal(launch)
@@ -187,7 +188,7 @@ func TestWire(t *testing.T) {
 	}
 	h.SetService(svc)
 	ch, _ := chat.NewHandler(svc, func(context.Context, string, chat.Permission) error { return nil })
-	srv := httptest.NewServer(h.Handler(ch, "tok"))
+	srv := httptest.NewServer(h.SessionHandler(ch))
 	defer srv.Close()
 
 	do := func(method, path, body string) (int, map[string]any) {
@@ -202,9 +203,6 @@ func TestWire(t *testing.T) {
 		var v map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&v)
 		return resp.StatusCode, v
-	}
-	if r, _ := http.Get(srv.URL + "/seats"); r.StatusCode != 401 {
-		t.Fatalf("no token: %d", r.StatusCode)
 	}
 	code, st := do("POST", "/seats/designer/sessions", "")
 	if code != 200 {
