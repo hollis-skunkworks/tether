@@ -32,6 +32,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sync"
 	"syscall"
 	"time"
@@ -215,6 +216,12 @@ func (s *server) publish(line []byte) error {
 }
 
 func (s *server) run() int {
+	var signals chan os.Signal
+	if s.terminal != nil {
+		signals = make(chan os.Signal, 1)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(signals)
+	}
 	exited := make(chan int, 1)
 	go func() {
 		err := s.cmd.Wait()
@@ -228,7 +235,17 @@ func (s *server) run() int {
 		exited <- code
 	}()
 	go s.accept()
-	code := <-exited
+	var code int
+	select {
+	case code = <-exited:
+	case <-signals:
+		s.mu.Lock()
+		if !s.stopping {
+			_, _ = s.applyTerminalControl(TerminalFrame{Terminal: "stop"})
+		}
+		s.mu.Unlock()
+		code = <-exited
+	}
 	_ = s.ln.Close()
 	if s.terminal != nil {
 		select {

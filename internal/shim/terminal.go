@@ -151,7 +151,10 @@ func (s *server) applyTerminalControl(frame TerminalFrame) (int, error) {
 		}
 		return 0, pty.Setsize(s.terminal, &pty.Winsize{Rows: frame.Rows, Cols: frame.Cols})
 	case "interrupt":
-		return 0, s.cmd.Process.Signal(syscall.SIGINT)
+		// Write Ctrl-C through the terminal. Its line discipline delivers
+		// SIGINT to the foreground process group in normal cooked mode.
+		_ = s.terminal.SetWriteDeadline(time.Now().Add(time.Second))
+		return s.terminal.Write([]byte{3})
 	case "stop":
 		s.stopping = true
 		err := s.cmd.Process.Signal(syscall.SIGHUP)

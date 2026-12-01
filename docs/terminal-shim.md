@@ -18,7 +18,7 @@ exceed 103 bytes. Keep the directory and socket permissions private.
 | `GET /terminal/sessions/{id}/events?offset=0` | Read up to 64 terminal output frames and advance to the returned `next_offset`. Each frame's data is base64. |
 | `POST /terminal/sessions/{id}/input` | Write the base64 `data` (up to 32 KiB decoded). The response reports the byte count. |
 | `POST /terminal/sessions/{id}/resize` | Set positive `rows` and `cols`. |
-| `POST /terminal/sessions/{id}/interrupt` | Signal the terminal child with SIGINT. |
+| `POST /terminal/sessions/{id}/interrupt` | Send Ctrl-C through the PTY. In normal cooked mode, this signals the foreground job. |
 | `POST /terminal/sessions/{id}/stop` | Request stop with kill fallback. Poll status to confirm exit. |
 | `PUT /terminal/sessions/{id}/maintenance` | Persist `{"hold":true}` or `{"hold":false}`. A hold blocks input, resize, interrupt, and opens for the same seat. Status, replay and stop remain available. |
 
@@ -62,7 +62,7 @@ last consumed complete output frame, including its newline.
 | `{"terminal":"output","data":"..."}` | Base64 PTY bytes from the child |
 | `{"terminal":"input","data":"..."}` | Base64 bytes to write to the PTY |
 | `{"terminal":"resize","rows":31,"cols":91}` | Set the PTY window size |
-| `{"terminal":"interrupt"}` | Send SIGINT to the terminal child |
+| `{"terminal":"interrupt"}` | Write Ctrl-C to the PTY |
 | `{"terminal":"stop"}` | Send SIGHUP to the child with SIGKILL fallback |
 
 Keep input frames below 64 KiB inclusive of JSON wrapping. This local

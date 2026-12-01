@@ -269,7 +269,10 @@ func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string
 		return Status{}, err
 	}
 	done := make(chan error, 1)
-	go func() { done <- child.Wait() }()
+	go func() {
+		done <- child.Wait()
+		close(done)
+	}()
 	starting, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -277,6 +280,7 @@ func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string
 	for {
 		select {
 		case err := <-done:
+			cleanup = h.cleanFailedStart(child, done, rec)
 			if err != nil {
 				return Status{}, fmt.Errorf("terminal shim failed to start: %w", err)
 			}
@@ -355,24 +359,28 @@ func (h *Host) setMaintenance(ctx context.Context, id string, hold bool) (Status
 // cleanFailedStart terminates a shim that came up after the deadline and
 // preserves the record if we cannot verify that the terminal is gone.
 func (h *Host) cleanFailedStart(child *exec.Cmd, done <-chan error, rec session) bool {
-	_ = child.Process.Kill()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
 	defer cancel()
 	conn, dec, _, err := h.controlConn(ctx, rec.ID)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-		return true
+	stopping := false
+	if err == nil {
+		if err := json.NewEncoder(conn).Encode(shim.TerminalFrame{Terminal: "stop"}); err == nil {
+			var result shim.TerminalResult
+			stopping = dec.Decode(&result) == nil && result.Terminal == "result" && result.Error == ""
+		}
+		_ = conn.Close()
 	}
-	if err != nil {
-		return false
+	if !stopping {
+		_ = child.Process.Signal(syscall.SIGTERM)
 	}
-	defer func() { _ = conn.Close() }()
-	if err := json.NewEncoder(conn).Encode(shim.TerminalFrame{Terminal: "stop"}); err == nil {
-		var result shim.TerminalResult
-		_ = dec.Decode(&result)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		_ = child.Process.Kill()
+		return false // the shim or a launcher is still running
 	}
-	return false
+	check, stop := context.WithTimeout(context.Background(), controlTimeout)
+	defer stop()
+	status, err := h.status(check, rec)
+	return err == nil && status.State == "stopped"
 }

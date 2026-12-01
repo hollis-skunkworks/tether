@@ -1,7 +1,8 @@
 # Tether v2
 
 Tether hosts agent sessions from rendered `launch.json` boot directories. It
-runs ACP adapters for Claude, Codex and other ACP-compatible runtimes. Seats
+runs ACP adapters for Claude, Codex and other ACP-compatible runtimes. It also
+hosts [PTY terminal sessions](docs/terminal-shim.md) from configured adapters. Seats
 can hold one continuity session or multiple concurrent sessions. A separate
 shim can preserve the agent process and its event journal during a host restart.
 

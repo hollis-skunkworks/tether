@@ -3,9 +3,11 @@ package shim
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,6 +26,22 @@ func TestTerminalShimChild(t *testing.T) {
 	os.Exit(2)
 }
 
+func TestTerminalForegroundChild(t *testing.T) {
+	if os.Getenv("TETHER_TERMINAL_FOREGROUND_FIXTURE") != "1" {
+		return
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt)
+	fmt.Println("foreground-ready")
+	select {
+	case <-signals:
+		fmt.Println("interrupted")
+		os.Exit(0)
+	case <-time.After(10 * time.Second):
+		os.Exit(1)
+	}
+}
+
 func TestTerminalReattachAndResize(t *testing.T) {
 	dir, err := os.MkdirTemp("", "tether-tty-")
 	if err != nil {
@@ -32,9 +50,19 @@ func TestTerminalReattachAndResize(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	socket := filepath.Join(dir, "tty.sock")
 	journal := filepath.Join(dir, "tty.journal")
+	shell := `stty -echo
+trap ':' INT
+printf 'ready\n'
+while IFS= read -r command; do
+	case "$command" in
+		size) stty size ;;
+		later) sleep .2; printf 'replayed\n' ;;
+		foreground) TETHER_TERMINAL_FOREGROUND_FIXTURE=1 "$1" -test.run=^TestTerminalForegroundChild$ ;;
+		quit) exit 0 ;;
+	esac
+done`
 	cmd := exec.Command(os.Args[0], "-test.run=^TestTerminalShimChild$", "--",
-		"-terminal", "-socket", socket, "-journal", journal, "--",
-		"/bin/sh", "-c", "stty -echo; printf 'ready\\n'; while IFS= read -r command; do case \"$command\" in size) stty size;; later) sleep .2; printf 'replayed\\n';; quit) exit 0;; esac; done")
+		"-terminal", "-socket", socket, "-journal", journal, "--", "/bin/sh", "-c", shell, "fixture", os.Args[0])
 	cmd.Env = append(os.Environ(), "TETHER_TERMINAL_SHIM_FIXTURE=1")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -125,6 +153,10 @@ func TestTerminalReattachAndResize(t *testing.T) {
 		t.Fatalf("reattached to pid %d, want %d", reattached.PID, hello.PID)
 	}
 	readUntil(reader, "replayed")
+	send(second, TerminalFrame{Terminal: "input", Data: []byte("foreground\n")})
+	readUntil(reader, "foreground-ready")
+	send(second, TerminalFrame{Terminal: "interrupt"})
+	readUntil(reader, "interrupted")
 	send(second, TerminalFrame{Terminal: "input", Data: []byte("quit\n")})
 	select {
 	case err := <-done:
