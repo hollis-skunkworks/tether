@@ -25,6 +25,14 @@ type TerminalFrame struct {
 	Cols     uint16 `json:"cols,omitempty"`
 }
 
+// TerminalResult acknowledges a control. BytesWritten can be nonzero with
+// an error; an input whose outcome is uncertain must not be retried blindly.
+type TerminalResult struct {
+	Terminal     string `json:"terminal"`
+	BytesWritten int    `json:"bytes_written,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
 func privateTerminalPaths(socket, journal string) error {
 	dir := filepath.Dir(socket)
 	if !filepath.IsAbs(socket) || !filepath.IsAbs(journal) || filepath.Dir(journal) != dir || socket == journal {
@@ -112,28 +120,50 @@ func (s *server) terminalControl(client net.Conn, line []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.client != client || s.stopping {
+	if s.client != client {
 		return
 	}
+	result := TerminalResult{Terminal: "result"}
+	var err error
+	switch {
+	case s.stopping:
+		err = errors.New("terminal is stopping")
+	default:
+		result.BytesWritten, err = s.applyTerminalControl(frame)
+	}
+	if s.controlOnly {
+		if err != nil {
+			result.Error = err.Error()
+		}
+		_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = json.NewEncoder(client).Encode(result)
+	}
+}
+
+func (s *server) applyTerminalControl(frame TerminalFrame) (int, error) {
 	switch frame.Terminal {
 	case "input":
 		_ = s.terminal.SetWriteDeadline(time.Now().Add(time.Second))
-		_, _ = s.terminal.Write(frame.Data)
+		return s.terminal.Write(frame.Data)
 	case "resize":
-		if frame.Rows != 0 && frame.Cols != 0 {
-			_ = pty.Setsize(s.terminal, &pty.Winsize{Rows: frame.Rows, Cols: frame.Cols})
+		if frame.Rows == 0 || frame.Cols == 0 {
+			return 0, errors.New("rows and cols must be positive")
 		}
+		return 0, pty.Setsize(s.terminal, &pty.Winsize{Rows: frame.Rows, Cols: frame.Cols})
 	case "interrupt":
-		_ = s.cmd.Process.Signal(syscall.SIGINT)
+		return 0, s.cmd.Process.Signal(syscall.SIGINT)
 	case "stop":
 		s.stopping = true
-		_ = s.cmd.Process.Signal(syscall.SIGHUP)
+		err := s.cmd.Process.Signal(syscall.SIGHUP)
 		go func() {
 			// A program can ignore the hangup. Bound stop without using an
 			// unpinned process-group identifier after cmd.Wait returns.
 			time.Sleep(2 * time.Second)
 			_ = s.cmd.Process.Kill()
 		}()
+		return 0, err
+	default:
+		return 0, errors.New("unknown terminal control")
 	}
 }
 

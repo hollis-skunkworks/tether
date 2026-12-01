@@ -41,11 +41,12 @@ import (
 
 // Control is a shim protocol line.
 type Control struct {
-	Shim   string `json:"shim"`
-	Offset int64  `json:"offset,omitempty"`
-	PID    int    `json:"pid,omitempty"`
-	Base   int64  `json:"base,omitempty"`
-	Code   int    `json:"code,omitempty"`
+	Shim        string `json:"shim"`
+	Offset      int64  `json:"offset,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	Base        int64  `json:"base,omitempty"`
+	Code        int    `json:"code,omitempty"`
+	ControlOnly bool   `json:"control_only,omitempty"`
 }
 
 // IsControl reports whether a line is a shim protocol line.
@@ -98,12 +99,13 @@ type server struct {
 	drained             chan struct{}
 	stopping            bool
 
-	mu      sync.Mutex
-	journal *os.File
-	base    int64 // offset of the journal file's first byte
-	end     int64 // offset after the last byte written
-	acked   int64
-	client  net.Conn
+	mu          sync.Mutex
+	journal     *os.File
+	base        int64 // offset of the journal file's first byte
+	end         int64 // offset after the last byte written
+	acked       int64
+	client      net.Conn
+	controlOnly bool
 }
 
 func start(socket, journal, logPath string, args []string, logMax int64, logBackups int, terminal bool) (_ *server, err error) {
@@ -200,7 +202,7 @@ func (s *server) publish(line []byte) error {
 	} else if s.terminal != nil {
 		return err
 	}
-	if s.client != nil {
+	if s.client != nil && !s.controlOnly {
 		if s.terminal != nil {
 			_ = s.client.SetWriteDeadline(time.Now().Add(time.Second))
 		}
@@ -283,7 +285,8 @@ func (s *server) serve(c net.Conn) {
 		return
 	}
 	s.mu.Lock()
-	if s.terminal != nil && !s.terminalOffset(max(hello.Offset, s.base)) {
+	controlOnly := s.terminal != nil && hello.ControlOnly
+	if s.terminal != nil && !controlOnly && !s.terminalOffset(max(hello.Offset, s.base)) {
 		s.mu.Unlock()
 		_ = c.Close()
 		return
@@ -297,7 +300,7 @@ func (s *server) serve(c net.Conn) {
 	from := max(hello.Offset, s.base)
 	b, _ := json.Marshal(Control{Shim: "hello", PID: s.cmd.Process.Pid, Base: s.base})
 	_, werr := c.Write(append(b, '\n'))
-	if werr == nil && from < s.end {
+	if werr == nil && !controlOnly && from < s.end {
 		_, werr = io.Copy(c, io.NewSectionReader(s.journal, from-s.base, s.end-from))
 	}
 	if werr != nil {
@@ -305,7 +308,7 @@ func (s *server) serve(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	s.client = c
+	s.client, s.controlOnly = c, controlOnly
 	s.mu.Unlock()
 
 	for {

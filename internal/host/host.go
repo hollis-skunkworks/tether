@@ -296,6 +296,7 @@ type SeatView struct {
 	MaxSessions int             `json:"max_sessions"`
 	Runtime     string          `json:"runtime"`
 	Adapter     string          `json:"adapter"`
+	Transport   string          `json:"transport,omitempty"`
 	Model       string          `json:"model,omitempty"`
 	Effort      string          `json:"effort,omitempty"`
 	Version     string          `json:"version,omitempty"`
@@ -328,6 +329,9 @@ func (h *Host) Seats() ([]SeatView, error) {
 		v := SeatView{Seat: st.Seat, Name: st.Name, DisplayName: h.seatName(st.Seat), Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
 			Runtime: st.Runtime, Adapter: st.ACP.Adapter, Model: st.Model, Effort: st.Effort, Version: st.Version,
 			Lock: st.LockJSON, Error: st.Err, Dir: st.Dir, Sessions: []Status{}}
+		if st.Terminal != nil {
+			v.Adapter, v.Transport = st.Terminal.Adapter, "terminal"
+		}
 		if mcp, err := st.MCPServers(); err == nil {
 			for _, m := range mcp {
 				v.MCPServers = append(v.MCPServers, m.Name)
@@ -363,6 +367,9 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 	}
 	if seat.Err != "" {
 		return Status{}, fmt.Errorf("seat %s: %s", seatID, seat.Err)
+	}
+	if seat.Terminal != nil {
+		return Status{}, fmt.Errorf("%w: seat %s uses the terminal API", ErrConflict, seatID)
 	}
 	h.mu.Lock()
 	live := 0
@@ -675,4 +682,17 @@ func newID(seat string) string {
 	var b [3]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s.%s%x", seat, strconv.FormatInt(time.Now().UnixMilli(), 36), b)
+}
+
+// MaintenanceHeld reports whether an ACP session for seat is held. Terminal
+// launch uses this when a rendered seat changes transports during maintenance.
+func (h *Host) MaintenanceHeld(seat string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, s := range h.sessions {
+		if rec := s.record(); rec.Seat == seat && !rec.Archived && rec.MaintenanceHold {
+			return true
+		}
+	}
+	return false
 }

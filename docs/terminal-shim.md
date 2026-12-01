@@ -1,9 +1,37 @@
 # Local terminal shim
 
-The terminal mode provides a local PTY with a private Unix control socket.
-It is a process primitive for a future terminal session backend. ACP sessions
-continue to use the shim's ACP mode. Terminal mode currently has no app HTTP
-or MCP route and does not implement native Codex or AGY turn recovery.
+Tether hosts terminal sessions from rendered boot descriptions. Set
+`tether.agents_outlive_host: true` and supply a terminal argv array under
+`tether.adapters`. The boot directory's `launch.json` selects it with
+`"terminal": {"adapter": "my-terminal"}` in place of the `acp` block.
+Terminal sessions remain independent of the ACP chat conversation.
+
+All HTTP routes below require the existing `tether.session` scope. Tether
+keeps terminal records and journals under the `term` subdirectory of its shim
+directory. Set a short `tether.shim_dir` when the resulting socket path would
+exceed 103 bytes. Keep the directory and socket permissions private.
+
+| Method and path | Behavior |
+|---|---|
+| `POST /terminal/seats/{seat}/sessions` | Open from the rendered boot directory. An active continuity seat returns its existing ID and PID. |
+| `GET /terminal/sessions/{id}` | Read state, live PID and maintenance status. |
+| `GET /terminal/sessions/{id}/events?offset=0` | Read up to 64 terminal output frames and advance to the returned `next_offset`. Each frame's data is base64. |
+| `POST /terminal/sessions/{id}/input` | Write the base64 `data` (up to 32 KiB decoded). The response reports the byte count. |
+| `POST /terminal/sessions/{id}/resize` | Set positive `rows` and `cols`. |
+| `POST /terminal/sessions/{id}/interrupt` | Signal the terminal child with SIGINT. |
+| `POST /terminal/sessions/{id}/stop` | Request stop with kill fallback. Poll status to confirm exit. |
+| `PUT /terminal/sessions/{id}/maintenance` | Persist `{"hold":true}` or `{"hold":false}`. A hold blocks input, resize, interrupt, and opens for the same seat. Status, replay and stop remain available. |
+
+A new open after stop launches a new process with a new session ID. The old
+ID remains available for replay. A running shim survives a host restart and
+returns the same PID when inspected. Terminal journal limits and scope apply
+regardless of whether a controller is currently present. A control whose
+outcome is unknown must be checked before sending more input.
+
+Native Codex/AGY workers and MCP recovery use a separate protocol and remain
+follow-up work.
+
+## Direct shim protocol
 
 Create a private directory on a local filesystem and run the shim with the
 rendered executable and its arguments. The executable inherits the shim's
