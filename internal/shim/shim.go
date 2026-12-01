@@ -28,7 +28,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/hollis-skunkworks/tether/internal/rolling"
 	"io"
 	"net"
 	"os"
@@ -36,6 +35,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/hollis-skunkworks/tether/internal/rolling"
 )
 
 // Control is a shim protocol line.
@@ -68,6 +69,7 @@ func Main(args []string) int {
 	fs := flag.NewFlagSet("shim", flag.ContinueOnError)
 	socket := fs.String("socket", "", "unix socket to listen on")
 	journal := fs.String("journal", "", "journal file of the agent's output")
+	terminal := fs.Bool("terminal", false, "run the child on a PTY and use terminal control frames")
 	logPath := fs.String("log", "", "file for the agent's stderr")
 	logMax := fs.Int64("log-max-bytes", rolling.DefaultMaxBytes, "stderr log size cap; negative disables")
 	logBackups := fs.Int("log-backups", rolling.DefaultBackups, "stderr log backups")
@@ -76,10 +78,10 @@ func Main(args []string) int {
 	}
 	cmdArgs := fs.Args()
 	if *socket == "" || *journal == "" || len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: seat-host shim -socket S -journal J [-log L] -- command args...")
+		fmt.Fprintln(os.Stderr, "usage: tether shim -socket S -journal J [-log L | -terminal] -- command args...")
 		return 2
 	}
-	s, err := start(*socket, *journal, *logPath, cmdArgs, *logMax, *logBackups)
+	s, err := start(*socket, *journal, *logPath, cmdArgs, *logMax, *logBackups, *terminal)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "shim:", err)
 		return 1
@@ -92,6 +94,9 @@ type server struct {
 	cmd                 *exec.Cmd
 	stdin               io.WriteCloser
 	ln                  net.Listener
+	terminal            *os.File
+	drained             chan struct{}
+	stopping            bool
 
 	mu      sync.Mutex
 	journal *os.File
@@ -101,19 +106,49 @@ type server struct {
 	client  net.Conn
 }
 
-func start(socket, journal, logPath string, args []string, logMax int64, logBackups int) (*server, error) {
-	_ = os.Remove(socket)
+func start(socket, journal, logPath string, args []string, logMax int64, logBackups int, terminal bool) (_ *server, err error) {
+	flags := os.O_CREATE | os.O_TRUNC | os.O_RDWR
+	if terminal {
+		if err := privateTerminalPaths(socket, journal); err != nil {
+			return nil, err
+		}
+		flags = os.O_CREATE | os.O_EXCL | os.O_RDWR
+	} else {
+		_ = os.Remove(socket)
+	}
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		return nil, err
 	}
-	jf, err := os.OpenFile(journal, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	defer func() {
+		if err != nil {
+			_ = ln.Close()
+		}
+	}()
+	jf, err := os.OpenFile(journal, flags, 0o600)
 	if err != nil {
-		_ = ln.Close()
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			_ = jf.Close()
+			_ = os.Remove(journal)
+		}
+	}()
+
 	cmd := exec.Command(args[0], args[1:]...)
-	cmd.WaitDelay = 2 * time.Second // bound stderr draining after the agent exits
+	cmd.WaitDelay = 2 * time.Second
+	s := &server{socket: socket, journalPath: journal, cmd: cmd, ln: ln, journal: jf}
+	if terminal {
+		master, err := startTerminal(cmd)
+		if err != nil {
+			return nil, err
+		}
+		s.terminal, s.stdin = master, master
+		s.drained = make(chan struct{})
+		go s.pumpTerminal()
+		return s, nil
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if logPath != "" {
 		cmd.Stderr = &rolling.Writer{Path: logPath, MaxBytes: logMax, Backups: logBackups}
@@ -124,14 +159,15 @@ func start(socket, journal, logPath string, args []string, logMax int64, logBack
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		_ = ln.Close()
-		_ = jf.Close()
+		_ = stdout.Close()
+		_ = stdin.Close()
 		return nil, err
 	}
-	s := &server{socket: socket, journalPath: journal, cmd: cmd, stdin: stdin, ln: ln, journal: jf}
+	s.stdin = stdin
 	go s.pump(stdout)
 	return s, nil
 }
@@ -145,22 +181,35 @@ func (s *server) pump(r io.Reader) {
 			if line[len(line)-1] != '\n' {
 				line = append(line, '\n')
 			}
-			s.mu.Lock()
-			if _, werr := s.journal.Write(line); werr == nil {
-				s.end += int64(len(line))
-			}
-			if s.client != nil {
-				if _, werr := s.client.Write(line); werr != nil {
-					_ = s.client.Close()
-					s.client = nil
-				}
-			}
-			s.mu.Unlock()
+			_ = s.publish(line)
 		}
 		if err != nil {
 			return
 		}
 	}
+}
+
+func (s *server) publish(line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminal != nil && s.end-s.base+int64(len(line)) > 64<<20 {
+		return errors.New("terminal journal reached its 64 MiB capacity")
+	}
+	if _, err := s.journal.Write(line); err == nil {
+		s.end += int64(len(line))
+	} else if s.terminal != nil {
+		return err
+	}
+	if s.client != nil {
+		if s.terminal != nil {
+			_ = s.client.SetWriteDeadline(time.Now().Add(time.Second))
+		}
+		if _, err := s.client.Write(line); err != nil {
+			_ = s.client.Close()
+			s.client = nil
+		}
+	}
+	return nil
 }
 
 func (s *server) run() int {
@@ -178,17 +227,33 @@ func (s *server) run() int {
 	}()
 	go s.accept()
 	code := <-exited
+	_ = s.ln.Close()
+	if s.terminal != nil {
+		select {
+		case <-s.drained:
+		case <-time.After(time.Second):
+			_ = s.terminal.Close()
+			<-s.drained
+		}
+		_ = s.terminal.Close()
+	}
 	s.mu.Lock()
 	if s.client != nil {
+		if s.terminal != nil {
+			_ = s.client.SetWriteDeadline(time.Now().Add(time.Second))
+		}
 		b, _ := json.Marshal(Control{Shim: "exited", Code: code})
 		_, _ = s.client.Write(append(b, '\n'))
 		_ = s.client.Close()
+		s.client = nil
 	}
 	s.mu.Unlock()
 	_ = s.ln.Close()
 	_ = os.Remove(s.socket)
 	_ = s.journal.Close()
-	_ = os.Remove(s.journalPath)
+	if s.terminal == nil {
+		_ = os.Remove(s.journalPath)
+	}
 	return 0
 }
 
@@ -205,15 +270,29 @@ func (s *server) accept() {
 // serve is one host connection: hello, replay, then live lines both ways.
 func (s *server) serve(c net.Conn) {
 	br := bufio.NewReaderSize(c, 1<<16)
-	first, err := br.ReadBytes('\n')
+	if s.terminal != nil {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	}
+	first, err := s.readFrame(br)
+	if s.terminal != nil {
+		_ = c.SetReadDeadline(time.Time{})
+	}
 	hello, ok := IsControl(first)
 	if err != nil || !ok || hello.Shim != "hello" {
 		_ = c.Close()
 		return
 	}
 	s.mu.Lock()
+	if s.terminal != nil && !s.terminalOffset(max(hello.Offset, s.base)) {
+		s.mu.Unlock()
+		_ = c.Close()
+		return
+	}
 	if s.client != nil {
 		_ = s.client.Close() // a newer host replaces the old one
+	}
+	if s.terminal != nil {
+		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	}
 	from := max(hello.Offset, s.base)
 	b, _ := json.Marshal(Control{Shim: "hello", PID: s.cmd.Process.Pid, Base: s.base})
@@ -230,12 +309,14 @@ func (s *server) serve(c net.Conn) {
 	s.mu.Unlock()
 
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
+		line, err := s.readFrame(br)
+		if (err == nil || s.terminal == nil) && len(bytes.TrimSpace(line)) > 0 {
 			if ctl, ok := IsControl(line); ok {
 				if ctl.Shim == "ack" {
-					s.ack(ctl.Offset)
+					s.ack(c, ctl.Offset)
 				}
+			} else if s.terminal != nil {
+				s.terminalControl(c, line)
 			} else {
 				if line[len(line)-1] != '\n' {
 					line = append(line, '\n')
@@ -256,9 +337,12 @@ func (s *server) serve(c net.Conn) {
 }
 
 // ack drops acknowledged output from the journal once enough has built up.
-func (s *server) ack(offset int64) {
+func (s *server) ack(client net.Conn, offset int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.terminal != nil && (s.client != client || !s.terminalOffset(offset)) {
+		return
+	}
 	if offset > s.end {
 		offset = s.end
 	}
