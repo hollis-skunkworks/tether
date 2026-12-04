@@ -1,0 +1,1 @@
+- Allow external MCP principals to receive an operator-defined tool profile as their grant (CW-20261204-0016).
