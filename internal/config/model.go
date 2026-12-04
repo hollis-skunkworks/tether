@@ -89,6 +89,9 @@ type IdentityConfig struct {
 var IdentityPoints = []string{"local_api", "mcp_gateway", "teams"}
 
 type PrincipalMCPGrant struct {
+	// Profile grants only the origins and tools in this operator-owned profile.
+	// Mutually exclusive with servers so older daemons grant zero upstreams.
+	Profile string   `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Servers []string `yaml:"servers" json:"servers"`
 	// Agent optionally binds this principal to one catalog agent. The binding
 	// carries exactly one thing: when that agent has machine_authority and

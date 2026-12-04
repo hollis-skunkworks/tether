@@ -1,9 +1,12 @@
 package mcptransport
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
+	"github.com/hollis-labs/tether/internal/config"
+	"github.com/hollis-labs/tether/internal/identity"
 	"github.com/hollis-labs/tether/internal/mcpgateway"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -58,5 +61,43 @@ func TestViewOptions_LaunchProfileIsImmutableAuthorityFloor(t *testing.T) {
 	}
 	if _, err := ViewOptions(caller, cfg, []mcpgateway.Selector{{Value: "missing", Source: "request"}}, nil); err == nil {
 		t.Fatal("unknown requested profile accepted")
+	}
+}
+
+func TestPrincipalProfileLimitsExternalSeat(t *testing.T) {
+	const id = "msg://service/example/test"
+	cat := &config.Catalog{MCPServerEnabled: map[string]bool{"ledger": true}}
+	cat.Global.Identity.MCPGrants = map[string]config.PrincipalMCPGrant{id: {Profile: "records"}}
+	cat.Global.MCP.Profiles = map[string]mcpgateway.Profile{
+		"records": {Servers: []string{"ledger"}, Tools: mcpgateway.ToolRules{Allow: []string{"record_get"}}},
+		"other":   {},
+	}
+	resolver := CallerResolver{Catalog: func(context.Context) (*config.Catalog, error) { return cat, nil }}
+	ctx := identity.WithPrincipal(t.Context(), identity.Principal{Verified: true, Kind: "service", ID: id})
+	caller, err := resolver.Resolve(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"flat", "search"} {
+		opts, err := ViewOptions(caller, cat.Global.MCP, []mcpgateway.Selector{{Value: "other", Source: "request"}}, []mcpgateway.Selector{{Value: mode, Source: "request"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := mcpgateway.Policy{Selection: opts.Profile, Floors: opts.AuthorityProfiles}
+		for _, tc := range []struct {
+			origin, name string
+			allowed      bool
+		}{{"ledger", "record_get", true}, {"ledger", "dispatch", false}, {"other", "record_get", false}} {
+			allowed := policy.Exclusion(mcpgateway.Entry{Origin: tc.origin, Tool: &mcpsdk.Tool{Name: tc.name}}) == ""
+			if allowed != tc.allowed {
+				t.Errorf("%s: %s/%s allowed=%v", mode, tc.origin, tc.name, allowed)
+			}
+		}
+	}
+	for _, grant := range []config.PrincipalMCPGrant{{Profile: "missing"}, {Profile: "other"}, {Profile: "records", Servers: []string{"ledger"}}} {
+		cat.Global.Identity.MCPGrants[id] = grant
+		if _, err := resolver.Resolve(ctx); err == nil {
+			t.Errorf("invalid principal grant accepted: %+v", grant)
+		}
 	}
 }
