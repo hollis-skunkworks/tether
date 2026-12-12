@@ -29,7 +29,7 @@ concurrency:
 jobs:
   check:
     name: fmt / vet / lint / test-race / vuln
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     # Allow the 25-minute per-package test budget plus tool setup, compilation
     # and remaining quality checks; the job must not cancel before tests report.
     timeout-minutes: 55
@@ -101,7 +101,7 @@ jobs:
 
   test-race-store:
     name: test-race (store)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build]
     timeout-minutes: 25
     env:
       GOPRIVATE: "github.com/hollis-labs/*"
