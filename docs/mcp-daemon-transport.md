@@ -124,6 +124,25 @@ identity:
       servers: [loom]
 ```
 
+For a credential that needs selected tools from an upstream, set `profile`
+alone in its grant. The named `mcp.profiles` entry must specify its origins
+and an explicit tool allowlist. Admission applies that profile even if the
+client selects a different profile or discovery mode. Older daemons see
+an empty origin grant with this configuration.
+
+```yaml
+identity:
+  mcp_grants:
+    "msg://service/example/dev":
+      profile: record-reader
+mcp:
+  profiles:
+    record-reader:
+      servers: [torque]
+      tools:
+        allow: [torque_task_get]
+```
+
 A grant may also name one catalog agent:
 
 ```yaml

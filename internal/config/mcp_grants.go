@@ -15,6 +15,16 @@ var ErrInvalidMCPGrant = errors.New("invalid MCP grant")
 // principalID from identity middleware, never a request selector.
 func (c *Catalog) PrincipalMCPServers(principalID string) ([]string, error) {
 	grant := c.Global.Identity.MCPGrants[principalID]
+	if grant.Profile != "" {
+		profile, ok := c.Global.MCP.Profiles[grant.Profile]
+		if !ok || grant.Servers != nil || len(profile.Servers) == 0 || profile.Tools.Allow == nil {
+			return nil, fmt.Errorf("%w: principal %q requires a known profile with explicit origins and allowed tools, and no servers grant", ErrInvalidMCPGrant, principalID)
+		}
+		if err := profile.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: principal %q: %w", ErrInvalidMCPGrant, principalID, err)
+		}
+		grant.Servers = profile.Servers
+	}
 	if err := c.ValidateMCPGrant(fmt.Sprintf("identity principal %q mcp_grants.servers", principalID), grant.Servers); err != nil {
 		return nil, err
 	}
@@ -118,7 +128,8 @@ func (c *Catalog) ExpandMCPGrant(ids []string, exclude func(string) bool) []stri
 func (c *Catalog) ValidateMCPGrants() error {
 	var issues []error
 	for id, grant := range c.Global.Identity.MCPGrants {
-		issues = append(issues, c.ValidateMCPGrant(fmt.Sprintf("identity principal %q mcp_grants.servers", id), grant.Servers))
+		_, err := c.PrincipalMCPServers(id)
+		issues = append(issues, err)
 		if _, ok := c.Agents[grant.Agent]; grant.Agent != "" && !ok {
 			issues = append(issues, fmt.Errorf("%w: identity principal %q mcp_grants.agent names %q: unknown agent", ErrInvalidMCPGrant, id, grant.Agent))
 		}

@@ -121,6 +121,11 @@ func (r CallerResolver) Resolve(ctx context.Context) (result Caller, resolveErr 
 		if err != nil {
 			return Caller{}, err
 		}
+		if name := cat.Global.Identity.MCPGrants[p.ID].Profile; name != "" {
+			profile := cat.Global.MCP.Profiles[name]
+			policy.Profile = &name
+			policy.LaunchProfile = &profile
+		}
 		machineAgent = cat.PrincipalGrantAgent(p.ID)
 	default:
 		return Caller{}, identity.ErrInvalidToken
