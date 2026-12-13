@@ -29,7 +29,9 @@ var Version = "dev"
 
 // Config is the host's configuration.
 type Config struct {
-	Owner string
+	CodexPath      string // optional installed CLI for codex-acp
+	SurfaceKeyFile string
+	Owner          string
 	// BootRoot holds one rendered boot dir per seat.
 	BootRoot string
 	// Root is the host's data root: data/, telemetry/ and logs/ below it.
@@ -72,8 +74,10 @@ type Config struct {
 
 // Host owns the sessions.
 type Host struct {
-	namesMu sync.Mutex
-	names   map[string]string // the owner's names for seats (names.go)
+	installMu  sync.RWMutex // serialize workspace edits with session creation and explicit lifecycle operations
+	surfaceKey *surfaceKey
+	namesMu    sync.Mutex
+	names      map[string]string // the owner's names for seats (names.go)
 
 	cfg     Config
 	log     *slog.Logger
@@ -125,7 +129,7 @@ func New(cfg Config) (*Host, error) {
 			return nil, err
 		}
 	}
-	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	h := &Host{surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())
@@ -361,6 +365,8 @@ var ErrLimit = errors.New("seat is at its session limit")
 
 // OpenSession returns the continuity seat's session or creates a new one.
 func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	seat, ok := h.seat(seatID)
 	if !ok {
 		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
@@ -392,7 +398,7 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 		return Status{}, ErrLimit
 	}
 	now := time.Now().UTC()
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now,
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume,
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()
@@ -411,6 +417,8 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 
 // Start starts a session's agent and waits for it.
 func (h *Host) Start(id string) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
@@ -428,6 +436,8 @@ func (h *Host) Start(id string) (Status, error) {
 
 // Stop stops a session's agent; the session stays resumable.
 func (h *Host) Stop(id string) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
@@ -445,6 +455,8 @@ func (h *Host) Stop(id string) (Status, error) {
 
 // Restart stops then resumes a session's agent.
 func (h *Host) Restart(id string) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
@@ -495,6 +507,8 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 
 // Archive stops a session and hides it.
 func (h *Host) Archive(id string) error {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	s := h.session(id)
 	if s == nil {
 		return chat.ErrNotFound
@@ -549,6 +563,8 @@ var ErrConflict = errors.New("conflict")
 // Restore brings an archived session back. A continuity seat has one live session, and a
 // concurrent seat at most its limit.
 func (h *Host) Restore(id string) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound

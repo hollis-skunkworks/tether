@@ -1,0 +1,13 @@
+app: tether-desk
+title: Tether
+addr: 127.0.0.1:8791
+auth: identity
+home: chat
+modules:
+  core: none
+  reason: Dedicated agent chat and session management desk
+  sources:
+    - module: github.com/hollis-labs/manifold-modules
+      web_prefix: "@manifold/modules/"
+      catalog: collection.json
+  add: [chat]

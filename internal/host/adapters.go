@@ -23,6 +23,7 @@ type adapterProfile struct {
 }
 
 var adapterProfiles = map[string]adapterProfile{
+	"agy":    {Provider: "agy-acp", ModelOption: "model", EffortOption: "thought_level", AskMode: "default"},
 	"claude": {Provider: "claude-agent-acp", EffortOption: "effort", AskMode: "default", ClaudeMeta: true, Steering: true},
 	// codex-acp (agentclientprotocol/codex-acp): modes read-only, workspace-write, agent,
 	// agent-full-access; options model, reasoning_effort. NO_BROWSER keeps it from offering a

@@ -109,7 +109,7 @@ func (s *session) openAgentTurn(c *acp.Conn, task, cause string) *turn {
 		return nil
 	}
 	seat := s.seat
-	t := newTurn(s, c, s.rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
+	t := newTurn(s, c, s.rec.NativeRef, "run_agent_"+newToken()[:16], profileFor(seat.ACP.Adapter).Provider, seat.Model)
 	t.agentTask, t.agentStarted = task, true
 	t.prevCost = s.lastCost
 	s.cur = t

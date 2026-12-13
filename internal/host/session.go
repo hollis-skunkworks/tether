@@ -42,6 +42,7 @@ type Record struct {
 	Title                  string    `json:"title,omitempty"`
 	CreatedAt              time.Time `json:"created_at"`
 	NativeRef              string    `json:"native_ref,omitempty"` // the ACP sessionId
+	PreviousNative         string    `json:"previous_native,omitempty"`
 	ConversationID         string    `json:"conversation_id,omitempty"`
 	Archived               bool      `json:"archived,omitempty"`
 	// Continue: the next fresh ACP session starts from the seat's continuity
@@ -96,19 +97,20 @@ type session struct {
 	maintenanceBusy atomic.Bool
 	startMu         sync.Mutex // serializes start/stop
 
-	mu        sync.Mutex
-	rec       Record
-	conn      *acp.Conn
-	seat      seats.Seat
-	starting  bool
-	stopping  bool
-	crashed   bool
-	startedAt time.Time
-	lastEvent time.Time
-	lastErr   string
-	cur       *turn
-	agentInfo json.RawMessage
-	replaced  chan string
+	mu              sync.Mutex
+	rec             Record
+	conn            *acp.Conn
+	seat            seats.Seat
+	starting        bool
+	stopping        bool
+	crashed         bool
+	startedAt       time.Time
+	lastEvent       time.Time
+	lastErr         string
+	cur             *turn
+	agentInfo       json.RawMessage
+	replaced        chan string
+	replacedPending string // deferred until the triggering turn ends
 
 	crashes []time.Time // recent unexpected exits, for the restart backoff
 
@@ -255,7 +257,8 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 // ensureRunning starts the agent and its ACP session if they are not running.
 func (s *session) ensureRunning() error { return s.ensureRunningMode(false) }
 
-func (s *session) ensureRunningMode(operator bool) error {
+func (s *session) ensureRunningMode(operator bool) error { return s.ensureRunningFor(operator, false) }
+func (s *session) ensureRunningFor(operator, forTurn bool) error {
 	done, err := s.beginLifecycle(operator)
 	if err != nil {
 		return err
@@ -284,7 +287,7 @@ func (s *session) ensureRunningMode(operator bool) error {
 	rec := s.recordLocked()
 	s.mu.Unlock()
 
-	err = s.start(rec)
+	err = s.start(rec, forTurn)
 	s.mu.Lock()
 	s.starting = false
 	if err != nil {
@@ -297,7 +300,7 @@ func (s *session) ensureRunningMode(operator bool) error {
 	return err
 }
 
-func (s *session) start(rec Record) error {
+func (s *session) start(rec Record, forTurn bool) error {
 	seat, ok := s.h.seat(rec.Seat)
 	if !ok {
 		return fmt.Errorf("seat %s not found under %s", rec.Seat, s.h.cfg.BootRoot)
@@ -315,6 +318,9 @@ func (s *session) start(rec Record) error {
 	}
 	prof := profileFor(seat.ACP.Adapter)
 	env = withProfileEnv(env, prof)
+	if seat.ACP.Adapter == "codex" && s.h.cfg.CodexPath != "" {
+		env = withDefaultEnv(env, "CODEX_PATH", s.h.cfg.CodexPath)
+	}
 	if s.h.cfg.SurfaceMCP != "" {
 		env = withDefaultEnv(env, "MCP_TOOL_TIMEOUT", SurfaceToolTimeout)
 	}
@@ -399,12 +405,27 @@ func (s *session) start(rec Record) error {
 		} `json:"modes"`
 	}
 	resumed, replaced, cont := false, false, rec.Continue
+	if was, now := agentName(rec.AgentInfo), agentName(init.AgentInfo); rec.NativeRef != "" && was != "" && now != "" && was != now {
+		// Only the operator can authorize loss of native context.
+		return fail(errors.New("runtime changed. Stop and select a fresh session with a handoff before switching runtimes"))
+	}
 	if rec.NativeRef != "" {
 		rp := map[string]any{"sessionId": rec.NativeRef}
 		for k, v := range params {
 			rp[k] = v
 		}
-		if _, err := c.Call(ctx, "session/resume", rp, &sess); err != nil {
+		_, resumeErr := c.Call(ctx, "session/resume", rp, &sess)
+		// A just-closed Codex client can briefly retain the native session lock.
+		// Only retry an explicit lock refusal, never a prompt or ambiguous error.
+		for attempt := 0; attempt < 3 && resumeErr != nil && seat.ACP.Adapter == "codex" && strings.Contains(resumeErr.Error(), "session is in use by another Codex client"); attempt++ {
+			select {
+			case <-ctx.Done():
+				return fail(ctx.Err())
+			case <-time.After(time.Duration(1<<attempt) * time.Second):
+			}
+			_, resumeErr = c.Call(ctx, "session/resume", rp, &sess)
+		}
+		if err := resumeErr; err != nil {
 			if rec.StrictResume {
 				return fail(fmt.Errorf("strict resume: %w", err))
 			}
@@ -424,6 +445,9 @@ func (s *session) start(rec Record) error {
 	}
 	if seat.Model != "" && prof.ModelOption != "" {
 		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.ModelOption, "value": seat.Model}, nil); err != nil {
+			if seat.RequireMode {
+				return fail(errors.New("selected model unavailable on this machine"))
+			}
 			s.h.log.Warn("set model failed", "session", rec.ID, "err", err)
 		}
 	}
@@ -438,6 +462,9 @@ func (s *session) start(rec Record) error {
 	}
 	if pm != "" && (sess.Modes == nil || sess.Modes.Current != pm) {
 		if _, err := c.Call(ctx, "session/set_mode", map[string]any{"sessionId": sess.SessionID, "modeId": pm}, nil); err != nil {
+			if seat.RequireMode {
+				return fail(errors.New("required runtime permission mode unavailable"))
+			}
 			s.h.log.Warn("set mode failed", "session", rec.ID, "err", err)
 		}
 	}
@@ -451,6 +478,9 @@ func (s *session) start(rec Record) error {
 	}
 	s.conn, s.seat, s.agentInfo = c, seat, init.AgentInfo
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
+	if replaced {
+		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
+	}
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	s.rec.Steering = init.Meta.Steering.Supported
@@ -465,9 +495,11 @@ func (s *session) start(rec Record) error {
 	}
 	s.h.log.Info("session running", "session", rec.ID, "acp_session", sess.SessionID, "resumed", resumed, "pid", c.PID())
 	if replaced && conv != "" {
-		select {
-		case s.replaced <- conv:
-		default:
+		s.mu.Lock()
+		s.replacedPending = conv
+		s.mu.Unlock()
+		if !forTurn {
+			s.flushReplaced()
 		}
 	}
 	return nil
@@ -573,7 +605,13 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		return nil, err
 	}
 	defer done()
-	if err := s.ensureRunning(); err != nil {
+	started := false
+	defer func() {
+		if !started {
+			s.flushReplaced()
+		}
+	}()
+	if err := s.ensureRunningFor(false, true); err != nil {
 		return nil, err
 	}
 	if err := s.settleStopped(); err != nil {
@@ -657,6 +695,7 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		}
 		s.turnDone(t, c, seat)
 	}()
+	started = true
 	return t, nil
 }
 
@@ -701,6 +740,7 @@ func (s *session) settleStopped() error {
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
+	defer s.flushReplaced()
 	s.mu.Lock()
 	if s.cur == t {
 		s.cur = nil
@@ -794,4 +834,30 @@ func promptBlocks(seat seats.Seat, tn chat.Turn, cont bool) []any {
 		blocks = append(blocks, map[string]any{"type": "text", "text": "<app-context>" + string(tn.Context) + "</app-context>"})
 	}
 	return append(blocks, map[string]any{"type": "text", "text": tn.Text})
+}
+
+// flushReplaced announces a pending native-session replacement to the chat service.
+func (s *session) flushReplaced() {
+	s.mu.Lock()
+	conv := s.replacedPending
+	s.replacedPending = ""
+	s.mu.Unlock()
+	if conv == "" {
+		return
+	}
+	select {
+	case s.replaced <- conv:
+	default:
+	}
+}
+
+// agentName is the name an agent gave itself at initialize, or "".
+func agentName(info json.RawMessage) string {
+	var v struct {
+		Name string `json:"name"`
+	}
+	if len(info) == 0 || json.Unmarshal(info, &v) != nil {
+		return ""
+	}
+	return v.Name
 }
