@@ -1,0 +1,11 @@
+@import "tailwindcss" source(none);
+@import "./components/surface.css";
+@source "./components";
+@source "../node_modules/@hollis-labs/surface-page/dist";
+@source "../node_modules/@hollis-labs/surface-chat/dist";
+@source "../chat-source";
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
