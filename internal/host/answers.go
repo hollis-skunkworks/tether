@@ -212,7 +212,8 @@ func (h *Host) fetchCard(ctx context.Context, base, id string) (surfaceCard, err
 	if err != nil {
 		return c, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	h.authorizeSurface(req)
+	resp, err := surfaceClient.Do(req)
 	if err != nil {
 		return c, err
 	}
@@ -232,7 +233,8 @@ func (h *Host) markDelivered(ctx context.Context, base, id string) {
 	if err != nil {
 		return
 	}
-	resp, err := http.DefaultClient.Do(req)
+	h.authorizeSurface(req)
+	resp, err := surfaceClient.Do(req)
 	if err != nil {
 		h.log.Warn("card not marked delivered", "card", id, "err", err)
 		return

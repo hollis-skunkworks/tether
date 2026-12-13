@@ -63,6 +63,8 @@ func run(ctx context.Context) (err error) {
 }
 
 type settings struct {
+	Catalog       string              `json:"install_catalog"`
+	ProxyKey      string              `json:"proxy_key_file"`
 	BootRoot      string              `json:"boot_root"`
 	Root          string              `json:"root"`
 	Owner         string              `json:"owner"`
@@ -114,7 +116,8 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	hcfg := host.Config{
-		BootRoot: cfg.BootRoot, Root: cfg.Root, Owner: cfg.Owner, Adapters: cfg.Adapters,
+		SurfaceKeyFile: cfg.ProxyKey,
+		BootRoot:       cfg.BootRoot, Root: cfg.Root, Owner: cfg.Owner, Adapters: cfg.Adapters,
 		SurfaceMCP: cfg.ProxyURL, SurfaceName: cfg.ProxyName, SelfURL: cfg.PublicURL,
 		MaxConcurrent: cfg.MaxConcurrent, ShimDir: cfg.ShimDir,
 	}
@@ -164,6 +167,17 @@ func serve(ctx context.Context, app *module.App) error {
 	routes := h.SessionHandler(stopChatStreams(ch))
 	scopes := auth.ScopeTable(app)
 	var mounts []httphost.Mount
+	if cfg.Catalog != "" {
+		if auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce" {
+			return errors.New("installation catalog requires enforced authentication")
+		}
+		installed, err := installer(cfg)
+		if err != nil {
+			return err
+		}
+		scopes.Route("*", "/installations", "tether.install")
+		mounts = append(mounts, httphost.Mount{Pattern: "/installations", Handler: installed, Raw: true})
+	}
 	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {

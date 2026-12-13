@@ -20,16 +20,18 @@ const (
 
 // Launch is launch.json (seat-launch/0).
 type Launch struct {
-	Schema      string `json:"schema"`
-	Seat        string `json:"seat"`
-	Name        string `json:"name"`
-	Summary     string `json:"summary"`
-	Version     string `json:"version"`
-	Shape       string `json:"shape"`
-	Kind        string `json:"kind,omitempty"` // lead, specialist, orchestrator, reviewer or worker, as rendered; "" when absent
-	MaxSessions int    `json:"max_sessions"`
-	Runtime     string `json:"runtime"`
-	ACP         struct {
+	RequireResume bool   `json:"require_resume"`
+	RequireMode   bool   `json:"require_mode"`
+	Schema        string `json:"schema"`
+	Seat          string `json:"seat"`
+	Name          string `json:"name"`
+	Summary       string `json:"summary"`
+	Version       string `json:"version"`
+	Shape         string `json:"shape"`
+	Kind          string `json:"kind,omitempty"` // lead, specialist, orchestrator, reviewer or worker, as rendered; "" when absent
+	MaxSessions   int    `json:"max_sessions"`
+	Runtime       string `json:"runtime"`
+	ACP           struct {
 		Adapter  string `json:"adapter"`
 		Protocol int    `json:"protocol"`
 	} `json:"acp"`

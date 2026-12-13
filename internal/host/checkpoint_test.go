@@ -542,3 +542,98 @@ func TestMaintenanceRunningShimSurvivesHostRestart(t *testing.T) {
 		t.Fatalf("held tool call = %v", err)
 	}
 }
+
+func TestTurnThatReplacesTheNativeSessionIsNotCancelled(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	ctx := context.Background()
+	if _, err := h.SetMaintenance(ctx, s.rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Stop(s.rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "never-saved"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetMaintenance(ctx, s.rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	conv := s.record().ConversationID
+	before, err := svc.Conversation(ctx, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := svc.Submit(ctx, conv, chat.Turn{Text: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointIdle(t, svc, s)
+	history, err := svc.History(ctx, conv, chat.HistoryOptions{Runs: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range history.Events {
+		if ev.RunID == r.RunID && strings.Contains(string(ev.Final), "Hi there") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("run %s did not finish with a reply: %+v", r.RunID, history.Events)
+	}
+	if s.record().NativeRef == "never-saved" {
+		t.Fatal("the native session was not replaced")
+	}
+	eventually(t, func() bool {
+		v, err := svc.Conversation(ctx, conv)
+		return err == nil && v.Generation > before.Generation
+	})
+}
+
+func TestStrictResumeSameAgentStillFails(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	ctx := context.Background()
+	if _, err := h.SetMaintenance(ctx, s.rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Stop(s.rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "never-saved", StrictResume: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Start(s.rec.ID); err == nil {
+		t.Fatal("strict resume of an unreadable ref by the same agent started")
+	}
+}
+
+func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	id := s.record().ID
+	if _, err := h.Stop(id); err != nil {
+		t.Fatal(err)
+	}
+	s.update(func(r *Record) {
+		r.NativeRef = "saved"
+		r.StrictResume = true
+		r.AgentInfo = json.RawMessage(`{"name":"other"}`)
+	})
+	if _, err := h.Start(id); err == nil || s.record().NativeRef != "saved" {
+		t.Fatal("runtime switch lost the previous reference")
+	}
+	if _, err := h.SetMaintenance(context.Background(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetNative(id, NativeState{StrictResume: true, PendingHandoff: "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Start(id); err != nil || s.record().PreviousNative != "other:saved" {
+		t.Fatal("handoff", err)
+	}
+}

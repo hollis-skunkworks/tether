@@ -151,7 +151,8 @@ func (h *Host) mcpProxy(w http.ResponseWriter, r *http.Request) {
 		out.Header.Set("Accept", a)
 	}
 	started := time.Now()
-	resp, err := http.DefaultClient.Do(out)
+	h.authorizeSurface(out)
+	resp, err := surfaceClient.Do(out)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"jsonrpc": "2.0", "id": req.ID,
 			"error": map[string]any{"code": -32603, "message": "surface app unreachable: " + err.Error()}})

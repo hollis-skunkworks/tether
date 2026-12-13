@@ -29,7 +29,8 @@ var Version = "dev"
 
 // Config is the host's configuration.
 type Config struct {
-	Owner string
+	SurfaceKeyFile string
+	Owner          string
 	// BootRoot holds one rendered boot dir per seat.
 	BootRoot string
 	// Root is the host's data root: data/, telemetry/ and logs/ below it.
@@ -72,8 +73,9 @@ type Config struct {
 
 // Host owns the sessions.
 type Host struct {
-	namesMu sync.Mutex
-	names   map[string]string // the owner's names for seats (names.go)
+	surfaceKey *surfaceKey
+	namesMu    sync.Mutex
+	names      map[string]string // the owner's names for seats (names.go)
 
 	cfg     Config
 	log     *slog.Logger
@@ -125,7 +127,7 @@ func New(cfg Config) (*Host, error) {
 			return nil, err
 		}
 	}
-	h := &Host{cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	h := &Host{surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())
@@ -392,7 +394,7 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 		return Status{}, ErrLimit
 	}
 	now := time.Now().UTC()
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now,
+	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume,
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()

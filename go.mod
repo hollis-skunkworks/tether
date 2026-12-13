@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/creack/pty v1.1.24
-	github.com/hollis-labs/libs/agent/chat v0.4.0
+	github.com/hollis-labs/libs/agent/chat v0.4.1
 	github.com/hollis-labs/libs/mcp/plugin-mcp v0.10.0
 	github.com/hollis-labs/libs/ui/ui-go v0.5.0
 	github.com/hollis-labs/substrate v0.1.1-0.20261201041533-da1d39968ab5

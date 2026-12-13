@@ -43,6 +43,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/hollis-labs/libs/agent/chat v0.4.0 h1:zijzXskl86S6xjBYUFnU52QJ4PvUZZIJISe2nZElO70=
 github.com/hollis-labs/libs/agent/chat v0.4.0/go.mod h1:rDzqOwUmC6Gu2wN5XjG59lcRcJPXKhbj/77U63w0Gr8=
+github.com/hollis-labs/libs/agent/chat v0.4.1 h1:g0NYCCbpl43Rc/dgaKXSM0mUSWQCDjX6JTz6a8LCfMQ=
+github.com/hollis-labs/libs/agent/chat v0.4.1/go.mod h1:rDzqOwUmC6Gu2wN5XjG59lcRcJPXKhbj/77U63w0Gr8=
 github.com/hollis-labs/libs/app/app-host v0.1.0 h1:GE3sYmU+b7T3fnO549184XImzpT42bEPx/F2W2S9M1Q=
 github.com/hollis-labs/libs/app/app-host v0.1.0/go.mod h1:ATsdWo+B84KIvibQ1kEm2E6es18I8okxJB47R28uHFs=
 github.com/hollis-labs/libs/core/panics v0.1.0 h1:mWJ9yPTRCBsLFprCNGIJrroehfh/g3UaDmLEH6gncB8=

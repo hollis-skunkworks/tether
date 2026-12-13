@@ -173,11 +173,16 @@ func (h *Host) SetNative(id string, next NativeState) (Status, error) {
 		return st, fmt.Errorf("%w: native selection requires held and stopped session", ErrConflict)
 	}
 	s.mu.Lock()
+	priorRef := s.rec.PreviousNative
+	if s.rec.NativeRef != "" && next.NativeRef != s.rec.NativeRef {
+		s.rec.PreviousNative = agentName(s.rec.AgentInfo) + ":" + s.rec.NativeRef
+	}
 	previous := NativeState{s.rec.NativeRef, s.rec.StrictResume, s.rec.PendingHandoff}
 	s.rec.NativeRef, s.rec.StrictResume, s.rec.PendingHandoff = next.NativeRef, next.StrictResume, next.PendingHandoff
 	s.mu.Unlock()
 	if err := h.persistDurable(); err != nil {
 		s.mu.Lock()
+		s.rec.PreviousNative = priorRef
 		s.rec.NativeRef, s.rec.StrictResume, s.rec.PendingHandoff = previous.NativeRef, previous.StrictResume, previous.PendingHandoff
 		s.mu.Unlock()
 		_ = h.persistDurable()

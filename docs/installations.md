@@ -1,0 +1,40 @@
+# Installing an agent on a paired Tether host
+
+Each host owns its boot root, identity, adapter commands and session database. Register a separate service with enforced Substrate identity, an empty private boot root and a unique shim directory. Keep the listener on loopback behind a private transport. Never point two supervisors at the same processes, credentials for a federated identity or mutable session files.
+
+## Prepare a catalog
+
+Run `python3 scripts/agent_catalog.py PATH_TO_AGENT_SYSTEM LOCAL_MODEL_ID > catalog.json` with PyYAML installed. Add `--codex` when the operator has also configured an authenticated Codex ACP adapter. Review the output before distributing it to authorized machines. Each build reads the Git commit at HEAD and includes the authored role descriptions and available first-party SKILL.md documents. Only those texts are installed. Host hooks, permissions, delegated identities, live state, external service bindings, skill executables and secrets stay outside this catalog.
+
+The service reads the catalog at startup. Update it with a reviewed snapshot, then reload Tether. Existing installations keep their version. They cannot be overwritten by the installation route. A new workspace has a distinct session and history.
+
+Example configuration fragment for a text-only host using a local OpenAI-compatible model. Replace the paths and port for this installation. See [architecture](architecture.md) for the remaining identity, chat, listener and data settings.
+
+```yaml
+auth:
+  mode: enforce
+tether:
+  install_catalog: /path/to/catalog.json
+  boot_root: /path/to/boot
+  root: /path/to/runtime
+  agents_outlive_host: true
+  adapters:
+    local: [/usr/bin/python3, -I, /path/to/local_acp.py, "11434"]
+```
+
+The optional local ACP adapter makes text requests to IPv4 loopback only. It reads the installed role, sends up to five recent exchanges within a byte budget and stores up to twelve exchanges in the agent's private workspace. Model context windows still apply. There is no tool execution or access to installed skills through the text-only model. The Codex profile requires the runtime to accept read-only workspace mode. Review the account, available integrations and tool policy separately. A workspace is an application directory. Use separate OS accounts for mutually untrusted tenants.
+
+## Pair the host
+
+Issue separate Substrate API keys for `tether.session` and `tether.install`. Bind them to the designated owner's paired machine configuration in the chat app. Do not paste either credential into a role definition or log. The former grants broad session access to this service. The latter may create installations. Revoke both when unpairing. Removing a roster entry has no effect on these keys.
+
+With `install_catalog` enabled, these endpoints require `tether.install` access.
+
+- `GET /installations` lists the revision, definition metadata and available local profiles. It omits the role bodies and skill text.
+- `POST /installations` requires `revision`, `name`, `workspace`, `definition` and `profile`. Use `custom` with a separate `instructions` field to create a personal role. The workspace must start with a lowercase letter and use at most 48 lowercase letters, digits and hyphens. The host stages a complete directory and renames it into place. An existing path returns 409. On an uncertain result, check the agent list before retrying.
+
+New installations use strict native resume. A mismatched runtime or unavailable session requires operator intervention. Stop and hold the session before changing the runtime reference. A confirmed handoff saves the previous reference and supplies context on the next prompt. Verify the new runtime and any pending actions before releasing a hold.
+
+## Validation
+
+Run `go test -race ./...`, `go vet ./...` and `python3 scripts/smoke_substrate.py`. The smoke uses test adapters. Run a separate real-provider check for each operator profile before relying on it. Use [the cutover runbook](cutover.md) for live data. The optional `scripts/rehearse_snapshot.py` creates a private read-only snapshot of the databases and session metadata plus a separate sandbox. It does not transfer credential homes or enable a live takeover. Check `audit.json` for busy work, changes during the copy and unmatched sessions. Never expose a rehearsal database to a production endpoint.
