@@ -6,6 +6,10 @@ Each host owns its boot root, identity, adapter commands and session database. R
 
 Run `python3 scripts/agent_catalog.py PATH_TO_AGENT_SYSTEM LOCAL_MODEL_ID > catalog.json` with PyYAML installed. Add `--codex` when the operator has also configured an authenticated Codex ACP adapter. Review the output before distributing it to authorized machines. Each build reads the Git commit at HEAD and includes the authored role descriptions and available first-party SKILL.md documents. Only those texts are installed. Host hooks, permissions, delegated identities, live state, external service bindings, skill executables and secrets stay outside this catalog.
 
+Use repeatable `--local-model ID` and `--codex-model ID` arguments to publish extra choices verified on this machine. Codex can use the account default or a listed model. Set `tether.codex_path` to the absolute path of the installed Codex executable if the adapter bundles an older CLI. The host supplies this as a default `CODEX_PATH` to Codex processes at launch. Confirm the model list with the same account and CLI. Verify an actual reply as a provider error can arrive as ordinary assistant text.
+
+For local models on different ports, append optional `model-id=port` arguments after the default port in the operator's `local_acp.py` command. The chat client can only choose listed model IDs.
+
 The service reads the catalog at startup. Update it with a reviewed snapshot, then reload Tether. Existing installations keep their version. They cannot be overwritten by the installation route. A new workspace has a distinct session and history.
 
 Example configuration fragment for a text-only host using a local OpenAI-compatible model. Replace the paths and port for this installation. See [architecture](architecture.md) for the remaining identity, chat, listener and data settings.
@@ -26,12 +30,22 @@ The optional local ACP adapter makes text requests to IPv4 loopback only. It rea
 
 ## Pair the host
 
-Issue separate Substrate API keys for `tether.session` and `tether.install`. Bind them to the designated owner's paired machine configuration in the chat app. Do not paste either credential into a role definition or log. The former grants broad session access to this service. The latter may create installations. Revoke both when unpairing. Removing a roster entry has no effect on these keys.
+Issue separate Substrate API keys for `tether.session` and `tether.install`. Bind them to the designated owner's paired machine configuration in the chat app. Do not paste either credential into a role definition or log. The former grants broad session access to this service. The installation key grants creation, provider and model changes, removal and restore across installer-managed workspaces on this host. Review existing grants before upgrading. Revoke both when unpairing. Removing a roster entry has no effect on these keys.
 
 With `install_catalog` enabled, these endpoints require `tether.install` access.
 
-- `GET /installations` lists the revision, definition metadata and available local profiles. It omits the role bodies and skill text.
-- `POST /installations` requires `revision`, `name`, `workspace`, `definition` and `profile`. Use `custom` with a separate `instructions` field to create a personal role. The workspace must start with a lowercase letter and use at most 48 lowercase letters, digits and hyphens. The host stages a complete directory and renames it into place. An existing path returns 409. On an uncertain result, check the agent list before retrying.
+- `GET /installations` lists the revision, definition metadata, profiles, model choices and managed installations, including removed workspaces. It omits the role bodies and skill text.
+- To create an agent, `POST /installations` accepts an optional `model` and requires `revision`, `name`, `workspace`, `definition` and `profile`. Use `custom` with a separate `instructions` field to create a personal role. The workspace must start with a lowercase letter and use at most 48 lowercase letters, digits and hyphens. The host stages a complete directory and renames it into place. An existing path returns 409. On an uncertain result, check the agent list before retrying.
+
+### Manage a workspace
+
+For management, post `action`, `workspace`, catalog `revision`, the installation's current `version` and `confirm: true` to the same endpoint. Refresh after any uncertain result. A stale version returns 409. An unavailable model or invalid request returns 422. Busy sessions, manual holds and pending context that would be lost block the edit with 423. Resolve pending work and stop a crashed agent before retrying.
+
+- `change` takes `profile` and optional `model`. It stops the idle process, replaces the runtime selection atomically and clears the active provider reference under a maintenance hold. The previous reference remains available for recovery. The next message starts a new provider session. The chat history, role, skills, workspace and session ID remain. The installation lock records the original profile. The active profile comes from the launch file.
+- `remove` moves the complete workspace to a private sibling directory named after the boot root with a `.removed` suffix. It reserves the workspace ID and leaves the session stopped and held. Include this directory in backups. No permanent erase is provided.
+- `restore` returns a removed workspace to the boot root and releases the removal hold. It leaves the process stopped until the agent is opened.
+
+Only standard installer layouts are eligible. Custom launches, symlinks and unrelated agents are excluded. If the service loses power during an edit, verify the workspace location, launch settings and native reference before releasing any remaining hold.
 
 New installations use strict native resume. A mismatched runtime or unavailable session requires operator intervention. Stop and hold the session before changing the runtime reference. A confirmed handoff saves the previous reference and supplies context on the next prompt. Verify the new runtime and any pending actions before releasing a hold.
 

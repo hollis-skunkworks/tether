@@ -637,3 +637,58 @@ func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
 		t.Fatal("handoff", err)
 	}
 }
+
+func TestInstallationFencesAdmissionsAndPreservesChat(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	busy := checkpointSession(t, h, svc, "skills")
+	ctx := context.Background()
+	original := s.record()
+	if _, err := svc.Submit(ctx, busy.record().ConversationID, chat.Turn{Text: "long"}); err != nil {
+		t.Fatal(err)
+	}
+	fail := func() error { t.Fatal("unexpected mutation"); return nil }
+	if err := h.EditInstallation(ctx, "skills", "remove", fail, fail); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	noop := func() error { return nil }
+	if _, err := h.SetMaintenance(ctx, original.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.EditInstallation(ctx, "designer", "change", fail, fail); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if _, err := h.SetMaintenance(ctx, original.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("storage error")
+	if err := h.EditInstallation(ctx, "designer", "change", func() error { return failed }, fail); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	if s.record().NativeRef != original.NativeRef || s.record().MaintenanceHold {
+		t.Fatal("failed write changed session")
+	}
+	if err := h.EditInstallation(ctx, "designer", "remove", noop, fail); err != nil {
+		t.Fatal(err)
+	}
+	if !s.record().MaintenanceHold || s.status().State != StateStopped {
+		t.Fatal("removed session still open")
+	}
+	if _, err := svc.Submit(ctx, original.ConversationID, chat.Turn{Text: "removed"}); !errors.Is(err, ErrMaintenance) {
+		t.Fatal(err)
+	}
+	if err := h.EditInstallation(ctx, "designer", "restore", noop, fail); err != nil {
+		t.Fatal(err)
+	}
+	if s.record().NativeRef != original.NativeRef || s.record().MaintenanceHold {
+		t.Fatal("restore lost context")
+	}
+	if err := h.EditInstallation(ctx, "designer", "change", noop, fail); err != nil {
+		t.Fatal(err)
+	}
+	r := s.record()
+	if r.NativeRef != "" || !r.StrictResume || r.PreviousNative == "" || r.MaintenanceHold || r.ConversationID != original.ConversationID || busy.status().State != StateRunning {
+		t.Fatal("unsafe change")
+	}
+}

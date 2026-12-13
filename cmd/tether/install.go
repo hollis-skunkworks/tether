@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/hollis-skunkworks/tether/internal/host"
 )
 
 // The operator supplies this immutable projection. Clients cannot choose
@@ -24,17 +27,23 @@ type template struct {
 	Skills       []string `json:"skills"`
 }
 type profile struct {
-	ID    string `json:"id"`
-	Model string `json:"model"`
-	Label string `json:"label"`
+	Models []string `json:"models,omitempty"`
+	ID     string   `json:"id"`
+	Model  string   `json:"model"`
+	Label  string   `json:"label"`
 }
 type catalog struct {
-	Revision  string            `json:"revision"`
-	Templates []template        `json:"templates"`
-	Profiles  []profile         `json:"profiles"`
-	Skills    map[string]string `json:"skill_text,omitempty"`
+	Installations []installation    `json:"installations,omitempty"`
+	Revision      string            `json:"revision"`
+	Templates     []template        `json:"templates"`
+	Profiles      []profile         `json:"profiles"`
+	Skills        map[string]string `json:"skill_text,omitempty"`
 }
 type installRequest struct {
+	Action       string `json:"action,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Version      string `json:"version,omitempty"`
+	Confirm      bool   `json:"confirm,omitempty"`
 	Revision     string `json:"revision"`
 	Definition   string `json:"definition"`
 	Profile      string `json:"profile"`
@@ -45,7 +54,7 @@ type installRequest struct {
 
 var slug = regexp.MustCompile("^[a-z][a-z0-9-]{0,47}$")
 
-func installer(cfg settings) (http.Handler, error) {
+func installer(cfg settings, h *host.Host) (http.Handler, error) {
 	b, err := os.ReadFile(cfg.Catalog)
 	if err != nil {
 		return nil, err
@@ -75,6 +84,11 @@ func installer(cfg settings) (http.Handler, error) {
 		if (p.ID != "local" && p.ID != "codex") || len(cfg.Adapters[p.ID]) == 0 || p.Model == "" || choices[p.ID].ID != "" {
 			return nil, errors.New("invalid runtime profile")
 		}
+		for _, m := range append(slices.Clone(p.Models), p.Model) {
+			if !(p.ID == "codex" && m == "account default") && !modelID.MatchString(m) {
+				return nil, errors.New("invalid model")
+			}
+		}
 		choices[p.ID] = p
 	}
 	skills := c.Skills
@@ -83,8 +97,12 @@ func installer(cfg settings) (http.Handler, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
 		if r.Method == "GET" {
-			_ = json.NewEncoder(w).Encode(c)
+			result := c
+			result.Installations = listInstallations(cfg.BootRoot)
+			_ = json.NewEncoder(w).Encode(result)
 			return
 		}
 		if r.Method != "POST" {
@@ -98,10 +116,25 @@ func installer(cfg settings) (http.Handler, error) {
 			w.WriteHeader(400)
 			return
 		}
+		if !slug.MatchString(in.Workspace) || in.Revision != c.Revision {
+			w.WriteHeader(422)
+			return
+		}
 		p, ok := choices[in.Profile]
+		if in.Model != "" && in.Model != p.Model {
+			if !slices.Contains(p.Models, in.Model) {
+				w.WriteHeader(422)
+				return
+			}
+			p.Model = in.Model
+		}
+		if in.Action != "" {
+			editInstallation(w, r, cfg, h, in, p)
+			return
+		}
 		t := roles[in.Definition]
 		in.Name = strings.TrimSpace(in.Name)
-		if !ok || !slug.MatchString(in.Workspace) || in.Name == "" || utf8.RuneCountInString(in.Name) > 64 || strings.IndexFunc(in.Name, unicode.IsControl) >= 0 || in.Revision != c.Revision {
+		if !ok || in.Version != "" || in.Name == "" || utf8.RuneCountInString(in.Name) > 64 || strings.IndexFunc(in.Name, unicode.IsControl) >= 0 {
 			w.WriteHeader(422)
 			return
 		}
@@ -115,9 +148,11 @@ func installer(cfg settings) (http.Handler, error) {
 			w.WriteHeader(422)
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		id := in.Workspace
+		if !missing(filepath.Join(removedRoot(cfg.BootRoot), id)) {
+			w.WriteHeader(409)
+			return
+		}
 		dst := filepath.Join(cfg.BootRoot, id)
 		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
 			w.WriteHeader(409)
@@ -130,15 +165,7 @@ func installer(cfg settings) (http.Handler, error) {
 			return
 		}
 		defer os.RemoveAll(stage)
-		launch := map[string]any{"schema": "seat-launch/0", "name": in.Name, "summary": t.Summary, "seat": id, "version": in.Revision,
-			"shape": "continuity", "runtime": p.ID, "acp": map[string]any{"adapter": p.ID, "protocol": 1}, "strict_mcp": true, "require_resume": true, "lock": "seat.lock"}
-		if p.ID == "local" {
-			launch["env"] = map[string]string{"TETHER_MODEL": p.Model}
-			launch["model"] = p.Model
-		} else {
-			launch["permission_mode"] = "read-only"
-			launch["require_mode"] = true
-		}
+		launch := newLaunch(id, in.Name, t.Summary, in.Revision, p)
 		write := func(name string, data []byte) {
 			if err != nil {
 				return

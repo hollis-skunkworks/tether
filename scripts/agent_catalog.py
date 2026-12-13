@@ -12,6 +12,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("repository",type=Path)
 parser.add_argument("model")
 parser.add_argument("--codex",action="store_true")
+parser.add_argument("--local-model", action="append", default=[])
+parser.add_argument("--codex-model", action="append", default=[])
 args = parser.parse_args()
 
 def git(*argv):
@@ -23,8 +25,9 @@ def read(path):
 
 files=set(git("ls-tree","--name-only","-r",rev).splitlines())
 catalog={"revision":rev,"templates":[],"profiles":[{"id":"local","label":"Local · text only","model":args.model}],"skill_text":{}}
-if args.codex:
-    catalog["profiles"].append({"id":"codex","label":"Codex · read-only workspace","model":"account default"})
+catalog["profiles"][0]["models"] = args.local_model
+if args.codex or args.codex_model:
+    catalog["profiles"].append({"id":"codex","label":"Codex · read-only workspace","model":"account default","models":args.codex_model})
 for name in sorted(files):
     match=re.fullmatch(r"seats/([a-z][a-z0-9-]{0,47})/seat.yaml",name)
     if not match:

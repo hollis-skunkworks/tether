@@ -18,8 +18,10 @@ lock = threading.RLock()
 session = None
 active = None
 connection = None
-port = int(sys.argv[1])
 model = os.environ["TETHER_MODEL"]
+# Optional model=port overrides are operator arguments, never supplied by chat.
+ports = dict(arg.rsplit("=", 1) for arg in sys.argv[2:])
+port = int(ports.get(model, sys.argv[1]))
 
 
 def reply(rid, value=None, error=None):

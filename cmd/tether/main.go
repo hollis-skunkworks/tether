@@ -63,6 +63,7 @@ func run(ctx context.Context) (err error) {
 }
 
 type settings struct {
+	CodexPath     string              `json:"codex_path"`
 	Catalog       string              `json:"install_catalog"`
 	ProxyKey      string              `json:"proxy_key_file"`
 	BootRoot      string              `json:"boot_root"`
@@ -116,6 +117,7 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	hcfg := host.Config{
+		CodexPath:      cfg.CodexPath,
 		SurfaceKeyFile: cfg.ProxyKey,
 		BootRoot:       cfg.BootRoot, Root: cfg.Root, Owner: cfg.Owner, Adapters: cfg.Adapters,
 		SurfaceMCP: cfg.ProxyURL, SurfaceName: cfg.ProxyName, SelfURL: cfg.PublicURL,
@@ -171,7 +173,7 @@ func serve(ctx context.Context, app *module.App) error {
 		if auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce" {
 			return errors.New("installation catalog requires enforced authentication")
 		}
-		installed, err := installer(cfg)
+		installed, err := installer(cfg, h)
 		if err != nil {
 			return err
 		}

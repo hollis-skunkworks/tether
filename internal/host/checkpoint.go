@@ -96,6 +96,12 @@ func (s *session) beginLifecycle(allowHeld bool) (func(), error) {
 // agent or cancels work. Lock order is queueMu -> maintenanceMu -> short mu use.
 // Do not call Service methods here: their conversation lock precedes maintenanceMu.
 func (h *Host) SetMaintenance(ctx context.Context, id string, hold bool) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
+	return h.setMaintenance(ctx, id, hold)
+}
+
+func (h *Host) setMaintenance(ctx context.Context, id string, hold bool) (Status, error) {
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound
@@ -158,6 +164,12 @@ type NativeState struct {
 }
 
 func (h *Host) SetNative(id string, next NativeState) (Status, error) {
+	h.installMu.RLock()
+	defer h.installMu.RUnlock()
+	return h.setNative(id, next)
+}
+
+func (h *Host) setNative(id string, next NativeState) (Status, error) {
 	s := h.session(id)
 	if s == nil {
 		return Status{}, chat.ErrNotFound

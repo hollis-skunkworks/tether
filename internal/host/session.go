@@ -318,6 +318,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	prof := profileFor(seat.ACP.Adapter)
 	env = withProfileEnv(env, prof)
+	if seat.ACP.Adapter == "codex" && s.h.cfg.CodexPath != "" {
+		env = withDefaultEnv(env, "CODEX_PATH", s.h.cfg.CodexPath)
+	}
 	if s.h.cfg.SurfaceMCP != "" {
 		env = withDefaultEnv(env, "MCP_TOOL_TIMEOUT", SurfaceToolTimeout)
 	}
@@ -442,6 +445,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	if seat.Model != "" && prof.ModelOption != "" {
 		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.ModelOption, "value": seat.Model}, nil); err != nil {
+			if seat.RequireMode {
+				return fail(errors.New("selected model unavailable on this machine"))
+			}
 			s.h.log.Warn("set model failed", "session", rec.ID, "err", err)
 		}
 	}
