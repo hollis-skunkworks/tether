@@ -24,17 +24,20 @@ type installation struct {
 	Removed   bool   `json:"removed"`
 }
 
+// configureRuntime writes a resolved profile into launch.json: the runtime is the profile id, the
+// adapter and permission mode are what it runs with. A non-local runtime must get its mode or the
+// host refuses to start the session (require_mode).
 func configureRuntime(launch map[string]any, p profile) {
 	for _, k := range []string{"env", "model", "permission_mode", "require_mode"} {
 		delete(launch, k)
 	}
 	launch["runtime"] = p.ID
-	launch["acp"] = map[string]any{"adapter": p.ID, "protocol": 1}
-	if p.ID == "local" {
+	launch["acp"] = map[string]any{"adapter": p.Adapter, "protocol": 1}
+	if p.Adapter == "local" {
 		launch["env"] = map[string]string{"TETHER_MODEL": p.Model}
 		launch["model"] = p.Model
 	} else {
-		launch["permission_mode"] = "read-only"
+		launch["permission_mode"] = p.Mode
 		launch["require_mode"] = true
 		if p.Model != "account default" {
 			launch["model"] = p.Model
@@ -65,19 +68,30 @@ func readInstallation(dir, id string, removed bool) (installation, map[string]an
 	lock := metadata(filepath.Join(dir, "seat.lock"))
 	raw := metadata(filepath.Join(dir, "launch.json"))
 	var provenance struct{ Definition, Revision, Profile string }
-	var l struct{ Seat, Name, Version, Summary, Runtime, Model string }
+	var l struct {
+		Seat, Name, Version, Summary, Runtime, Model string
+		PermissionMode                               string `json:"permission_mode"`
+		ACP                                          struct{ Adapter string }
+	}
 	if json.Unmarshal(lock, &provenance) != nil || !slug.MatchString(provenance.Definition) ||
-		(provenance.Profile != "codex" && provenance.Profile != "local") || provenance.Revision == "" ||
-		json.Unmarshal(raw, &l) != nil || l.Seat != id || l.Name == "" || l.Version != provenance.Revision ||
-		(l.Runtime != "local" && l.Runtime != "codex") {
+		!profileID.MatchString(provenance.Profile) || provenance.Revision == "" ||
+		json.Unmarshal(raw, &l) != nil || l.Seat != id || l.Name == "" || l.Version != provenance.Revision {
 		return empty, nil, nil
 	}
-	if l.Model == "" && l.Runtime == "codex" {
+	// The active profile is whatever launch.json says. Its adapter and mode are validated against
+	// the same lists the catalog is, so a hand-edited mode (bypassPermissions) is not "managed".
+	active, err := resolveProfile(profile{ID: l.Runtime, Adapter: l.ACP.Adapter, Mode: l.PermissionMode})
+	if err != nil || active.Adapter != l.ACP.Adapter {
+		return empty, nil, nil
+	}
+	if l.Model == "" && active.Adapter != "local" {
 		l.Model = "account default"
-	} else if !modelID.MatchString(l.Model) {
+	}
+	if !validModel(active, l.Model) {
 		return empty, nil, nil
 	}
-	launch := newLaunch(id, l.Name, l.Summary, l.Version, profile{ID: l.Runtime, Model: l.Model})
+	active.Model = l.Model
+	launch := newLaunch(id, l.Name, l.Summary, l.Version, active)
 	canonical, _ := json.Marshal(launch)
 	var actual map[string]any
 	if json.Unmarshal(raw, &actual) != nil {

@@ -31,6 +31,10 @@ type profile struct {
 	ID     string   `json:"id"`
 	Model  string   `json:"model"`
 	Label  string   `json:"label"`
+	// Adapter (default: the id) is the configured ACP adapter that runs the profile; Mode is the
+	// ACP session mode it starts in (default per adapter). See profiles.go.
+	Adapter string `json:"adapter,omitempty"`
+	Mode    string `json:"mode,omitempty"`
 }
 type catalog struct {
 	Installations []installation    `json:"installations,omitempty"`
@@ -80,16 +84,18 @@ func installer(cfg settings, h *host.Host) (http.Handler, error) {
 		roles[t.ID] = t
 		c.Templates[i].Instructions = ""
 	}
-	for _, p := range c.Profiles {
-		if (p.ID != "local" && p.ID != "codex") || len(cfg.Adapters[p.ID]) == 0 || p.Model == "" || choices[p.ID].ID != "" {
+	for i, p := range c.Profiles {
+		p, err = resolveProfile(p)
+		if err != nil || len(cfg.Adapters[p.Adapter]) == 0 || p.Model == "" || choices[p.ID].ID != "" {
 			return nil, errors.New("invalid runtime profile")
 		}
 		for _, m := range append(slices.Clone(p.Models), p.Model) {
-			if !(p.ID == "codex" && m == "account default") && !modelID.MatchString(m) {
+			if !validModel(p, m) {
 				return nil, errors.New("invalid model")
 			}
 		}
 		choices[p.ID] = p
+		c.Profiles[i] = p
 	}
 	skills := c.Skills
 	c.Skills = nil
@@ -175,7 +181,7 @@ func installer(cfg settings, h *host.Host) (http.Handler, error) {
 				err = os.WriteFile(path, data, 0600)
 			}
 		}
-		info, _ := json.Marshal(map[string]any{"definition": t.ID, "revision": in.Revision, "profile": p.ID, "skills": t.Skills})
+		info, _ := json.Marshal(map[string]any{"definition": t.ID, "revision": in.Revision, "profile": p.ID, "adapter": p.Adapter, "mode": p.Mode, "skills": t.Skills})
 		boot, _ := json.MarshalIndent(launch, "", "  ")
 		write("AGENTS.md", []byte(t.Instructions))
 		write("seat.lock", info)

@@ -6,7 +6,33 @@ Each host owns its boot root, identity, adapter commands and session database. R
 
 Run `python3 scripts/agent_catalog.py PATH_TO_AGENT_SYSTEM LOCAL_MODEL_ID > catalog.json` with PyYAML installed. Add `--codex` when the operator has also configured an authenticated Codex ACP adapter. Review the output before distributing it to authorized machines. Each build reads the Git commit at HEAD and includes the authored role descriptions and available first-party SKILL.md documents. Only those texts are installed. Host hooks, permissions, delegated identities, live state, external service bindings, skill executables and secrets stay outside this catalog.
 
-Use repeatable `--local-model ID` and `--codex-model ID` arguments to publish extra choices verified on this machine. Codex can use the account default or a listed model. Set `tether.codex_path` to the absolute path of the installed Codex executable if the adapter bundles an older CLI. The host supplies this as a default `CODEX_PATH` to Codex processes at launch. Confirm the model list with the same account and CLI. Verify an actual reply as a provider error can arrive as ordinary assistant text.
+Use repeatable `--local-model ID` and `--codex-model ID` arguments to publish extra choices verified on this machine. Codex can use the account default or a listed model.
+
+### Runtime profiles
+
+A profile is what the owner picks for an agent's runtime. It names an `id`, a `label`, a `model` (with optional `models`), and optionally an `adapter` (default: the id) and an ACP session `mode`. The adapter is a key of `tether.adapters`; the mode is the permission preset the agent starts in. Tether refuses a catalog whose adapter is unknown or has no command on this host, and any mode that is not on the adapter's list below. Every non-local profile sets its mode explicitly (Claude's own default is `auto`), and `require_mode` makes the host stop the session rather than run it in another mode.
+
+| Flag | Profile id | Adapter | Mode | What it can do |
+|---|---|---|---|---|
+| (always) | `local` | `local` | none | text only |
+| `--codex` | `codex` | `codex` | `read-only` | reads its workspace; edits are asked |
+| `--codex-work` | `codex-work` | `codex` | `workspace-write` | edits inside its workspace; writing elsewhere or reaching the network is asked |
+| `--claude` | `claude` | `claude` | `acceptEdits` | edits inside its workspace; shell and other tools are asked |
+| `--agy` | `agy` | `agy` | `default` | asks before edits and commands |
+
+Allowed modes: Codex `read-only`, `workspace-write`; Claude `default`, `acceptEdits`, `plan`; Agy `default`, `accept-edits`, `plan`. Not offered, because they stop asking: Claude `auto` and `bypassPermissions`, Codex `agent` and `agent-full-access`. Questions that are asked go to the approvals queue and the hard floor still applies first ([approvals](approvals-floor.md)). `--claude-model`, `--agy-model` and `--codex-work-model` (default: the `--codex-model` list) add explicit model choices; a model list alone turns its profile on.
+
+Each profile needs its adapter command in the host config, and the account that provider uses must be signed in for the host's user (Tether never reads or copies it):
+
+```yaml
+tether:
+  adapters:
+    codex: [node, /path/to/codex-acp]          # Codex account: CODEX_HOME (default ~/.codex)
+    claude: [/path/to/claude-agent-acp]        # Claude account: CLAUDE_CONFIG_DIR or CLAUDE_CODE_OAUTH_TOKEN
+    agy: [/path/to/agy, acp]                   # Agy (Google) account: agy's own login
+```
+
+An installation keeps its profile id as the launch runtime, its adapter as `acp.adapter` and its mode as `permission_mode`; `seat.lock` records the original profile, adapter and mode. A change moves between profiles and drops what the old one set. A `launch.json` edited to a mode that is not on the list is no longer a managed installation. Set `tether.codex_path` to the absolute path of the installed Codex executable if the adapter bundles an older CLI. The host supplies this as a default `CODEX_PATH` to Codex processes at launch. Confirm the model list with the same account and CLI. Verify an actual reply as a provider error can arrive as ordinary assistant text.
 
 For local models on different ports, append optional `model-id=port` arguments after the default port in the operator's `local_acp.py` command. The chat client can only choose listed model IDs.
 
