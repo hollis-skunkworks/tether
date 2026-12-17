@@ -25,6 +25,8 @@ type template struct {
 	Summary      string   `json:"summary"`
 	Instructions string   `json:"instructions,omitempty"`
 	Skills       []string `json:"skills"`
+	// MCP narrows the host default tool set to these server names; empty means all of it.
+	MCP []string `json:"mcp,omitempty"`
 }
 type profile struct {
 	Models []string `json:"models,omitempty"`
@@ -99,6 +101,13 @@ func installer(cfg settings, h *host.Host) (http.Handler, error) {
 	}
 	skills := c.Skills
 	c.Skills = nil
+	defaults, err := loadDefaultMCP(cfg.DefaultMCP)
+	if err != nil {
+		return nil, err
+	}
+	if err = backfillMCP(cfg.BootRoot, defaults, roles); err != nil {
+		return nil, err
+	}
 	var mu sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -172,6 +181,9 @@ func installer(cfg settings, h *host.Host) (http.Handler, error) {
 		}
 		defer os.RemoveAll(stage)
 		launch := newLaunch(id, in.Name, t.Summary, in.Revision, p)
+		if defaults != nil {
+			launch["mcp_config"] = seatMCPConfig
+		}
 		write := func(name string, data []byte) {
 			if err != nil {
 				return
@@ -189,6 +201,9 @@ func installer(cfg settings, h *host.Host) (http.Handler, error) {
 			write(filepath.Join(".agents", "skills", s, "SKILL.md"), []byte(skills[s]))
 		}
 		write("launch.json", boot)
+		if defaults != nil {
+			write(seatMCPConfig, defaults.file(t.MCP))
+		}
 		if err != nil || os.Rename(stage, dst) != nil {
 			w.WriteHeader(500)
 			return
