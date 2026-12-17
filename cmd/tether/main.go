@@ -210,6 +210,10 @@ func serve(ctx context.Context, app *module.App) error {
 	}
 	scopes.Route("*", "/launch/v1/*", "tether.launch")
 	mounts = append(mounts, httphost.Mount{Pattern: "/launch/v1/", Handler: http.StripPrefix("/launch/v1", launcher.Handler()), Raw: true})
+	// Read-only presence and events of every launch, for the router and monitors: its own scope, no
+	// route that changes anything.
+	scopes.Route("*", "/presence/v1/*", "tether.presence")
+	mounts = append(mounts, httphost.Mount{Pattern: "/presence/v1/", Handler: http.StripPrefix("/presence/v1", launcher.PresenceHandler()), Raw: true})
 	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {

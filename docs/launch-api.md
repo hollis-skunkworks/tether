@@ -21,6 +21,10 @@ not reach `/seats`, `/sessions/*`, `/chat/v1/*` (keys that need both hold `tethe
 The ledger of launches is `<root>/data/launches.jsonl` (mode 0600, append only, loaded at start). Events come from the
 lifecycle bus (`docs/lifecycle.md`); push consumers (Ops `session_close_system`) subscribe to the bus instead.
 
+## Presence surface (`/presence/v1`, scope `tether.presence`)
+
+Read-only, for routers and monitors that are not the launch owner: `GET /seats`, `GET /sessions` (presence, same filters), `GET /sessions/{id}` and `GET /events?after=N` (lifecycle events of **every** launch, not only the caller's). No route opens, sends, closes or changes anything. A `tether.launch` key does not reach it, and a `tether.presence` key does not reach `/launch/v1`, `/seats` or the owner routes. Issue the router key with `scopes: ["tether.presence"]` and give the sender (Ops, a `tether.launch` key) the send route. `author_name` stays under `context.author_name` in the view.
+
 ## Contract test
 
 `scripts/launch_contract.py` runs the same checks against any host URL (Tether v2 `--url .../launch/v1`, or the running Seat
