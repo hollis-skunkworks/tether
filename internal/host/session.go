@@ -833,7 +833,7 @@ func (s *session) settleStopped() error {
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
-	defer s.flushReplaced()
+	defer s.flushReplacedAfter(t)
 	s.mu.Lock()
 	if s.cur == t {
 		s.cur = nil
@@ -927,6 +927,26 @@ func promptBlocks(seat seats.Seat, tn chat.Turn, cont bool) []any {
 		blocks = append(blocks, map[string]any{"type": "text", "text": "<app-context>" + string(tn.Context) + "</app-context>"})
 	}
 	return append(blocks, map[string]any{"type": "text", "text": tn.Text})
+}
+
+// flushReplacedAfter announces a pending replacement once the chat service has taken the turn's
+// terminal event. The announcement bumps the conversation generation, which aborts a run the
+// service still counts as active; announcing straight after the agent's reply raced the service's
+// own ending of the run (seat-host 1b042b9 fixed the start; this closes the same window at the end).
+func (s *session) flushReplacedAfter(t *turn) {
+	s.mu.Lock()
+	pending := s.replacedPending != ""
+	s.mu.Unlock()
+	if !pending {
+		return
+	}
+	go func() {
+		select {
+		case <-t.eventsDone:
+		case <-time.After(5 * time.Second): // the run was never consumed (the service gave up on it)
+		}
+		s.flushReplaced()
+	}()
 }
 
 // flushReplaced announces a pending native-session replacement to the chat service.

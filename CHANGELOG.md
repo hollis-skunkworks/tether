@@ -7,6 +7,18 @@
   handoff for the first turn and clears strict (CW-20261204-0014). Strict with no handoff still
   fails and loses nothing. Seat messaging limits, wake and routing are not ported, by plan
   (shared-services messaging).
+- Port of seat-host 1b042b9 (a replaced native session is announced after the turn that caused it):
+  v2 already carried it; it still lost the race at the end of the turn (the announcement bumps the
+  conversation generation and could abort a run the chat service had not yet ended, 3 of 150 runs of
+  `TestTurnThatReplacesTheNativeSessionIsNotCancelled`). The announcement now waits until the service
+  has taken the run's terminal event (0 of 300).
+- Port of seat-host d6fbad7, the lifecycle parts ("stop Seat Host from stalling agents"):
+  permission requests are answered `allow` and logged by default (`tether.approvals`: `allow` or
+  `ask`; `tether.ask_seats`; a session's Ask toggle), with a hard-floor deny on destructive tools
+  and commands that holds in every mode (owner plan #31000: unattended agents allow with a hard
+  floor). A strict resume that fails while a handoff is pending starts a fresh native session,
+  keeps the handoff and clears strict (CW-20261204-0014). Not ported, by plan: seat messaging
+  limits, wake and routing (shared-services messaging).
 - Port of seat-host 981bc60 (owner plan CW-20261216-0001 #31000): a seat that moved runtime
   (Codex to agy) starts a fresh ACP session from its continuity files instead of refusing to start.
   The record (conversation, queue, held cards) is kept, `strict_resume` is cleared and the old
