@@ -611,7 +611,47 @@ func TestStrictResumeSameAgentStillFails(t *testing.T) {
 	}
 }
 
-func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
+// A seat that moved runtime (Codex to agy) starts fresh even under strict resume, keeps its held
+// cards and remembers the old native session (seat-host 981bc60: cerberus-lead, 2026-12-05).
+func TestRuntimeSwitchStartsFreshAndKeepsHeldCards(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	ctx := context.Background()
+	if _, err := h.SetMaintenance(ctx, s.rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Stop(s.rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "codex-ref", StrictResume: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.rec.AgentInfo = json.RawMessage(`{"name":"@agentclientprotocol/codex-acp"}`)
+	s.rec.HeldCards = append(s.rec.HeldCards, "cd_held")
+	s.mu.Unlock()
+	if _, err := h.Start(s.rec.ID); err != nil {
+		t.Fatalf("start after a runtime switch = %v", err)
+	}
+	r := s.record()
+	if r.NativeRef == "codex-ref" || r.NativeRef == "" || r.StrictResume {
+		t.Fatalf("native %q strict %v", r.NativeRef, r.StrictResume)
+	}
+	if r.PreviousNative != "@agentclientprotocol/codex-acp:codex-ref" {
+		t.Fatalf("previous native = %q", r.PreviousNative)
+	}
+	if len(r.HeldCards) != 1 || r.HeldCards[0] != "cd_held" {
+		t.Fatalf("held cards = %v", r.HeldCards)
+	}
+	if agentName(r.AgentInfo) != "fake-acp" {
+		t.Fatalf("agent info = %s", r.AgentInfo)
+	}
+}
+
+// The explicit handoff path still works after a switch: the selected native session is kept as
+// the previous one and the handoff stays pending for the first turn.
+func TestRuntimeSwitchWithExplicitHandoffStillWorks(t *testing.T) {
 	h := testHost(t)
 	svc := checkpointService(t, h, memstore.NewControl(), nil)
 	s := checkpointSession(t, h, svc, "designer")
@@ -621,20 +661,16 @@ func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
 	}
 	s.update(func(r *Record) {
 		r.NativeRef = "saved"
-		r.StrictResume = true
 		r.AgentInfo = json.RawMessage(`{"name":"other"}`)
 	})
-	if _, err := h.Start(id); err == nil || s.record().NativeRef != "saved" {
-		t.Fatal("runtime switch lost the previous reference")
-	}
 	if _, err := h.SetMaintenance(context.Background(), id, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.SetNative(id, NativeState{StrictResume: true, PendingHandoff: "continue"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Start(id); err != nil || s.record().PreviousNative != "other:saved" {
-		t.Fatal("handoff", err)
+	if _, err := h.Start(id); err != nil || s.record().PreviousNative != "other:saved" || s.record().PendingHandoff != "continue" {
+		t.Fatalf("handoff start = %v, record %+v", err, s.record())
 	}
 }
 

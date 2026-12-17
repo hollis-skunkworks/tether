@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Port of seat-host 981bc60 (owner plan CW-20261216-0001 #31000): a seat that moved runtime
+  (Codex to agy) starts a fresh ACP session from its continuity files instead of refusing to start.
+  The record (conversation, queue, held cards) is kept, `strict_resume` is cleared and the old
+  native session is remembered in `previous_native` (`<agent>:<ref>`). This replaces v2's refusal
+  ("Only the operator can authorize loss of native context"): nothing is lost, and a refusal left
+  the session stopped for good. The same agent still fails a strict resume it cannot read.
 - Port of seat-host e5a7c9a: an agent-started run has a `run_agent_` id of its own in the host's
   run records (v2 already issued it; the run-record test now guards it, so nothing downstream that
   keys decisions by run can see two runs of a session share an empty id).

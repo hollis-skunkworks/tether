@@ -464,11 +464,18 @@ func (s *session) start(rec Record, forTurn bool) error {
 		} `json:"modes"`
 	}
 	resumed, replaced, cont := false, false, rec.Continue
+	switched := false
 	if was, now := agentName(rec.AgentInfo), agentName(init.AgentInfo); rec.NativeRef != "" && was != "" && now != "" && was != now {
-		// Only the operator can authorize loss of native context.
-		return fail(errors.New("runtime changed. Stop and select a fresh session with a handoff before switching runtimes"))
+		// The seat moved runtime (say Codex to agy): the native session belongs to the old agent,
+		// which this one cannot read, so a resume (strict or not) can only fail and would leave
+		// the session stopped for good (cerberus-lead, 2026-12-05). Start fresh from the seat's
+		// continuity files; the record (conversation, queue, held cards) is kept and the old ref
+		// is remembered in previous_native ("<agent>:<ref>"), so nothing is lost.
+		s.h.log.Warn("runtime switched; the native session belongs to the previous agent, starting a fresh ACP session", "session", rec.ID, "from", was, "to", now, "native_ref", rec.NativeRef)
+		switched = true
+		replaced, cont = true, seat.Shape == seats.Continuity || rec.Continue
 	}
-	if rec.NativeRef != "" {
+	if rec.NativeRef != "" && !switched {
 		rp := map[string]any{"sessionId": rec.NativeRef}
 		for k, v := range params {
 			rp[k] = v
@@ -542,6 +549,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
 	}
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
+	if switched {
+		s.rec.StrictResume = false // the selected ref belongs to the previous runtime
+	}
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	s.rec.Steering = init.Meta.Steering.Supported
 	conv := s.rec.ConversationID
