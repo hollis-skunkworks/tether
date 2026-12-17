@@ -21,6 +21,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
@@ -29,6 +30,8 @@ var Version = "dev"
 
 // Config is the host's configuration.
 type Config struct {
+	// Lifecycle receives lifecycle events and runs pre-start hooks (internal/lifecycle). Nil: none.
+	Lifecycle      *lifecycle.Bus
 	CodexPath      string // optional installed CLI for codex-acp
 	SurfaceKeyFile string
 	Owner          string
@@ -365,6 +368,21 @@ var ErrLimit = errors.New("seat is at its session limit")
 
 // OpenSession returns the continuity seat's session or creates a new one.
 func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
+	return h.OpenSessionWith(ctx, seatID, LaunchOpts{})
+}
+
+// LaunchOpts is what an open call knows about the launch behind it.
+type LaunchOpts struct {
+	// LaunchID names the launch (Ops's launch id). Empty for an owner-opened session.
+	LaunchID string
+	// Context is small string facts about the launch (workstream_id, correlation_id). They are
+	// stored on the session record and given to the agent as TETHER_<NAME> environment variables.
+	Context map[string]string
+}
+
+// OpenSessionWith is OpenSession for a launch: the launch id and context are recorded on the
+// session and announced as a lifecycle Opened event.
+func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts) (Status, error) {
 	h.installMu.RLock()
 	defer h.installMu.RUnlock()
 	seat, ok := h.seat(seatID)
@@ -399,6 +417,7 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 	}
 	now := time.Now().UTC()
 	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume,
+		LaunchID: lo.LaunchID, LaunchContext: cloneContext(lo.Context),
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
 	h.sessions[s.rec.ID] = s
 	h.mu.Unlock()
@@ -411,8 +430,20 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 		return Status{}, err
 	}
 	s.update(func(r *Record) { r.ConversationID = v.ConversationID })
+	h.cfg.Lifecycle.Emit(s.event(lifecycle.Opened, "", nil))
 	go func() { _ = s.ensureRunning() }()
 	return s.status(), nil
+}
+
+func cloneContext(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // Start starts a session's agent and waits for it.
@@ -506,7 +537,11 @@ func (h *Host) Reset(ctx context.Context, id, attachment string) (Status, error)
 }
 
 // Archive stops a session and hides it.
-func (h *Host) Archive(id string) error {
+func (h *Host) Archive(id string) error { return h.ArchiveBy(id, "owner") }
+
+// ArchiveBy closes a session on behalf of actor (a principal id, "owner" or "system"); the Closed
+// lifecycle event names it.
+func (h *Host) ArchiveBy(id, actor string) error {
 	h.installMu.RLock()
 	defer h.installMu.RUnlock()
 	s := h.session(id)
@@ -522,6 +557,7 @@ func (h *Host) Archive(id string) error {
 	s.pauseQueue(true)
 	s.stop()
 	s.update(func(r *Record) { r.Archived = true })
+	h.cfg.Lifecycle.Emit(s.event(lifecycle.Closed, lifecycle.ReasonClosed, func(e *lifecycle.Event) { e.Actor = actor }))
 	return nil
 }
 
@@ -711,4 +747,18 @@ func (h *Host) MaintenanceHeld(seat string) bool {
 		}
 	}
 	return false
+}
+
+// Lifecycle is the host's lifecycle bus (nil when none is configured).
+func (h *Host) Lifecycle() *lifecycle.Bus { return h.cfg.Lifecycle }
+
+// transcriptRef is a restricted pointer to a session's transcript material: where its agent log
+// is and its native conversation id. It never carries content.
+func (h *Host) transcriptRef(r Record) string {
+	name, _ := os.Hostname()
+	ref := "tether://" + name + "/logs/" + r.Seat + "/" + r.ID + ".log"
+	if r.NativeRef != "" {
+		ref += "#native=" + r.NativeRef
+	}
+	return ref
 }
