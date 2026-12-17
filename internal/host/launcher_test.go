@@ -15,9 +15,10 @@ import (
 )
 
 type launchEnv struct {
-	t   *testing.T
-	h   *Host
-	srv *httptest.Server
+	t        *testing.T
+	h        *Host
+	srv      *httptest.Server
+	launcher *Launcher
 }
 
 func newLaunchEnv(t *testing.T) *launchEnv {
@@ -38,7 +39,7 @@ func newLaunchEnv(t *testing.T) *launchEnv {
 		inner.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return &launchEnv{t: t, h: h, srv: srv}
+	return &launchEnv{t: t, h: h, srv: srv, launcher: l}
 }
 
 func (e *launchEnv) do(who, method, path, body string) (int, map[string]any, string) {
@@ -279,5 +280,67 @@ func TestLaunchSendResultsAreExplicit(t *testing.T) {
 	e.do("agent:ops/a", "DELETE", "/sessions/"+id, "")
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"x","session":"`+id+`"}`); code != 409 || out["result"] != "refused" {
 		t.Fatalf("closed: %d %v", code, out)
+	}
+}
+
+func TestPresenceHandlerIsReadOnlyAndSeesEveryLaunch(t *testing.T) {
+	e := newLaunchEnv(t)
+	// A presence server over the same launcher (same ledger and journal) the env uses.
+	pres := httptest.NewServer(e.launcher.PresenceHandler())
+	defer pres.Close()
+	get := func(path string) (int, map[string]any) {
+		resp, err := http.Get(pres.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var v map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&v)
+		return resp.StatusCode, v
+	}
+	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
+	id := st["id"].(string)
+	e.do("agent:ops/a", "DELETE", "/sessions/"+id, "")
+	// events of a launch owned by principal a are visible to the presence reader (not a launch owner)
+	seen := map[string]bool{}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !(seen["session.exited"] && seen["session.closed"]) {
+		code, out := get("/events?after=0")
+		if code != 200 {
+			t.Fatalf("presence events: %d", code)
+		}
+		for _, en := range out["events"].([]any) {
+			m := en.(map[string]any)
+			if m["session"] == id {
+				seen[m["kind"].(string)] = true
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !seen["session.opened"] || !seen["session.exited"] || !seen["session.closed"] {
+		t.Fatalf("presence reader missed another principal's launch events: %v", seen)
+	}
+	if code, out := get("/sessions?include_closed=1&launch_id=launch-aaa1"); code != 200 || len(out["sessions"].([]any)) != 1 {
+		t.Fatalf("presence list: %d %v", code, out)
+	}
+	if code, _ := get("/seats"); code != 200 {
+		t.Fatalf("presence seats: %d", code)
+	}
+	// nothing here changes anything
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/seats/skills/sessions"}, {"POST", "/seats/skills/send"}, {"DELETE", "/sessions/" + id}, {"POST", "/sessions"}, {"PUT", "/events"},
+	} {
+		req, _ := http.NewRequest(tc.method, pres.URL+tc.path, strings.NewReader(`{"launch_id":"launch-zzz9","text":"x","session":"`+id+`"}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 && resp.StatusCode != 405 {
+			t.Errorf("%s %s on the presence surface: %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	if n := len(e.h.seatSessions("skills")); n != 0 {
+		t.Fatalf("a presence call changed state: %d open sessions", n)
 	}
 }

@@ -187,26 +187,7 @@ type sessionRef struct {
 // Handler serves the launch API with its paths relative to /launch/v1.
 func (l *Launcher) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
-		views, err := l.h.Seats()
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		rows := make([]seatRow, 0, len(views))
-		for _, v := range views {
-			row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Sessions: []sessionRef{}}
-			for _, s := range v.Sessions {
-				if !s.Archived {
-					row.Sessions = append(row.Sessions, sessionRef{ID: s.ID, State: s.State})
-				}
-			}
-			row.Open = len(row.Sessions)
-			rows = append(rows, row)
-		}
-		host, _ := os.Hostname()
-		writeJSON(w, 200, map[string]any{"host": host, "seats": rows})
-	})
+	mux.HandleFunc("GET /seats", l.seats)
 	mux.HandleFunc("POST /seats/{seat}/sessions", l.open)
 	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -251,53 +232,8 @@ func (l *Launcher) Handler() http.Handler {
 			writeJSON(w, 202, out)
 		}
 	})
-	// Presence: every open session of this host with its state and when it was observed. It reads
-	// the host's own table, so an empty list means none is live (not "unknown"), and it never
-	// starts or wakes a session.
-	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		includeClosed := q.Get("include_closed") == "1"
-		views := []LauncherView{}
-		l.h.mu.Lock()
-		ss := make([]*session, 0, len(l.h.sessions))
-		for _, s := range l.h.sessions {
-			ss = append(ss, s)
-		}
-		l.h.mu.Unlock()
-		for _, s := range ss {
-			st := s.status()
-			if st.Archived && !includeClosed {
-				continue
-			}
-			if v := q.Get("seat"); v != "" && st.Seat != v {
-				continue
-			}
-			if v := q.Get("state"); v != "" && st.State != v {
-				continue
-			}
-			if v := q.Get("launch_id"); v != "" && st.LaunchID != v {
-				continue
-			}
-			if v := q.Get("workstream_id"); v != "" && st.LaunchContext["workstream_id"] != v {
-				continue
-			}
-			if v := q.Get("correlation_id"); v != "" && st.LaunchContext["correlation_id"] != v {
-				continue
-			}
-			views = append(views, viewOf(st))
-		}
-		sort.Slice(views, func(i, j int) bool { return views[i].CreatedAt.Before(views[j].CreatedAt) })
-		host, _ := os.Hostname()
-		writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
-	})
-	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		st, err := l.h.Status(r.PathValue("id"))
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, 200, viewOf(st))
-	})
+	mux.HandleFunc("GET /sessions", l.sessionsList)
+	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
 	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "no query on close"})
@@ -315,24 +251,113 @@ func (l *Launcher) Handler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
-		if l.journal == nil {
-			writeJSON(w, 200, map[string]any{"events": []any{}, "next": 0, "epoch": "", "missed": false})
-			return
-		}
-		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		me := principalID(r)
-		evs, last, missed := l.journal.Since(after, limit, func(e lifecycle.Event) bool {
-			o, ok := l.owner(e.Session)
-			return ok && o.Principal == me
-		})
-		if evs == nil {
-			evs = []lifecycle.Entry{}
-		}
-		writeJSON(w, 200, map[string]any{"events": evs, "next": last, "epoch": l.journal.Epoch(), "missed": missed})
-	})
+	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, false) })
 	return mux
+}
+
+// PresenceHandler is the read-only surface for routers and monitors (/presence/v1, scope
+// tether.presence): seats, presence, one session, and the lifecycle events of every launch. It has no
+// route that opens, sends, closes or otherwise changes anything.
+func (l *Launcher) PresenceHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /seats", l.seats)
+	mux.HandleFunc("GET /sessions", l.sessionsList)
+	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
+	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, true) })
+	return mux
+}
+
+func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
+	views, err := l.h.Seats()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	rows := make([]seatRow, 0, len(views))
+	for _, v := range views {
+		row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Sessions: []sessionRef{}}
+		for _, s := range v.Sessions {
+			if !s.Archived {
+				row.Sessions = append(row.Sessions, sessionRef{ID: s.ID, State: s.State})
+			}
+		}
+		row.Open = len(row.Sessions)
+		rows = append(rows, row)
+	}
+	host, _ := os.Hostname()
+	writeJSON(w, 200, map[string]any{"host": host, "seats": rows})
+}
+
+// sessionsList is presence: every open session of this host with its state and when it was observed. It
+// reads the host's own table, so an empty list means none is live (not "unknown"), and it never starts
+// or wakes a session.
+func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeClosed := q.Get("include_closed") == "1"
+	views := []LauncherView{}
+	l.h.mu.Lock()
+	ss := make([]*session, 0, len(l.h.sessions))
+	for _, s := range l.h.sessions {
+		ss = append(ss, s)
+	}
+	l.h.mu.Unlock()
+	for _, s := range ss {
+		st := s.status()
+		if st.Archived && !includeClosed {
+			continue
+		}
+		if v := q.Get("seat"); v != "" && st.Seat != v {
+			continue
+		}
+		if v := q.Get("state"); v != "" && st.State != v {
+			continue
+		}
+		if v := q.Get("launch_id"); v != "" && st.LaunchID != v {
+			continue
+		}
+		if v := q.Get("workstream_id"); v != "" && st.LaunchContext["workstream_id"] != v {
+			continue
+		}
+		if v := q.Get("correlation_id"); v != "" && st.LaunchContext["correlation_id"] != v {
+			continue
+		}
+		views = append(views, viewOf(st))
+	}
+	sort.Slice(views, func(i, j int) bool { return views[i].CreatedAt.Before(views[j].CreatedAt) })
+	host, _ := os.Hostname()
+	writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
+}
+
+func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request) {
+	st, err := l.h.Status(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, viewOf(st))
+}
+
+// eventsList serves lifecycle events: of this principal's launches, or of every launch (all) for a
+// read-only presence key.
+func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) {
+	if l.journal == nil {
+		writeJSON(w, 200, map[string]any{"events": []any{}, "next": 0, "epoch": "", "missed": false})
+		return
+	}
+	after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	me := principalID(r)
+	evs, last, missed := l.journal.Since(after, limit, func(e lifecycle.Event) bool {
+		if all {
+			return true
+		}
+		o, ok := l.owner(e.Session)
+		return ok && o.Principal == me
+	})
+	if evs == nil {
+		evs = []lifecycle.Entry{}
+	}
+	writeJSON(w, 200, map[string]any{"events": evs, "next": last, "epoch": l.journal.Epoch(), "missed": missed})
 }
 
 type openBody struct {

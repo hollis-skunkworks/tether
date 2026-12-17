@@ -73,7 +73,7 @@ def main(root):
             _, cookie = request("POST", "/api/setup", {"username": "fixture", "display_name": "Fixture", "password": "fixture-password-4321"})
             cookie = cookie.split(";")[0]
             keys = {}
-            for name, scopes in {"launch_a": ["tether.launch"], "launch_b": ["tether.launch"], "owner": ["tether.session"]}.items():
+            for name, scopes in {"launch_a": ["tether.launch"], "launch_b": ["tether.launch"], "owner": ["tether.session"], "presence": ["tether.presence"]}.items():
                 row, _ = request("POST", "/api/identity/keys", {"name": name, "scopes": scopes}, status=201, cookie=cookie)
                 keys[name] = row["key"]
                 f = root / f"{name}.key"
@@ -84,10 +84,29 @@ def main(root):
             request("GET", "/launch/v1/seats", status=403, key=keys["owner"])
             request("GET", "/seats", status=403, key=keys["launch_a"])
             request("GET", "/launch/v1/seats", status=401)
-            print("PASS scopes: tether.launch reaches only /launch/v1; tether.session does not reach it", flush=True)
+            # Presence: read-only, its own scope, sees every launch's events.
+            request("GET", "/presence/v1/sessions", key=keys["presence"])
+            request("GET", "/presence/v1/sessions", status=403, key=keys["launch_a"])
+            request("GET", "/presence/v1/sessions", status=403, key=keys["owner"])
+            request("GET", "/launch/v1/seats", status=403, key=keys["presence"])
+            request("GET", "/seats", status=403, key=keys["presence"])
+            for method, path in (("POST", "/presence/v1/seats/worker/sessions"), ("POST", "/presence/v1/seats/worker/send"), ("DELETE", "/presence/v1/sessions/x")):
+                c = client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request(method, path, "{}", {"Authorization": "Bearer " + keys["presence"], "Content-Type": "application/json", "Origin": origin, "X-Requested-With": "XMLHttpRequest"})
+                code = c.getresponse().status
+                c.close()
+                assert code in (404, 405), (method, path, code)
+            print("PASS scopes: tether.launch reaches only /launch/v1; tether.session does not reach it; tether.presence reads /presence/v1 and changes nothing", flush=True)
             rc = subprocess.run([sys.executable, "-I", str(REPO / "scripts" / "launch_contract.py"), "--url", origin + "/launch/v1",
                                  "--token-file", str(root / "launch_a.key"), "--other-token-file", str(root / "launch_b.key"),
                                  "--seat", "worker", "--busy-text", "long", "--mode", "tether"]).returncode
+            # The presence key sees the events of launches it did not make; a second launch key does not.
+            seen, _ = request("GET", "/presence/v1/events?after=0&limit=500", key=keys["presence"])
+            kinds = {e["kind"] for e in seen["events"]}
+            assert {"session.opened", "session.started", "session.exited", "session.closed"} <= kinds, kinds
+            others, _ = request("GET", "/launch/v1/events?after=0", key=keys["launch_b"])
+            assert not [e for e in others["events"] if e["kind"] == "session.closed"], "launch_b saw launch_a's events"
+            print("PASS presence key reads every launch's lifecycle events; another launch key does not", flush=True)
             return rc
         finally:
             p.terminate()
