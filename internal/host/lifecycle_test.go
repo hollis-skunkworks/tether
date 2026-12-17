@@ -66,6 +66,8 @@ func lifecycleHost(t *testing.T) (*Host, *events) {
 	ev := &events{}
 	bus.Subscribe("test", ev)
 	bus.AddPreStart("test", lifecycle.PreStartFunc(func(_ context.Context, p lifecycle.PreStart) (map[string]string, error) {
+		p.Fact("token_jti", "jti-"+p.Session)
+		p.Fact("Bad Name", "x")
 		return map[string]string{"OPS_TOKEN_FILE": "/run/" + p.Session + ".tok"}, nil
 	}))
 	h, err := New(Config{BootRoot: boot, Root: t.TempDir(), Lifecycle: bus, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -105,6 +107,9 @@ func TestLifecycleOpenStartExitClose(t *testing.T) {
 				t.Errorf("agent env lacks %s", want)
 			}
 		}
+	}
+	if f := h.session(st.ID).record().LaunchFacts; f["token_jti"] != "jti-"+st.ID || len(f) != 1 {
+		t.Errorf("launch facts = %v", f)
 	}
 	if _, err := h.Stop(st.ID); err != nil {
 		t.Fatal(err)

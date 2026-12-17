@@ -98,6 +98,17 @@ type PreStart struct {
 	Context  map[string]string
 	// Resumed is true when the session already has a native session to resume.
 	Resumed bool
+	// Facts records an identifier about this start on the session (for example "token_jti", the
+	// holder's first token id). The launch API returns the facts to the caller that opened the
+	// session. Never put a credential here: identifiers only. May be nil.
+	Facts func(key, value string)
+}
+
+// Fact records an identifier on the session; a nil Facts is ignored.
+func (p PreStart) Fact(key, value string) {
+	if p.Facts != nil {
+		p.Facts(key, value)
+	}
 }
 
 // PreStartHook runs before an agent starts and may add environment variables. It gets the

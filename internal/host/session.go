@@ -37,6 +37,8 @@ type Record struct {
 	// LaunchID and LaunchContext come from the open call of a launched session.
 	LaunchID      string            `json:"launch_id,omitempty"`
 	LaunchContext map[string]string `json:"launch_context,omitempty"`
+	// LaunchFacts are identifiers pre-start hooks recorded (for example token_jti).
+	LaunchFacts map[string]string `json:"launch_facts,omitempty"`
 	// Incarnation is when the current (or last) agent run started; it survives a host restart
 	// that leaves the agent running, so a reattach is not a new incarnation.
 	Incarnation time.Time `json:"incarnation,omitzero"`
@@ -146,6 +148,23 @@ func (s *session) event(kind lifecycle.Kind, reason string, mut func(*lifecycle.
 		mut(&e)
 	}
 	return e
+}
+
+var factNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// setFact records an identifier a pre-start hook produced (see lifecycle.PreStart.Facts).
+func (s *session) setFact(k, v string) {
+	if !factNameRE.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
+		return
+	}
+	s.update(func(r *Record) {
+		if r.LaunchFacts == nil {
+			r.LaunchFacts = map[string]string{}
+		}
+		if len(r.LaunchFacts) < 16 {
+			r.LaunchFacts[k] = v
+		}
+	})
 }
 
 func newSession(h *Host, rec Record) *session {
@@ -358,7 +377,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	// Hooks (for example the per-launch token holder) add environment paths before the agent
 	// exists; a failing hook never fails the start.
-	for k, v := range s.h.cfg.Lifecycle.PreStart(context.Background(), lifecycle.PreStart{Session: rec.ID, Seat: rec.Seat, LaunchID: rec.LaunchID, Context: rec.LaunchContext, Resumed: rec.NativeRef != ""}) {
+	for k, v := range s.h.cfg.Lifecycle.PreStart(context.Background(), lifecycle.PreStart{Session: rec.ID, Seat: rec.Seat, LaunchID: rec.LaunchID, Context: rec.LaunchContext, Resumed: rec.NativeRef != "", Facts: func(k, v string) { s.setFact(k, v) }}) {
 		env = withDefaultEnv(env, k, v)
 	}
 	mcp, err := seat.MCPServers()
