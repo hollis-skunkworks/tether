@@ -1,0 +1,29 @@
+# Launch API (`/launch/v1`, scope `tether.launch`)
+
+The narrow surface Ops (`launch_request`, `session_send`, `session_status`, `seat_list`) uses to start and steer
+sessions on a host. Plan and contract: https://artifacts.nanite.cloud/a/project/agent-system/2026-12-16-s05-tether-v2-plan/latest/tether-v2-plan.md
+(section 1). It is the owner session routes reduced to what a launcher needs. Paths below are relative to `/launch/v1`.
+
+A key with `tether.launch` reaches only this surface. A `tether.session` key does not reach it, and a launch key does
+not reach `/seats`, `/sessions/*`, `/chat/v1/*` (keys that need both hold `tether.*`). Issue the Ops key with
+`scopes: ["tether.launch"]`; the principal id the guard reports is the launch owner (the ledger key).
+
+| Route | Does |
+|---|---|
+| `GET /seats` | seats with `shape`, `max_sessions`, `open_sessions` and open session ids and states. No seat lock, directory or MCP list |
+| `POST /seats/{seat}/sessions` `{launch_id, context?, wait_seconds?}` | open a session for this launch. **Idempotent on `launch_id` per principal**: a retry returns the same session with `replayed: true`; a closed launch is `409 launch_closed`; a continuity seat's single session cannot be a launch (`409 continuity_seat`). `context` is up to 8 `[a-z][a-z0-9_]*` keys with one-line values (typically `workstream_id`, `correlation_id`); the agent receives them as `TETHER_<NAME>`, plus `TETHER_SESSION_ID` and `TETHER_LAUNCH_ID`. The call waits up to `wait_seconds` (default 25, 0 = no wait) for the first start, so facts a pre-start hook recorded (`token_jti`) are in the response |
+| `POST /seats/{seat}/send` `{text, session, queue?, client_request_id?}` | steer or queue a turn; it never opens a session. Result is explicit: `202 {result: delivered|queued, message_id, session, duplicate?}` (a retried `client_request_id` lands once); `409 {result: refused, code: run_active}` when `queue` is false and the agent is mid-turn; `409 {result: held, code: maintenance_hold}`; `409 {result: refused, code: session_closed}`; `404 {result: refused, code: not_found}` for a gone session (distinct from busy). Optional `sender` (a label such as `ops-router`, up to 64 characters) is shown to the recipient as `[from <sender>]` |
+| `GET /sessions?seat=&state=&launch_id=&workstream_id=&correlation_id=&include_closed=1` | **presence** for routers and monitors: open sessions of this host with the launcher view, `observed_at`, `stale_after_seconds` (30) and `complete: true`. It reads the host's own table: an empty list means none is live, and reading never starts or wakes a session |
+| `GET /sessions/{id}` | the launcher view: `id, seat, launch_id, title, context (workstream_id, correlation_id, author_name, ...), observed_at, state, created_at, started_at` (current incarnation), `last_event_at, process_alive, active_run, queued, last_status, closed, token_jti, facts`. No credential, shim path, native reference or retry key |
+| `DELETE /sessions/{id}` | close (archive). Only a session this principal opened (`403` otherwise); `?purge` is refused |
+| `GET /events?after=N&limit=M` | lifecycle events of this principal's launches, in order, for pull consumers: `{events:[{seq, kind, session, incarnation, reason, last_status, ...}], next, epoch, missed}`. In memory (last 2000); `epoch` changes when the host restarts; `missed` means events fell out of the ring |
+
+The ledger of launches is `<root>/data/launches.jsonl` (mode 0600, append only, loaded at start). Events come from the
+lifecycle bus (`docs/lifecycle.md`); push consumers (Ops `session_close_system`) subscribe to the bus instead.
+
+## Contract test
+
+`scripts/launch_contract.py` runs the same checks against any host URL (Tether v2 `--url .../launch/v1`, or the running Seat
+Host with `--mode seat-host` as the baseline) and exits 1 on a failure. `scripts/launch_contract_local.py` starts a
+throwaway enforce-mode Tether on loopback with a fixture agent, issues two launch keys and an owner key, checks that the
+scopes keep the two surfaces apart and runs the contract. CI runs it.
