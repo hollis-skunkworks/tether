@@ -17,12 +17,12 @@ and removed once Ops accepts it. `Run` drains events a crash left behind. A refu
 arguments) is not retried; the entry moves to `SpoolDir/rejected`. Off unless `URL` and `TokenFile` are
 both set; the token is read at each attempt and never logged.
 
-Wiring: `cmd/tether/lifecycle_opsclose.go` is the lifecycle module `ops-close` (S05's `registerLifecycleModule`).
-It subscribes to `session.exited`, `session.closed` and `session.checkpoint` and maps them: exit, crash and
-stop become `exit`; a signal or `kill` becomes `kill`; `expired` and `supervisor` map to themselves; `closed`
-becomes `supervisor` (a no-op in Ops when the exit already closed that incarnation); a checkpoint with a
-transcript pointer becomes `compaction`. `detached` and `reattached` are not subscribed, so a host that leaves
-agents running closes nothing. The bus retries with backoff; the spool survives a host restart.
+Wiring: `cmd/tether/closesignal_module.go` is the lifecycle module `ops-close` (S05's `registerLifecycleModule`).
+It subscribes to exited, closed, detached and checkpoint and maps them: exit, crash and stop become `exit`
+(a signal or `kill` becomes `kill`; monitor reasons `expired` and `supervisor` map to themselves); `closed`
+becomes `exit` with `closed by <actor>` only when no exit was handled for that session and incarnation;
+`detached` becomes `detach` and is dropped; a checkpoint with a transcript pointer becomes `compaction`.
+So a host that leaves agents running closes nothing. The bus retries with backoff; the spool survives a host restart.
 
 Config block (absent or empty means off; only one of url/token_file is a start error):
 

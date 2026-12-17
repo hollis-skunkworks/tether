@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hollis-labs/substrate/module"
@@ -54,18 +55,53 @@ func startOpsClose(app *module.App, bus *lifecycle.Bus) error {
 	// The bus retries with backoff; the spool makes a signal survive a host restart.
 	c := closesignal.New(closesignal.Config{URL: cfg.URL, TokenFile: cfg.TokenFile, Actor: cfg.Actor, SpoolDir: cfg.SpoolDir, Attempts: 1})
 	go c.Run(context.Background(), 30*time.Second)
-	bus.Subscribe("ops-close", opsCloseSubscriber{c}, lifecycle.Exited, lifecycle.Closed, lifecycle.Checkpoint)
+	bus.Subscribe("ops-close", &opsCloseSubscriber{c: c, exited: map[string]bool{}}, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Checkpoint)
 	return nil
 }
 
-type opsCloseSubscriber struct{ c *closesignal.Consumer }
+type opsCloseSubscriber struct {
+	c      *closesignal.Consumer
+	mu     sync.Mutex
+	exited map[string]bool // Session+Incarnation of every exit already handled
+	order  []string
+}
 
-func (s opsCloseSubscriber) Handle(ctx context.Context, e lifecycle.Event) error {
+func incarnationKey(e lifecycle.Event) string {
+	return fmt.Sprintf("%s|%d", e.Session, e.Incarnation.UnixNano())
+}
+
+func (s *opsCloseSubscriber) Handle(ctx context.Context, e lifecycle.Event) error {
+	if e.Kind == lifecycle.Closed {
+		// Archiving a stopped session emits Closed without a fresh Exited; archiving a running
+		// one is preceded by its Exited. Report a close only when no exit covered the incarnation.
+		s.mu.Lock()
+		covered := s.exited[incarnationKey(e)]
+		s.mu.Unlock()
+		if covered {
+			return nil
+		}
+	}
 	ev, ok := closeEventFor(e)
 	if !ok {
 		return nil
 	}
-	return s.c.Handle(ctx, ev)
+	if err := s.c.Handle(ctx, ev); err != nil {
+		return err
+	}
+	if e.Kind == lifecycle.Exited {
+		s.mu.Lock()
+		k := incarnationKey(e)
+		if !s.exited[k] {
+			s.exited[k] = true
+			s.order = append(s.order, k)
+			if len(s.order) > 4096 {
+				delete(s.exited, s.order[0])
+				s.order = s.order[1:]
+			}
+		}
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 // closeEventFor maps a lifecycle event to a close signal. Detached and Reattached are never
@@ -79,13 +115,13 @@ func closeEventFor(e lifecycle.Event) (closesignal.Event, bool) {
 			return out, false
 		}
 		out.Kind = closesignal.Compaction
+	case lifecycle.Detached:
+		// The host is going down and leaves the agent running: closesignal drops it.
+		out.Kind = closesignal.Detach
 	case lifecycle.Closed:
-		// A session archived by its launcher, the owner or the system: if the agent's exit
-		// already closed this incarnation in Ops, this is a no-op there.
-		out.Kind = closesignal.Supervisor
-		if out.LastStatus == "" {
-			out.LastStatus = "session closed by " + e.Actor
-		}
+		// Archived with no exit handled for this incarnation (the subscriber dedupes).
+		out.Kind = closesignal.Exit
+		out.LastStatus = "closed by " + e.Actor
 	case lifecycle.Exited:
 		switch {
 		case e.Reason == lifecycle.ReasonKill || e.Signal != "":
