@@ -76,5 +76,13 @@ dependencies are verified and the owner approves.
   paths remain follow-ups.
 - Verify real Claude and Codex wrappers before scheduling cutover. A
   production-data backup rehearsal is still pending.
-- Substrate BOM pins chat v0.2.0, while the preserved Seat Host engine needs
-  v0.4.0. Resolve that upstream pin before enabling the BOM check as a CI gate.
+- Seat Host chat and adapter ports are in v2 (checked against Seat Host main 8d2d7fb,
+  2026-12-17): agent/chat v0.4.1 (`b25e259`, a steered message is always shown in its run),
+  the Surface app's bearer key (`011efd2`, `internal/host/surfaceauth.go`: key file
+  `Config.SurfaceKeyFile`, default `<root>/secrets/surface.key`) and the claude, codex and agy
+  adapter profiles (`72e58ed`, `internal/host/adapters.go`; `internal/acp` is identical).
+  agy under `auto` still asks before irreversible actions and relies on the host answering
+  them (Seat Host `autoallow.go`), so agy seats need the approvals hard floor, which v2 does
+  not have yet.
+- Substrate's BOM pinned agent/chat v0.4.0 while v2 needs v0.4.1; hollis-labs/substrate#110
+  moves it. Until that merges, resolve the pin before enabling the BOM check as a CI gate.

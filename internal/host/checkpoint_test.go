@@ -231,14 +231,15 @@ func TestMaintenanceNativeStrictResumeAndHandoff(t *testing.T) {
 			if _, err := h.Stop(s.rec.ID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "foreign-native", StrictResume: true, PendingHandoff: "handoff retained"}); err != nil {
+			// Strict with no handoff: a failed resume is an error, and nothing is lost.
+			if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "foreign-native", StrictResume: true}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := h.Start(s.rec.ID); err == nil || !strings.Contains(err.Error(), "strict resume") {
 				t.Fatalf("strict resume = %v", err)
 			}
-			if s.record().NativeRef != "foreign-native" || s.record().PendingHandoff != "handoff retained" || s.status().State != StateStopped {
-				t.Fatal("strict failure lost native selection or checkpoint")
+			if s.record().NativeRef != "foreign-native" || s.status().State != StateStopped {
+				t.Fatal("strict failure lost native selection")
 			}
 			// Operator rollback resumes the exact original ID, without a fresh fallback.
 			if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: original.NativeRef, StrictResume: true, PendingHandoff: "checkpoint"}); err != nil {
@@ -611,7 +612,47 @@ func TestStrictResumeSameAgentStillFails(t *testing.T) {
 	}
 }
 
-func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
+// A seat that moved runtime (Codex to agy) starts fresh even under strict resume, keeps its held
+// cards and remembers the old native session (seat-host 981bc60: cerberus-lead, 2026-12-05).
+func TestRuntimeSwitchStartsFreshAndKeepsHeldCards(t *testing.T) {
+	h := testHost(t)
+	svc := checkpointService(t, h, memstore.NewControl(), nil)
+	s := checkpointSession(t, h, svc, "designer")
+	ctx := context.Background()
+	if _, err := h.SetMaintenance(ctx, s.rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Stop(s.rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "codex-ref", StrictResume: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.rec.AgentInfo = json.RawMessage(`{"name":"@agentclientprotocol/codex-acp"}`)
+	s.rec.HeldCards = append(s.rec.HeldCards, "cd_held")
+	s.mu.Unlock()
+	if _, err := h.Start(s.rec.ID); err != nil {
+		t.Fatalf("start after a runtime switch = %v", err)
+	}
+	r := s.record()
+	if r.NativeRef == "codex-ref" || r.NativeRef == "" || r.StrictResume {
+		t.Fatalf("native %q strict %v", r.NativeRef, r.StrictResume)
+	}
+	if r.PreviousNative != "@agentclientprotocol/codex-acp:codex-ref" {
+		t.Fatalf("previous native = %q", r.PreviousNative)
+	}
+	if len(r.HeldCards) != 1 || r.HeldCards[0] != "cd_held" {
+		t.Fatalf("held cards = %v", r.HeldCards)
+	}
+	if agentName(r.AgentInfo) != "fake-acp" {
+		t.Fatalf("agent info = %s", r.AgentInfo)
+	}
+}
+
+// The explicit handoff path still works after a switch: the selected native session is kept as
+// the previous one and the handoff stays pending for the first turn.
+func TestRuntimeSwitchWithExplicitHandoffStillWorks(t *testing.T) {
 	h := testHost(t)
 	svc := checkpointService(t, h, memstore.NewControl(), nil)
 	s := checkpointSession(t, h, svc, "designer")
@@ -621,20 +662,16 @@ func TestRuntimeSwitchRequiresExplicitHandoff(t *testing.T) {
 	}
 	s.update(func(r *Record) {
 		r.NativeRef = "saved"
-		r.StrictResume = true
 		r.AgentInfo = json.RawMessage(`{"name":"other"}`)
 	})
-	if _, err := h.Start(id); err == nil || s.record().NativeRef != "saved" {
-		t.Fatal("runtime switch lost the previous reference")
-	}
 	if _, err := h.SetMaintenance(context.Background(), id, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.SetNative(id, NativeState{StrictResume: true, PendingHandoff: "continue"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Start(id); err != nil || s.record().PreviousNative != "other:saved" {
-		t.Fatal("handoff", err)
+	if _, err := h.Start(id); err != nil || s.record().PreviousNative != "other:saved" || s.record().PendingHandoff != "continue" {
+		t.Fatalf("handoff start = %v, record %+v", err, s.record())
 	}
 }
 
@@ -690,5 +727,33 @@ func TestInstallationFencesAdmissionsAndPreservesChat(t *testing.T) {
 	r := s.record()
 	if r.NativeRef != "" || !r.StrictResume || r.PreviousNative == "" || r.MaintenanceHold || r.ConversationID != original.ConversationID || busy.status().State != StateRunning {
 		t.Fatal("unsafe change")
+	}
+}
+
+// CW-20261204-0014 (seat-host d6fbad7): a strict resume that fails while a handoff is pending
+// starts a fresh native session, keeps the handoff for the first turn and clears strict.
+func TestStrictResumeFallsBackWithPendingHandoff(t *testing.T) {
+	for _, seat := range []string{"designer", "skills"} {
+		t.Run(seat, func(t *testing.T) {
+			h := testHost(t)
+			svc := checkpointService(t, h, memstore.NewControl(), nil)
+			s := checkpointSession(t, h, svc, seat)
+			ctx := context.Background()
+			if _, err := h.SetMaintenance(ctx, s.rec.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Stop(s.rec.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.SetNative(s.rec.ID, NativeState{NativeRef: "never-saved", StrictResume: true, PendingHandoff: "handoff retained"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Start(s.rec.ID); err != nil {
+				t.Fatalf("strict resume with handoff = %v", err)
+			}
+			if r := s.record(); r.NativeRef == "never-saved" || r.NativeRef == "" || r.PendingHandoff != "handoff retained" || r.StrictResume {
+				t.Fatalf("fallback record = native %q handoff %q strict %v", r.NativeRef, r.PendingHandoff, r.StrictResume)
+			}
+		})
 	}
 }

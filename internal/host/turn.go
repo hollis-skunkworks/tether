@@ -54,7 +54,10 @@ type turn struct {
 	q        []chatstream.Event
 	ended    bool
 	consumed bool
-	perms    map[string]permReq
+	// eventsDone is closed when the chat service has taken the terminal event (Events returned),
+	// so a generation change announced after it cannot abort a run the service has not ended.
+	eventsDone chan struct{}
+	perms      map[string]permReq
 
 	// telemetry
 	started          time.Time
@@ -94,6 +97,7 @@ func newTurn(s *session, conn *acp.Conn, sid, runID, provider, model string) *tu
 		partKinds: map[string]string{}, streamed: map[string]bool{},
 	}
 	t.cond = sync.NewCond(&t.mu)
+	t.eventsDone = make(chan struct{})
 	return t
 }
 
@@ -381,6 +385,7 @@ func (t *turn) Events() iter.Seq2[chatstream.Event, error] {
 		}
 		t.consumed = true
 		t.mu.Unlock()
+		defer close(t.eventsDone)
 		for {
 			t.mu.Lock()
 			for len(t.q) == 0 && !t.ended {
