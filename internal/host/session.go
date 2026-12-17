@@ -464,11 +464,18 @@ func (s *session) start(rec Record, forTurn bool) error {
 		} `json:"modes"`
 	}
 	resumed, replaced, cont := false, false, rec.Continue
+	switched, strictFallback := false, false
 	if was, now := agentName(rec.AgentInfo), agentName(init.AgentInfo); rec.NativeRef != "" && was != "" && now != "" && was != now {
-		// Only the operator can authorize loss of native context.
-		return fail(errors.New("runtime changed. Stop and select a fresh session with a handoff before switching runtimes"))
+		// The seat moved runtime (say Codex to agy): the native session belongs to the old agent,
+		// which this one cannot read, so a resume (strict or not) can only fail and would leave
+		// the session stopped for good (cerberus-lead, 2026-12-05). Start fresh from the seat's
+		// continuity files; the record (conversation, queue, held cards) is kept and the old ref
+		// is remembered in previous_native ("<agent>:<ref>"), so nothing is lost.
+		s.h.log.Warn("runtime switched; the native session belongs to the previous agent, starting a fresh ACP session", "session", rec.ID, "from", was, "to", now, "native_ref", rec.NativeRef)
+		switched = true
+		replaced, cont = true, seat.Shape == seats.Continuity || rec.Continue
 	}
-	if rec.NativeRef != "" {
+	if rec.NativeRef != "" && !switched {
 		rp := map[string]any{"sessionId": rec.NativeRef}
 		for k, v := range params {
 			rp[k] = v
@@ -485,10 +492,18 @@ func (s *session) start(rec Record, forTurn bool) error {
 			_, resumeErr = c.Call(ctx, "session/resume", rp, &sess)
 		}
 		if err := resumeErr; err != nil {
-			if rec.StrictResume {
+			if rec.StrictResume && rec.PendingHandoff == "" {
 				return fail(fmt.Errorf("strict resume: %w", err))
 			}
-			s.h.log.Warn("resume failed; starting a fresh ACP session", "session", rec.ID, "err", err)
+			if rec.StrictResume {
+				// CW-20261204-0014: a runtime switch selected a native session that was never saved
+				// (Codex returns -32603). The pending handoff carries the context, so start a fresh
+				// session and keep the handoff for its first turn.
+				s.h.log.Warn("strict resume failed with a pending handoff; starting a fresh ACP session and keeping the handoff", "session", rec.ID, "err", err)
+				strictFallback = true
+			} else {
+				s.h.log.Warn("resume failed; starting a fresh ACP session", "session", rec.ID, "err", err)
+			}
 			replaced, cont = true, seat.Shape == seats.Continuity
 		} else {
 			resumed = true
@@ -542,6 +557,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
 	}
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
+	if switched || strictFallback {
+		s.rec.StrictResume = false // the selected ref is gone or belongs to the previous runtime
+	}
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	s.rec.Steering = init.Meta.Steering.Supported
 	conv := s.rec.ConversationID
@@ -815,7 +833,7 @@ func (s *session) settleStopped() error {
 // turnDone records a finished turn: telemetry, the session's cost, and (under a shim) how far
 // the journal is kept.
 func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
-	defer s.flushReplaced()
+	defer s.flushReplacedAfter(t)
 	s.mu.Lock()
 	if s.cur == t {
 		s.cur = nil
@@ -909,6 +927,26 @@ func promptBlocks(seat seats.Seat, tn chat.Turn, cont bool) []any {
 		blocks = append(blocks, map[string]any{"type": "text", "text": "<app-context>" + string(tn.Context) + "</app-context>"})
 	}
 	return append(blocks, map[string]any{"type": "text", "text": tn.Text})
+}
+
+// flushReplacedAfter announces a pending replacement once the chat service has taken the turn's
+// terminal event. The announcement bumps the conversation generation, which aborts a run the
+// service still counts as active; announcing straight after the agent's reply raced the service's
+// own ending of the run (seat-host 1b042b9 fixed the start; this closes the same window at the end).
+func (s *session) flushReplacedAfter(t *turn) {
+	s.mu.Lock()
+	pending := s.replacedPending != ""
+	s.mu.Unlock()
+	if !pending {
+		return
+	}
+	go func() {
+		select {
+		case <-t.eventsDone:
+		case <-time.After(5 * time.Second): // the run was never consumed (the service gave up on it)
+		}
+		s.flushReplaced()
+	}()
 }
 
 // flushReplaced announces a pending native-session replacement to the chat service.

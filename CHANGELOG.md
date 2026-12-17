@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Port of seat-host d6fbad7, the part not already in v2 (the approvals hard floor landed in #675):
+  a strict resume that fails while a handoff is pending starts a fresh native session, keeps the
+  handoff for the first turn and clears strict (CW-20261204-0014). Strict with no handoff still
+  fails and loses nothing. Seat messaging limits, wake and routing are not ported, by plan
+  (shared-services messaging).
+- Port of seat-host 1b042b9 (a replaced native session is announced after the turn that caused it):
+  v2 already carried it; it still lost the race at the end of the turn (the announcement bumps the
+  conversation generation and could abort a run the chat service had not yet ended, 3 of 150 runs of
+  `TestTurnThatReplacesTheNativeSessionIsNotCancelled`). The announcement now waits until the service
+  has taken the run's terminal event (0 of 300).
+- Port of seat-host 981bc60 (owner plan CW-20261216-0001 #31000): a seat that moved runtime
+  (Codex to agy) starts a fresh ACP session from its continuity files instead of refusing to start.
+  The record (conversation, queue, held cards) is kept, `strict_resume` is cleared and the old
+  native session is remembered in `previous_native` (`<agent>:<ref>`). This replaces v2's refusal
+  ("Only the operator can authorize loss of native context"): nothing is lost, and a refusal left
+  the session stopped for good. The same agent still fails a strict resume it cannot read.
+- Port of seat-host e5a7c9a: an agent-started run has a `run_agent_` id of its own in the host's
+  run records (v2 already issued it; the run-record test now guards it, so nothing downstream that
+  keys decisions by run can see two runs of a session share an empty id).
 - **CI builds on our self-hosted runners and embeds `vcs.revision`.** Pins Substrate `go-app-build` to e450ffe (self-hosted test and build jobs, `-buildvcs` so the binary reports its commit, setup-go cache off) and Go 1.26.12; ported from Seat Host 7484d15/ae4ca82.
 - **Busy means the agent is working on a turn.** The host declares the Claude adapter's AIR
   capabilities `backgroundSubagents` and `asyncTasks`: a run ends at the agent's reply even while
