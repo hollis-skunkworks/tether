@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/hollis-skunkworks/tether/internal/host"
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/shim"
 	"github.com/hollis-skunkworks/tether/internal/terminalhost"
 )
@@ -140,6 +142,8 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	defer bus.Close(10 * time.Second)
+	journal := lifecycle.NewJournal(2000, strconv.FormatInt(time.Now().UnixNano(), 36))
+	bus.Subscribe("journal", journal)
 	hcfg.Lifecycle = bus
 	db, err := database.Named(app, "chat").Get()
 	if err != nil {
@@ -186,6 +190,14 @@ func serve(ctx context.Context, app *module.App) error {
 		scopes.Route("*", "/installations", "tether.install")
 		mounts = append(mounts, httphost.Mount{Pattern: "/installations", Handler: installed, Raw: true})
 	}
+	// The launch API is its own surface under its own scope: a launcher key needs tether.launch and
+	// does not reach the owner routes (keys that should reach both hold tether.*).
+	launcher, err := h.NewLauncher(journal)
+	if err != nil {
+		return err
+	}
+	scopes.Route("*", "/launch/v1/*", "tether.launch")
+	mounts = append(mounts, httphost.Mount{Pattern: "/launch/v1/", Handler: http.StripPrefix("/launch/v1", launcher.Handler()), Raw: true})
 	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {
