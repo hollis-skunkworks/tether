@@ -136,3 +136,15 @@ func TestOffUnlessConfigured(t *testing.T) {
 		}
 	}
 }
+
+func TestSameEventHandledAgainIsOneSpoolEntry(t *testing.T) {
+	f := &fakeOps{status: 503}
+	c, spool := setup(t, f)
+	e := Event{Session: "s1", Kind: Exit, StartedAt: time.Unix(5, 0)}
+	for range 3 {
+		_ = c.Handle(context.Background(), e)
+	}
+	if spooled(t, spool) != 1 {
+		t.Fatal(spooled(t, spool))
+	}
+}

@@ -17,7 +17,18 @@ and removed once Ops accepts it. `Run` drains events a crash left behind. A refu
 arguments) is not retried; the entry moves to `SpoolDir/rejected`. Off unless `URL` and `TokenFile` are
 both set; the token is read at each attempt and never logged.
 
-Wiring for S05's lifecycle code: call `Handle` once per ended incarnation from the place that observes
-the process end (including a supervisor that sees a process disappear), pass the incarnation start, and
-start `go c.Run(ctx, 30*time.Second)` once at boot. Pull side (`started_at`, `process_alive` on the
-launcher status view) belongs with the status handler.
+Wiring: `cmd/tether/lifecycle_opsclose.go` is the lifecycle module `ops-close` (S05's `registerLifecycleModule`).
+It subscribes to `session.exited`, `session.closed` and `session.checkpoint` and maps them: exit, crash and
+stop become `exit`; a signal or `kill` becomes `kill`; `expired` and `supervisor` map to themselves; `closed`
+becomes `supervisor` (a no-op in Ops when the exit already closed that incarnation); a checkpoint with a
+transcript pointer becomes `compaction`. `detached` and `reattached` are not subscribed, so a host that leaves
+agents running closes nothing. The bus retries with backoff; the spool survives a host restart.
+
+Config block (absent or empty means off; only one of url/token_file is a start error):
+
+```json
+"ops_close": {"url": "https://ops.example/mcp", "token_file": "/run/secrets/ops-close",
+              "actor": "msg://service/tether/<host>", "spool_dir": "/var/lib/tether/ops-close"}
+```
+
+Pull side (`started_at`, `process_alive` on the launcher status view) belongs with S05's status handler.

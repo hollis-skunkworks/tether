@@ -123,7 +123,7 @@ func (c *Consumer) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Drain makes one pass over the spool, oldest first.
+// Drain makes one pass over the spool.
 func (c *Consumer) Drain(ctx context.Context) {
 	files, _ := filepath.Glob(filepath.Join(c.cfg.SpoolDir, "*.json"))
 	for _, f := range files {
@@ -145,7 +145,8 @@ func (c *Consumer) spool(e Event) (string, error) {
 	}
 	raw, _ := json.Marshal(e)
 	sum := sha256.Sum256(raw)
-	name := fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), hex.EncodeToString(sum[:6]))
+	// Named by content, so the same event handled again (a retry by the caller) is one entry.
+	name := hex.EncodeToString(sum[:12]) + ".json"
 	if err := os.MkdirAll(c.cfg.SpoolDir, 0o700); err != nil {
 		return "", err
 	}
