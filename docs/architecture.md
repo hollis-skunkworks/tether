@@ -67,6 +67,8 @@ patterns through `surface_tools`. An empty list grants no tools.
 | `POST /sessions/{id}/reset`, `/restore` | Reset continuity or restore an archived session |
 | `DELETE /sessions/{id}` | Archive a session |
 | `GET /sessions/{id}/logs` | Peek at stderr |
+| `GET /approvals` | Every live session's pending tool approvals in one list (`{approvals:[{session, seat, seat_name, title, conversation_id, approval_id, run_id, tool, description, input, standing, always, expires_at, seq}]}`), oldest first |
+| `POST /approvals/answer` | Answer several at once: `{approvals:[{conversation_id, approval_id}], decision:"allow"\|"deny", scope?:"once"\|"conversation"\|"always"}` → `{results:[{conversation_id, approval_id, error?}]}`. A standing scope falls back to once when the approval is asked every time |
 | `/chat/v1/*` | Attach, replay or stream events, send turns, interrupt and answer per-conversation approval events |
 | `POST /session-mcp/{id}` | Optional upstream MCP proxy using the session credential |
 | `POST /mcp` | Substrate-hosted Tether MCP tools |

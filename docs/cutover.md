@@ -82,7 +82,7 @@ dependencies are verified and the owner approves.
   `Config.SurfaceKeyFile`, default `<root>/secrets/surface.key`) and the claude, codex and agy
   adapter profiles (`72e58ed`, `internal/host/adapters.go`; `internal/acp` is identical).
   agy under `auto` still asks before irreversible actions and relies on the host answering
-  them (Seat Host `autoallow.go`), so agy seats need the approvals hard floor, which v2 does
-  not have yet.
+  them (Seat Host `autoallow.go`), so agy seats rely on the approvals hard floor, which v2 now
+  has (`docs/approvals-floor.md`).
 - Substrate's BOM pinned agent/chat v0.4.0 while v2 needs v0.4.1; hollis-labs/substrate#110
   moves it. Until that merges, resolve the pin before enabling the BOM check as a CI gate.
