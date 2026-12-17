@@ -214,7 +214,7 @@ func serve(ctx context.Context, app *module.App) error {
 	// route that changes anything.
 	scopes.Route("*", "/presence/v1/*", "tether.presence")
 	mounts = append(mounts, httphost.Mount{Pattern: "/presence/v1/", Handler: http.StripPrefix("/presence/v1", launcher.PresenceHandler()), Raw: true})
-	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/chat/v1/"} {
+	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/approvals", "/approvals/", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {
 			pattern += "/*"

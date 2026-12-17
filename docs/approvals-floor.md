@@ -39,3 +39,7 @@ In the `tether` settings:
 ## Ratchet and roll back
 
 Add entries to `floor` to ratchet. To fall back to the approvals queue for everything, set `approvals: ask` (the floor still applies).
+
+## The queue
+
+Requests that reach step 3 are pending approvals. `GET /approvals` lists them across all live sessions and `POST /approvals/answer` answers them in bulk (Agent Chat's approvals modal and Requests window use these; the focused chat still answers inline through `/chat/v1`). Both sit under the `tether.session` scope. A call the floor refused or the unattended auto-allow answered is never pending, so it never appears here.
