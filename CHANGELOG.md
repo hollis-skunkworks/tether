@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **CI builds on our self-hosted runners and embeds `vcs.revision`.** Pins Substrate `go-app-build` to e450ffe (self-hosted test and build jobs, `-buildvcs` so the binary reports its commit, setup-go cache off) and Go 1.26.12; ported from Seat Host 7484d15/ae4ca82.
 - **Busy means the agent is working on a turn.** The host declares the Claude adapter's AIR
   capabilities `backgroundSubagents` and `asyncTasks`: a run ends at the agent's reply even while
   background work goes on. A turn the agent starts by itself is published as a run of its own

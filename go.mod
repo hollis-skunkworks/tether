@@ -1,11 +1,12 @@
 module github.com/hollis-skunkworks/tether
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/creack/pty v1.1.24
 	github.com/hollis-labs/libs/agent/chat v0.4.1
 	github.com/hollis-labs/libs/mcp/plugin-mcp v0.10.0
+	github.com/hollis-labs/libs/security/auth v0.4.0
 	github.com/hollis-labs/libs/ui/ui-go v0.5.0
 	github.com/hollis-labs/substrate v0.1.1-0.20261201041533-da1d39968ab5
 	github.com/spf13/cobra v1.10.2
@@ -29,7 +30,6 @@ require (
 	github.com/hollis-labs/libs/core/panics v0.1.0 // indirect
 	github.com/hollis-labs/libs/core/store v0.1.0 // indirect
 	github.com/hollis-labs/libs/core/util v0.11.1 // indirect
-	github.com/hollis-labs/libs/security/auth v0.4.0 // indirect
 	github.com/hollis-labs/libs/security/redact v0.2.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
