@@ -14,6 +14,7 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 
 	"github.com/hollis-skunkworks/tether/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
@@ -104,6 +105,11 @@ func (s *session) reattach() {
 	s.conn, s.seat, s.agentInfo = c, seat, rec.AgentInfo
 	s.mcpToken, s.mcpTools = rec.MCPToken, s.reattachGrant(rec, seat)
 	s.startedAt, s.lastEvent = now, now
+	if !rec.Incarnation.IsZero() {
+		s.startedAt = rec.Incarnation // the same agent run: a reattach is not a new incarnation
+	} else {
+		s.rec.Incarnation = now
+	}
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
 		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
 		t.prevCost = s.lastCost
@@ -113,6 +119,7 @@ func (s *session) reattach() {
 	go func() { <-c.Done(); s.exited(c) }()
 	close(ready)
 	s.h.log.Info("reattached to an agent that outlived the restart", "session", rec.ID, "pid", c.PID(), "turn_in_flight", t != nil)
+	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Reattached, "", nil))
 	if t != nil {
 		meta, _ := json.Marshal(map[string]any{"auto": "The rest of a reply the agent finished while the seat host restarted"})
 		go func() {

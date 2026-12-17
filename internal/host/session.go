@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 
 	"github.com/hollis-skunkworks/tether/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/rolling"
 	"github.com/hollis-skunkworks/tether/internal/seats"
 )
@@ -32,6 +34,14 @@ const (
 
 // Record is what is persisted about a session.
 type Record struct {
+	// LaunchID and LaunchContext come from the open call of a launched session.
+	LaunchID      string            `json:"launch_id,omitempty"`
+	LaunchContext map[string]string `json:"launch_context,omitempty"`
+	// LaunchFacts are identifiers pre-start hooks recorded (for example token_jti).
+	LaunchFacts map[string]string `json:"launch_facts,omitempty"`
+	// Incarnation is when the current (or last) agent run started; it survives a host restart
+	// that leaves the agent running, so a reattach is not a new incarnation.
+	Incarnation time.Time `json:"incarnation,omitzero"`
 	// MaintenanceHold blocks turns while the operator checkpoints or changes runtime.
 	MaintenanceHold        bool      `json:"maintenance_hold"`
 	MaintenanceQueuePaused bool      `json:"maintenance_queue_paused,omitempty"`
@@ -123,6 +133,38 @@ type session struct {
 	bgVer      uint64     // bumped on each change of bg
 	bgSent     uint64     // the bg version last published
 	bgPub      sync.Mutex // serializes background publishes
+}
+
+var launchEnvName = regexp.MustCompile(`^TETHER_[A-Z][A-Z0-9_]{0,40}$`)
+
+// event builds a lifecycle event for this session's current incarnation.
+func (s *session) event(kind lifecycle.Kind, reason string, mut func(*lifecycle.Event)) lifecycle.Event {
+	s.mu.Lock()
+	r := s.rec
+	e := lifecycle.Event{Kind: kind, Session: r.ID, Seat: r.Seat, LaunchID: r.LaunchID, Context: cloneContext(r.LaunchContext),
+		Incarnation: r.Incarnation, Reason: reason, TranscriptRef: s.h.transcriptRef(r)}
+	s.mu.Unlock()
+	if mut != nil {
+		mut(&e)
+	}
+	return e
+}
+
+var factNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// setFact records an identifier a pre-start hook produced (see lifecycle.PreStart.Facts).
+func (s *session) setFact(k, v string) {
+	if !factNameRE.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
+		return
+	}
+	s.update(func(r *Record) {
+		if r.LaunchFacts == nil {
+			r.LaunchFacts = map[string]string{}
+		}
+		if len(r.LaunchFacts) < 16 {
+			r.LaunchFacts[k] = v
+		}
+	})
 }
 
 func newSession(h *Host, rec Record) *session {
@@ -324,6 +366,20 @@ func (s *session) start(rec Record, forTurn bool) error {
 	if s.h.cfg.SurfaceMCP != "" {
 		env = withDefaultEnv(env, "MCP_TOOL_TIMEOUT", SurfaceToolTimeout)
 	}
+	env = withDefaultEnv(env, "TETHER_SESSION_ID", rec.ID)
+	if rec.LaunchID != "" {
+		env = withDefaultEnv(env, "TETHER_LAUNCH_ID", rec.LaunchID)
+	}
+	for k, v := range rec.LaunchContext {
+		if name := "TETHER_" + strings.ToUpper(k); launchEnvName.MatchString(name) {
+			env = withDefaultEnv(env, name, v)
+		}
+	}
+	// Hooks (for example the per-launch token holder) add environment paths before the agent
+	// exists; a failing hook never fails the start.
+	for k, v := range s.h.cfg.Lifecycle.PreStart(context.Background(), lifecycle.PreStart{Session: rec.ID, Seat: rec.Seat, LaunchID: rec.LaunchID, Context: rec.LaunchContext, Resumed: rec.NativeRef != "", Facts: func(k, v string) { s.setFact(k, v) }}) {
+		env = withDefaultEnv(env, k, v)
+	}
 	mcp, err := seat.MCPServers()
 	if err != nil {
 		return err
@@ -478,6 +534,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	s.conn, s.seat, s.agentInfo = c, seat, init.AgentInfo
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
+	s.rec.Incarnation = s.startedAt
 	if replaced {
 		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
 	}
@@ -494,6 +551,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 		_ = s.h.persist()
 	}
 	s.h.log.Info("session running", "session", rec.ID, "acp_session", sess.SessionID, "resumed", resumed, "pid", c.PID())
+	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Started, "", nil))
 	if replaced && conv != "" {
 		s.mu.Lock()
 		s.replacedPending = conv
@@ -514,10 +572,18 @@ func (s *session) exited(c *acp.Conn) {
 	s.conn = nil
 	if errors.Is(c.Err(), acp.ErrDetached) {
 		s.mu.Unlock()
+		s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Detached, "", nil))
 		return // the host is going; the agent goes on under its shim
 	}
 	s.rec.Shim = nil
 	unexpected := !s.stopping && !s.rec.Archived
+	exitReason, exitStatus := lifecycle.ReasonStop, "stopped by the host"
+	if unexpected {
+		exitReason, exitStatus = lifecycle.ReasonExit, "the agent exited"
+		if err := c.Err(); err != nil {
+			exitReason, exitStatus = lifecycle.ReasonCrash, "the agent exited with an error: "+err.Error()
+		}
+	}
 	var wait time.Duration
 	if unexpected {
 		s.crashed = true
@@ -538,6 +604,7 @@ func (s *session) exited(c *acp.Conn) {
 	s.clearBackground()
 	_ = s.h.persist()
 	s.h.log.Info("agent exited", "session", s.rec.ID, "err", c.Err())
+	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Exited, exitReason, func(e *lifecycle.Event) { e.LastStatus = exitStatus }))
 	if unexpected && wait > 0 && !s.h.detaching.Load() {
 		s.h.log.Info("restarting the agent", "session", s.rec.ID, "in", wait)
 		go func() {
@@ -594,6 +661,11 @@ func (s *session) stop() {
 		s.conn = nil
 	}
 	s.mu.Unlock()
+	if c != nil {
+		// exited() may have run first or lost the race to the lines above; the bus delivers one
+		// event of this key once per subscriber either way.
+		s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Exited, lifecycle.ReasonStop, func(e *lifecycle.Event) { e.LastStatus = "stopped by the host" }))
+	}
 }
 
 // --- chat.Runner ---
