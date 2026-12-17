@@ -37,11 +37,11 @@ if args.codex or args.codex_model:
 # Each profile names an adapter (default: its id) and an ACP session mode. Tether refuses a mode that
 # skips asking (Claude auto and bypassPermissions, Codex agent and agent-full-access), so none is offered.
 if args.codex_work or args.codex_work_model:
-    catalog["profiles"].append({"id":"codex-work","adapter":"codex","mode":"workspace-write","label":"Codex · works in its workspace; other writes and the network are asked","model":"account default","models":args.codex_work_model or args.codex_model})
+    catalog["profiles"].append({"id":"codex-work","adapter":"codex","mode":"workspace-write","label":"Codex · works in its workspace","model":"account default","models":args.codex_work_model or args.codex_model})
 if args.claude or args.claude_model:
-    catalog["profiles"].append({"id":"claude","mode":"acceptEdits","label":"Claude · works in its workspace; shell and other tools are asked","model":"account default","models":args.claude_model})
+    catalog["profiles"].append({"id":"claude","mode":"acceptEdits","label":"Claude · works in its workspace","model":"account default","models":args.claude_model})
 if args.agy or args.agy_model:
-    catalog["profiles"].append({"id":"agy","mode":"default","label":"Agy · asks before edits and commands","model":"account default","models":args.agy_model})
+    catalog["profiles"].append({"id":"agy","mode":"default","label":"Agy · asks before editing","model":"account default","models":args.agy_model})
 for name in sorted(files):
     match=re.fullmatch(r"seats/([a-z][a-z0-9-]{0,47})/seat.yaml",name)
     if not match:

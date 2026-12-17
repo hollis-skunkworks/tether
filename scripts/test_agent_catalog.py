@@ -59,7 +59,11 @@ class AgentCatalog(unittest.TestCase):
         self.assertEqual(ps["agy"]["mode"], "default")
         for p in ps.values():
             self.assertNotIn(p.get("mode"), ("auto", "bypassPermissions", "agent", "agent-full-access"))
-        self.assertIn("works in its workspace", ps["claude"]["label"])
+        self.assertEqual(ps["claude"]["label"], "Claude · works in its workspace")
+        self.assertEqual(ps["codex-work"]["label"], "Codex · works in its workspace")
+        self.assertEqual(ps["agy"]["label"], "Agy · asks before editing")
+        for p in ps.values():
+            self.assertLessEqual(len(p["label"]), 40)  # the install dialog shows each on one button
         self.assertEqual(ps["codex-work"]["models"], catalog(self.root, "--codex-work", "--codex-model", "sol")["profiles"][1]["models"])
 
     def test_a_model_list_alone_turns_the_profile_on(self):
