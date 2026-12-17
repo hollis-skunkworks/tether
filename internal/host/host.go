@@ -96,6 +96,8 @@ type Host struct {
 	answersStop chan struct{}
 	answersOnce sync.Once
 
+	ops opsActors // per-session Ops token holders (opsactor.go)
+
 	detaching atomic.Bool // shutting down with agents left running under their shims
 	closing   atomic.Bool // Shutdown began: no agent starts any more
 	closed    atomic.Bool // Shutdown ended: nothing more is written
@@ -411,6 +413,9 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 		return Status{}, err
 	}
 	s.update(func(r *Record) { r.ConversationID = v.ConversationID })
+	// The id exists before the agent starts: start its Ops token holder first (waits up to 20s, never fails
+	// the open), so this answer carries token_jti.
+	h.startOpsActor(seatID, s.rec.ID, opsActorFirstTokenWait)
 	go func() { _ = s.ensureRunning() }()
 	return s.status(), nil
 }
@@ -522,6 +527,7 @@ func (h *Host) Archive(id string) error {
 	s.pauseQueue(true)
 	s.stop()
 	s.update(func(r *Record) { r.Archived = true })
+	go h.revokeOpsActor(s.rec.Seat, id)
 	return nil
 }
 
@@ -662,6 +668,7 @@ func (h *Host) BeginShutdown() {
 
 func (h *Host) Shutdown() {
 	h.closing.Store(true)
+	h.stopAllOpsActors()
 	// Closed under persistMu: a persist that began before Shutdown ends has finished writing when
 	// it returns, and none starts after (an agent's exit handler can still be on its way).
 	defer func() {

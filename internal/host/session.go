@@ -167,6 +167,9 @@ type Status struct {
 	LastError   string          `json:"last_error,omitempty"`
 	ActiveRun   string          `json:"active_run,omitempty"`
 	Agent       json.RawMessage `json:"agent_info,omitempty"`
+	// TokenJTI is the id of the first Ops token the session's holder issued (an identifier, never a
+	// credential); empty when the session has no holder.
+	TokenJTI string `json:"token_jti,omitempty"`
 }
 
 func (s *session) status() Status {
@@ -174,6 +177,7 @@ func (s *session) status() Status {
 	defer s.mu.Unlock()
 	st := Status{Record: s.recordLocked(), LastError: s.lastErr, Agent: s.agentInfo}
 	st.MCPToken = "" // persisted for reattach, never advertised by the session API
+	st.TokenJTI = s.h.ActorFirstJTI(st.ID)
 	if !s.startedAt.IsZero() && s.conn != nil {
 		t := s.startedAt
 		st.StartedAt = &t
@@ -318,6 +322,8 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	prof := profileFor(seat.ACP.Adapter)
 	env = withProfileEnv(env, prof)
+	// The agent's Ops credentials come from a holder outside it; it gets only the token file's path.
+	env = append(env, s.h.startOpsActor(rec.Seat, rec.ID, opsActorFirstTokenWait)...)
 	if seat.ACP.Adapter == "codex" && s.h.cfg.CodexPath != "" {
 		env = withDefaultEnv(env, "CODEX_PATH", s.h.cfg.CodexPath)
 	}
@@ -538,6 +544,7 @@ func (s *session) exited(c *acp.Conn) {
 	s.clearBackground()
 	_ = s.h.persist()
 	s.h.log.Info("agent exited", "session", s.rec.ID, "err", c.Err())
+	s.h.stopOpsActor(s.rec.ID)
 	if unexpected && wait > 0 && !s.h.detaching.Load() {
 		s.h.log.Info("restarting the agent", "session", s.rec.ID, "in", wait)
 		go func() {
@@ -593,7 +600,9 @@ func (s *session) stop() {
 	if s.conn == c {
 		s.conn = nil
 	}
+	id := s.rec.ID
 	s.mu.Unlock()
+	s.h.stopOpsActor(id)
 }
 
 // --- chat.Runner ---

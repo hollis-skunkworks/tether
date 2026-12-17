@@ -113,6 +113,8 @@ func (s *session) reattach() {
 	go func() { <-c.Done(); s.exited(c) }()
 	close(ready)
 	s.h.log.Info("reattached to an agent that outlived the restart", "session", rec.ID, "pid", c.PID(), "turn_in_flight", t != nil)
+	// The holder is a child of this host: restart it from its on-disk state, never revoke.
+	go s.h.startOpsActor(rec.Seat, rec.ID, 0)
 	if t != nil {
 		meta, _ := json.Marshal(map[string]any{"auto": "The rest of a reply the agent finished while the seat host restarted"})
 		go func() {
