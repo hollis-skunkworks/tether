@@ -78,6 +78,11 @@ type settings struct {
 	Outlive       bool                `json:"agents_outlive_host"`
 	ShimDir       string              `json:"shim_dir"`
 	MaxConcurrent int                 `json:"max_concurrent"`
+	// approvals: "allow" (default) answers permission requests with allow and logs them, refusing the
+	// hard floor; "ask" sends every request the floor does not refuse to the approvals queue.
+	Approvals string           `json:"approvals"`
+	AskSeats  []string         `json:"ask_seats"`
+	Floor     host.FloorConfig `json:"floor"`
 }
 
 func readSettings(app *module.App) (settings, error) {
@@ -102,6 +107,12 @@ func readSettings(app *module.App) (settings, error) {
 			}
 		}
 	}
+	if cfg.Approvals == "" {
+		cfg.Approvals = host.ApprovalsAllow
+	}
+	if cfg.Approvals != host.ApprovalsAllow && cfg.Approvals != host.ApprovalsAsk {
+		return cfg, fmt.Errorf("tether: approvals must be %q or %q, got %q", host.ApprovalsAllow, host.ApprovalsAsk, cfg.Approvals)
+	}
 	if cfg.MaxConcurrent < 0 {
 		return cfg, errors.New("tether: max_concurrent cannot be negative")
 	}
@@ -124,6 +135,7 @@ func serve(ctx context.Context, app *module.App) error {
 		BootRoot:       cfg.BootRoot, Root: cfg.Root, Owner: cfg.Owner, Adapters: cfg.Adapters,
 		SurfaceMCP: cfg.ProxyURL, SurfaceName: cfg.ProxyName, SelfURL: cfg.PublicURL,
 		MaxConcurrent: cfg.MaxConcurrent, ShimDir: cfg.ShimDir,
+		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()

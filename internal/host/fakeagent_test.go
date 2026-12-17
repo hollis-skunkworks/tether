@@ -206,6 +206,16 @@ func fakeAgent() {
 					chunk(sid, "working")
 					<-cancels
 					reply(id, map[string]any{"stopReason": "cancelled"})
+				case strings.HasPrefix(text, "floor-"): // a Bash call: floor-<command> (see floor_test.go)
+					cmd := strings.TrimPrefix(text, "floor-")
+					update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Bash", "kind": "execute", "status": "pending",
+						"_meta": map[string]any{"claudeCode": map[string]any{"toolName": "Bash"}}})
+					send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
+						"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t1", "title": "Bash", "rawInput": map[string]any{"command": cmd}},
+						"options": []map[string]any{{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}}}})
+					<-perms
+					chunk(sid, "answered")
+					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
 				case strings.HasPrefix(text, "approve"):
 					toolName := "Write"
 					if text == "approve-unknown" {

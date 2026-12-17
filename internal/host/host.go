@@ -31,7 +31,13 @@ var Version = "dev"
 // Config is the host's configuration.
 type Config struct {
 	// Lifecycle receives lifecycle events and runs pre-start hooks (internal/lifecycle). Nil: none.
-	Lifecycle      *lifecycle.Bus
+	Lifecycle *lifecycle.Bus
+	// Approvals is "allow" (permission requests are allowed and logged, except the hard floor) or
+	// "ask"/"" (every request the floor does not refuse goes to the approvals queue). AskSeats keeps
+	// the queue for the seats listed; a session's own Ask toggle does too. Floor tunes the hard floor.
+	Approvals      string
+	AskSeats       []string
+	Floor          FloorConfig
 	CodexPath      string // optional installed CLI for codex-acp
 	SurfaceKeyFile string
 	Owner          string
@@ -84,6 +90,7 @@ type Host struct {
 
 	cfg     Config
 	log     *slog.Logger
+	floor   *floor
 	svc     *chat.Service
 	control chat.Control // underlying store, installed once by Control before serving
 
@@ -132,7 +139,11 @@ func New(cfg Config) (*Host, error) {
 			return nil, err
 		}
 	}
-	h := &Host{surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	fl, err := newFloor(cfg.Floor)
+	if err != nil {
+		return nil, err
+	}
+	h := &Host{floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())

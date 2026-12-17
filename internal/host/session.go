@@ -282,6 +282,9 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 			}
 			if t != nil && m.HasID() {
 				t.addPerm(m)
+				if t.answerHardFloor(m) || t.answerAutoAllow(m) {
+					return
+				}
 				t.feedLine(raw)
 				return
 			}
