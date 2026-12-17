@@ -5,7 +5,7 @@
       [--other-token-file KEY2] [--busy-text long] [--mode tether|seat-host]
 
 Plan: https://artifacts.nanite.cloud/a/project/agent-system/2026-12-16-s05-tether-v2-plan/latest/tether-v2-plan.md
-(section 1, items 1 to 6). Checks, each PASS, FAIL or SKIP:
+(section 1, items 1 to 6, plus the router's presence and send-result needs from S04). Checks, each PASS, FAIL or SKIP:
 
   C1 seats        GET /seats lists the seat with caps and open sessions; no seat lock or directory
   C2 open         POST /seats/{seat}/sessions {launch_id, context} returns a session id and state
@@ -14,6 +14,8 @@ Plan: https://artifacts.nanite.cloud/a/project/agent-system/2026-12-16-s05-tethe
   C3 send         a queued send is accepted (202)
   C3b no-open     a send to an unknown session is refused and opens nothing
   C3c busy        a non-queued send to a busy agent is 409 run_active (needs --busy-text)
+  C7 presence     GET /sessions lists open sessions by seat/workstream/correlation with address fields,
+                  observed_at and complete; no match is an authoritative empty list      [tether]
   C4 status       state, started_at and last_event_at present; no credential, shim path or retry key
   C5 close-own    another principal's close is 403, ?purge is refused, the owner's close is 204
   C5b relaunch    the closed launch_id cannot be reused (409)                          [tether]
@@ -127,11 +129,20 @@ def run(args):
         # C3
         code, sent = c.call("POST", f"/seats/{args.seat}/send", {"text": "contract check: reply ok", "session": sid, "queue": True, "client_request_id": "c-" + launch_id})
         check("C3", "queued send is accepted (202)", code == 202, f"HTTP {code} {sent}")
+        check("C3", "send result is explicit: delivered or queued, with a message id", sent.get("result") in ("delivered", "queued") and bool(sent.get("message_id")), f"{sent}", only_v2=True)
+        code, tagged = c.call("POST", f"/seats/{args.seat}/send", {"text": "contract check: labelled sender", "session": sid, "queue": True, "sender": "contract-test"}) if v2 else (202, {})
+        check("C3", "a service sender label is accepted", code == 202, f"HTTP {code} {tagged}", only_v2=True)
         n_before = sum(len(s.get("sessions", [])) for s in c.call("GET", "/seats")[1].get("seats", []) if s.get("seat") == args.seat)
         code, _ = c.call("POST", f"/seats/{args.seat}/send", {"text": "x", "session": args.seat + ".doesnotexist", "queue": True, **({} if v2 else {"start": False})})
         n_after = sum(len(s.get("sessions", [])) for s in c.call("GET", "/seats")[1].get("seats", []) if s.get("seat") == args.seat)
         check("C3b", "send to an unknown session is refused and opens nothing", code != 202 and n_after == n_before, f"HTTP {code}, sessions {n_before} -> {n_after}")
         if args.busy_text:
+            # let the queued turns above finish, so the busy turn starts at once
+            for _ in range(100):
+                _, cur = c.call("GET", f"/sessions/{sid}")
+                if not cur.get("queued") and cur.get("state") == "idle" and not cur.get("active_run"):
+                    break
+                time.sleep(0.1)
             code, _ = c.call("POST", f"/seats/{args.seat}/send", {"text": args.busy_text, "session": sid, "queue": False, **({} if v2 else {"start": False})})
             time.sleep(0.5)
             code2, busy = c.call("POST", f"/seats/{args.seat}/send", {"text": "now?", "session": sid, "queue": False, **({} if v2 else {"start": False})})
@@ -150,6 +161,18 @@ def run(args):
         if v2:
             check("C4", "status says whether the process is alive", "process_alive" in view, f"{sorted(view)}")
             incarnation = view.get("started_at")
+
+        # C7 presence (router and monitors)
+        if v2:
+            code, pres = c.call("GET", f"/sessions?workstream_id={urllib.parse.quote(ctx['workstream_id'])}")
+            rows = pres.get("sessions", []) if code == 200 else []
+            mine = next((r for r in rows if r.get("id") == sid), {})
+            check("C7", "presence lists the session by workstream, with its address fields", code == 200 and mine.get("launch_id") == launch_id and mine.get("context", {}).get("correlation_id") == ctx["correlation_id"], f"HTTP {code} {mine}")
+            check("C7", "presence carries observed_at, stale_after_seconds and complete", bool(pres.get("observed_at")) and bool(pres.get("stale_after_seconds")) and pres.get("complete") is True, f"{ {k: v for k, v in pres.items() if k != 'sessions'} }")
+            code, none = c.call("GET", "/sessions?workstream_id=workstream:01NOSUCH")
+            check("C7", "no match is an authoritative empty list, not an error", code == 200 and none.get("sessions") == [] and none.get("complete") is True, f"HTTP {code} {none}")
+        else:
+            rep.add("C7", "presence", "SKIP", "tether-only")
 
         # C5
         if v2 and other:

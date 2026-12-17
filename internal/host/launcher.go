@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,6 +123,7 @@ func (l *Launcher) launchLock(key string) *sync.Mutex {
 }
 
 var (
+	senderRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$`)
 	launchIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{2,126}$`)
 	ctxKeyRE   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 )
@@ -152,11 +154,16 @@ type LauncherView struct {
 	TokenJTI     string            `json:"token_jti,omitempty"`
 	Facts        map[string]string `json:"facts,omitempty"`
 	Replayed     bool              `json:"replayed,omitempty"`
+	// Address: what a router needs to map a handle, workstream or correlation to this session.
+	Title      string            `json:"title,omitempty"`
+	Context    map[string]string `json:"context,omitempty"` // workstream_id, correlation_id, author_name, ...
+	ObservedAt time.Time         `json:"observed_at"`
 }
 
 func viewOf(st Status) LauncherView {
 	v := LauncherView{ID: st.ID, Seat: st.Seat, LaunchID: st.LaunchID, State: st.State, CreatedAt: st.CreatedAt, StartedAt: st.StartedAt,
-		LastEventAt: st.LastEventAt, ProcessAlive: st.PID != 0, ActiveRun: st.ActiveRun, Queued: len(st.Queue), LastStatus: st.LastError, Closed: st.Archived}
+		LastEventAt: st.LastEventAt, ProcessAlive: st.PID != 0, ActiveRun: st.ActiveRun, Queued: len(st.Queue), LastStatus: st.LastError, Closed: st.Archived,
+		Title: st.Title, Context: st.LaunchContext, ObservedAt: time.Now().UTC()}
 	if len(st.LaunchFacts) > 0 {
 		v.Facts = st.LaunchFacts
 		v.TokenJTI = st.LaunchFacts["token_jti"]
@@ -207,23 +214,81 @@ func (l *Launcher) Handler() http.Handler {
 			Session         string `json:"session"`
 			Queue           bool   `json:"queue"`
 			ClientRequestID string `json:"client_request_id"`
+			Sender          string `json:"sender"` // a label for a service sender, shown to the recipient
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" || body.Session == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session, queue?, client_request_id?}"})
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" || body.Session == "" ||
+			(body.Sender != "" && !senderRE.MatchString(body.Sender)) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session, queue?, client_request_id?, sender?}; sender is a label of at most 64 characters [A-Za-z0-9._:@/-]"})
 			return
 		}
+		text := body.Text
+		if body.Sender != "" {
+			text = "[from " + body.Sender + "]\n" + text
+		}
 		// A launcher steers an existing session; it never opens one through send.
-		result, err := l.h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue, Start: false, RequestID: body.ClientRequestID})
+		result, err := l.h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: text, Session: body.Session, Queue: body.Queue, Start: false, RequestID: body.ClientRequestID})
 		switch {
+		case errors.Is(err, chat.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"result": "refused", "code": "not_found", "message": "no such session of this seat"})
 		case errors.Is(err, ErrNoOpenSession):
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "no such open session"})
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "no_open_session", "message": "no such open session"})
 		case errors.Is(err, chat.ErrBusy):
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": result.Session})
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "run_active", "message": "the agent is busy with a turn; try again when it finishes", "session": result.Session})
+		case errors.Is(err, ErrMaintenance):
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "held", "code": "maintenance_hold", "message": "the session is held for maintenance; the turn was not accepted", "session": result.Session})
+		case errors.Is(err, ErrConflict):
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "session_closed", "message": "the session is closed", "session": result.Session})
 		case err != nil:
 			writeErr(w, err)
 		default:
-			writeJSON(w, 202, map[string]any{"session": result.Session, "queued": result.Queued})
+			out := map[string]any{"result": "delivered", "session": result.Session, "queued": result.Queued, "message_id": result.RunID}
+			if result.Queued {
+				out["result"], out["message_id"] = "queued", result.QueueID
+			}
+			if result.Duplicate {
+				out["duplicate"] = true
+			}
+			writeJSON(w, 202, out)
 		}
+	})
+	// Presence: every open session of this host with its state and when it was observed. It reads
+	// the host's own table, so an empty list means none is live (not "unknown"), and it never
+	// starts or wakes a session.
+	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		includeClosed := q.Get("include_closed") == "1"
+		views := []LauncherView{}
+		l.h.mu.Lock()
+		ss := make([]*session, 0, len(l.h.sessions))
+		for _, s := range l.h.sessions {
+			ss = append(ss, s)
+		}
+		l.h.mu.Unlock()
+		for _, s := range ss {
+			st := s.status()
+			if st.Archived && !includeClosed {
+				continue
+			}
+			if v := q.Get("seat"); v != "" && st.Seat != v {
+				continue
+			}
+			if v := q.Get("state"); v != "" && st.State != v {
+				continue
+			}
+			if v := q.Get("launch_id"); v != "" && st.LaunchID != v {
+				continue
+			}
+			if v := q.Get("workstream_id"); v != "" && st.LaunchContext["workstream_id"] != v {
+				continue
+			}
+			if v := q.Get("correlation_id"); v != "" && st.LaunchContext["correlation_id"] != v {
+				continue
+			}
+			views = append(views, viewOf(st))
+		}
+		sort.Slice(views, func(i, j int) bool { return views[i].CreatedAt.Before(views[j].CreatedAt) })
+		host, _ := os.Hostname()
+		writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
 	})
 	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		st, err := l.h.Status(r.PathValue("id"))

@@ -213,3 +213,71 @@ func formatNum(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestLaunchPresenceIsAuthoritativeAndNeverWakes(t *testing.T) {
+	e := newLaunchEnv(t)
+	code, none, _ := e.do("agent:ops/a", "GET", "/sessions", "")
+	if code != 200 || none["complete"] != true || none["observed_at"] == nil || none["stale_after_seconds"] == nil || len(none["sessions"].([]any)) != 0 {
+		t.Fatalf("empty presence must be an authoritative none: %d %v", code, none)
+	}
+	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
+	id := st["id"].(string)
+	_, list, _ := e.do("agent:ops/b", "GET", "/sessions?workstream_id=workstream:01ABC", "")
+	rows := list["sessions"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("presence by workstream: %v", list)
+	}
+	row := rows[0].(map[string]any)
+	ctx := row["context"].(map[string]any)
+	if row["id"] != id || row["seat"] != "skills" || ctx["correlation_id"] != "correlation:01XYZ" || row["launch_id"] != "launch-aaa1" || row["observed_at"] == nil {
+		t.Fatalf("address fields: %v", row)
+	}
+	if _, other, _ := e.do("agent:ops/b", "GET", "/sessions?correlation_id=correlation:nope", ""); len(other["sessions"].([]any)) != 0 {
+		t.Fatalf("filter: %v", other)
+	}
+	// Reading presence never starts a stopped session.
+	if _, err := e.h.Stop(id); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		e.do("agent:ops/a", "GET", "/sessions", "")
+		e.do("agent:ops/a", "GET", "/sessions/"+id, "")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, v, _ := e.do("agent:ops/a", "GET", "/sessions/"+id, ""); v["state"] != "stopped" || v["process_alive"] != false {
+		t.Fatalf("presence read woke the session: %v", v)
+	}
+}
+
+func TestLaunchSendResultsAreExplicit(t *testing.T) {
+	e := newLaunchEnv(t)
+	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
+	id := st["id"].(string)
+	code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"hi","session":"`+id+`","sender":"ops-router","client_request_id":"k1"}`)
+	if code != 202 || out["result"] != "delivered" || out["message_id"] == "" || out["session"] != id {
+		t.Fatalf("delivered: %d %v", code, out)
+	}
+	if _, again, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"hi","session":"`+id+`","sender":"ops-router","client_request_id":"k1"}`); again["duplicate"] != true {
+		t.Fatalf("a retried send must land once: %v", again)
+	}
+	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"hi","session":"`+id+`","sender":"bad sender!"}`); code != 400 {
+		t.Fatalf("bad sender label: %d %v", code, out)
+	}
+	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"hi","session":"skills.gone"}`); code != 404 || out["result"] != "refused" {
+		t.Fatalf("gone must be 404, distinct from busy: %d %v", code, out)
+	}
+	// busy: a long turn, then a non-queued send is refused, a queued one is queued
+	e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"long","session":"`+id+`"}`)
+	time.Sleep(300 * time.Millisecond)
+	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"now","session":"`+id+`"}`); code != 409 || out["code"] != "run_active" || out["result"] != "refused" {
+		t.Fatalf("busy: %d %v", code, out)
+	}
+	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"later","session":"`+id+`","queue":true}`); code != 202 || out["result"] != "queued" || out["message_id"] == "" {
+		t.Fatalf("queued: %d %v", code, out)
+	}
+	// closed
+	e.do("agent:ops/a", "DELETE", "/sessions/"+id, "")
+	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"x","session":"`+id+`"}`); code != 409 || out["result"] != "refused" {
+		t.Fatalf("closed: %d %v", code, out)
+	}
+}
