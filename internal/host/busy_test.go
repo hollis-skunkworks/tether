@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -215,6 +217,45 @@ func TestBackgroundCommandAndBackgroundLine(t *testing.T) {
 	if len(counts) == 0 || counts[len(counts)-1] != 0 || !two {
 		t.Fatalf("background line counts %v", counts)
 	}
+	// The host's run record of the agent-started run has an id of its own (seat-host e5a7c9a: a
+	// pipeline keyed by run drops every decision of a second run that shares an empty id).
+	eventually(t, func() bool { return len(hostRunIDs(t, e)) > 0 })
+	seen := map[string]bool{}
+	agent := 0
+	for _, id := range hostRunIDs(t, e) {
+		if id == "" || seen[id] {
+			t.Fatalf("run records share or lack an id: %q in %v", id, hostRunIDs(t, e))
+		}
+		seen[id] = true
+		if strings.HasPrefix(id, "run_agent_") && len(id) > len("run_agent_") {
+			agent++
+		}
+	}
+	if agent == 0 {
+		t.Fatalf("agent-started run has no run_agent_ id: %v", hostRunIDs(t, e))
+	}
+}
+
+// hostRunIDs are the run ids of every run record the host wrote under its telemetry directory.
+func hostRunIDs(t *testing.T, e *msgEnv) []string {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(e.root, "telemetry", "*.jsonl"))
+	var out []string
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			var r struct {
+				RunID string `json:"run_id"`
+			}
+			if line != "" && json.Unmarshal([]byte(line), &r) == nil {
+				out = append(out, r.RunID)
+			}
+		}
+	}
+	return out
 }
 
 // Check 4: an approval asked with no turn in flight reaches the queue in a run of its own and is

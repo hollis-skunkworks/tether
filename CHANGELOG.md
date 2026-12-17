@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Port of seat-host e5a7c9a: an agent-started run has a `run_agent_` id of its own in the host's
+  run records (v2 already issued it; the run-record test now guards it, so nothing downstream that
+  keys decisions by run can see two runs of a session share an empty id).
 - **CI builds on our self-hosted runners and embeds `vcs.revision`.** Pins Substrate `go-app-build` to e450ffe (self-hosted test and build jobs, `-buildvcs` so the binary reports its commit, setup-go cache off) and Go 1.26.12; ported from Seat Host 7484d15/ae4ca82.
 - **Busy means the agent is working on a turn.** The host declares the Claude adapter's AIR
   capabilities `backgroundSubagents` and `asyncTasks`: a run ends at the agent's reply even while
