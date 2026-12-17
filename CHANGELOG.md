@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Port of seat-host d6fbad7, the part not already in v2 (the approvals hard floor landed in #675):
+  a strict resume that fails while a handoff is pending starts a fresh native session, keeps the
+  handoff for the first turn and clears strict (CW-20261204-0014). Strict with no handoff still
+  fails and loses nothing. Seat messaging limits, wake and routing are not ported, by plan
+  (shared-services messaging).
 - Port of seat-host 981bc60 (owner plan CW-20261216-0001 #31000): a seat that moved runtime
   (Codex to agy) starts a fresh ACP session from its continuity files instead of refusing to start.
   The record (conversation, queue, held cards) is kept, `strict_resume` is cleared and the old

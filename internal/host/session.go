@@ -464,7 +464,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 		} `json:"modes"`
 	}
 	resumed, replaced, cont := false, false, rec.Continue
-	switched := false
+	switched, strictFallback := false, false
 	if was, now := agentName(rec.AgentInfo), agentName(init.AgentInfo); rec.NativeRef != "" && was != "" && now != "" && was != now {
 		// The seat moved runtime (say Codex to agy): the native session belongs to the old agent,
 		// which this one cannot read, so a resume (strict or not) can only fail and would leave
@@ -492,10 +492,18 @@ func (s *session) start(rec Record, forTurn bool) error {
 			_, resumeErr = c.Call(ctx, "session/resume", rp, &sess)
 		}
 		if err := resumeErr; err != nil {
-			if rec.StrictResume {
+			if rec.StrictResume && rec.PendingHandoff == "" {
 				return fail(fmt.Errorf("strict resume: %w", err))
 			}
-			s.h.log.Warn("resume failed; starting a fresh ACP session", "session", rec.ID, "err", err)
+			if rec.StrictResume {
+				// CW-20261204-0014: a runtime switch selected a native session that was never saved
+				// (Codex returns -32603). The pending handoff carries the context, so start a fresh
+				// session and keep the handoff for its first turn.
+				s.h.log.Warn("strict resume failed with a pending handoff; starting a fresh ACP session and keeping the handoff", "session", rec.ID, "err", err)
+				strictFallback = true
+			} else {
+				s.h.log.Warn("resume failed; starting a fresh ACP session", "session", rec.ID, "err", err)
+			}
 			replaced, cont = true, seat.Shape == seats.Continuity
 		} else {
 			resumed = true
@@ -549,8 +557,8 @@ func (s *session) start(rec Record, forTurn bool) error {
 		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
 	}
 	s.rec.NativeRef, s.rec.Continue = sess.SessionID, cont
-	if switched {
-		s.rec.StrictResume = false // the selected ref belongs to the previous runtime
+	if switched || strictFallback {
+		s.rec.StrictResume = false // the selected ref is gone or belongs to the previous runtime
 	}
 	s.rec.MCPToken, s.rec.MCPTools, s.rec.AgentInfo = token, tools, init.AgentInfo
 	s.rec.Steering = init.Meta.Steering.Supported
