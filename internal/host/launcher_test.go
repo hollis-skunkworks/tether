@@ -267,8 +267,25 @@ func TestLaunchSendResultsAreExplicit(t *testing.T) {
 		t.Fatalf("gone must be 404, distinct from busy: %d %v", code, out)
 	}
 	// busy: a long turn, then a non-queued send is refused, a queued one is queued
-	e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"long","session":"`+id+`"}`)
-	time.Sleep(300 * time.Millisecond)
+	// The earlier "hi" turn may still be running, which is a genuine busy: retry until the long turn is
+	// accepted, then wait for status to show it active. No fixed sleep.
+	accepted := false
+	for i := 0; i < 200 && !accepted; i++ {
+		if code, _, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"long","session":"`+id+`"}`); code == 202 {
+			accepted = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !accepted {
+		t.Fatal("the long turn was never accepted")
+	}
+	for i := 0; i < 200; i++ {
+		if _, v, _ := e.do("agent:ops/a", "GET", "/sessions/"+id, ""); v["state"] == "running" || (v["active_run"] != nil && v["active_run"] != "") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	busyAt := time.Now()
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"now","session":"`+id+`"}`); code != 409 || out["code"] != "run_active" || out["result"] != "refused" {
 		t.Fatalf("busy: %d %v", code, out)
