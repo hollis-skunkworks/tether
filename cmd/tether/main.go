@@ -191,12 +191,13 @@ func serve(ctx context.Context, app *module.App) error {
 	routes := h.SessionHandler(stopChatStreams(ch))
 	scopes := auth.ScopeTable(app)
 	var mounts []httphost.Mount
+	var installed http.Handler
 	if cfg.Catalog != "" {
 		if auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce" {
 			return errors.New("installation catalog requires enforced authentication")
 		}
-		installed, err := installer(cfg, h)
-		if err != nil {
+		var err error
+		if installed, err = installer(cfg, h); err != nil {
 			return err
 		}
 		scopes.Route("*", "/installations", "tether.install")
@@ -214,6 +215,12 @@ func serve(ctx context.Context, app *module.App) error {
 	// route that changes anything.
 	scopes.Route("*", "/presence/v1/*", "tether.presence")
 	mounts = append(mounts, httphost.Mount{Pattern: "/presence/v1/", Handler: http.StripPrefix("/presence/v1", launcher.PresenceHandler()), Raw: true})
+	// Installations and install profiles, read only, under the same presence scope (S22).
+	instRead, profRead := catalogReadHandlers(cfg, installed)
+	mounts = append(mounts,
+		httphost.Mount{Pattern: "/presence/v1/installations", Handler: instRead, Raw: true},
+		httphost.Mount{Pattern: "/presence/v1/profiles", Handler: profRead, Raw: true},
+	)
 	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/approvals", "/approvals/", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {

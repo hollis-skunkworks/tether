@@ -25,6 +25,8 @@ lifecycle bus (`docs/lifecycle.md`); push consumers (Ops `session_close_system`)
 
 Read-only, for routers and monitors that are not the launch owner: `GET /seats`, `GET /sessions` (presence, same filters), `GET /sessions/{id}` and `GET /events?after=N` (lifecycle events of **every** launch, not only the caller's). No route opens, sends, closes or changes anything. A `tether.launch` key does not reach it, and a `tether.presence` key does not reach `/launch/v1`, `/seats` or the owner routes. Issue the router key with `scopes: ["tether.presence"]` and give the sender (Ops, a `tether.launch` key) the send route. `author_name` stays under `context.author_name` in the view.
 
+**Installations and profiles (S22).** The same scope reads what Agent Chat shows an installer, so a fleet agent can review a host's agents without the owner's installation key: `GET /presence/v1/installations` (`{host, catalog_enabled, installations:[{workspace, name, profile, model, removed}]}`; works without a catalog, listing the boot root) and `GET /presence/v1/profiles` (`{host, catalog_enabled, revision, profiles:[{id, label, model, models, adapter, mode}], templates:[{id, name, summary, skills}]}`). Built from the installer's own GET, so role instructions and skill text are never in them, and the edit concurrency token (`version`) is dropped. Only GET is served (other methods are 405); install, change, remove and restore stay behind `tether.install`. Sessions are the presence list above (the redacted view). No response carries a credential, send key, shim path or native reference.
+
 ## Contract test
 
 `scripts/launch_contract.py` runs the same checks against any host URL (Tether v2 `--url .../launch/v1`, or the running Seat

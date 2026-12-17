@@ -31,9 +31,12 @@ def main(root):
     (boot / "launch.json").write_text(json.dumps({
         "schema": "seat-launch/0", "seat": "worker", "name": "worker", "shape": "concurrent", "max_sessions": 6,
         "runtime": "claude", "acp": {"adapter": "claude", "protocol": 1}, "env": {"SEATHOST_FAKE_ACP": "1"}}))
+    catalog = root / "catalog.json"
+    catalog.write_text(json.dumps({"revision": "r1", "templates": [{"id": "assistant", "name": "Assistant", "summary": "helps", "instructions": "PRIVATE-GUIDE", "skills": []}],
+                                   "profiles": [{"id": "claude", "label": "Claude", "model": "sonnet"}], "skill_text": {}}))
     config = root / "tether.json"
     config.write_text(json.dumps({
-        "tether": {"boot_root": str(root / "boot"), "root": str(root / "data"), "shim_dir": str(root / "shims"),
+        "tether": {"boot_root": str(root / "boot"), "root": str(root / "data"), "shim_dir": str(root / "shims"), "install_catalog": str(catalog),
                    "adapters": {"claude": [str(fake), "-test.run=^$"]}},
         "database": {"sqlite": {"path": str(root / "identity.db")},
                      "stores": {"chat": {"driver": "sqlite", "sqlite": {"path": str(root / "data" / "data" / "chat.db")}}}},
@@ -96,6 +99,23 @@ def main(root):
                 code = c.getresponse().status
                 c.close()
                 assert code in (404, 405), (method, path, code)
+            # Installations and profiles: readable with the presence key, not writable, nothing private in them.
+            inst, _ = request("GET", "/presence/v1/installations", key=keys["presence"])
+            profs, _ = request("GET", "/presence/v1/profiles", key=keys["presence"])
+            assert inst["catalog_enabled"] is True and isinstance(inst["installations"], list), inst
+            assert profs["revision"] == "r1" and [p["id"] for p in profs["profiles"]] == ["claude"] and profs["templates"][0]["id"] == "assistant", profs
+            raw = json.dumps([inst, profs]) + json.dumps(request("GET", "/presence/v1/sessions", key=keys["presence"])[0])
+            for banned in ("PRIVATE-GUIDE", "instructions", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "\"version\""):
+                assert banned not in raw, banned
+            for path in ("/presence/v1/installations", "/presence/v1/profiles"):
+                request("GET", path, status=403, key=keys["launch_a"])
+                request("GET", path, status=403, key=keys["owner"])
+                c = client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("POST", path, '{"revision":"r1","workspace":"evil","profile":"claude","definition":"assistant","name":"X"}', {"Authorization": "Bearer " + keys["presence"], "Content-Type": "application/json", "Origin": origin, "X-Requested-With": "XMLHttpRequest"})
+                code = c.getresponse().status
+                c.close()
+                assert code in (404, 405), (path, code)
+            print("PASS presence key reads installations and profiles (nothing private, no write)", flush=True)
             print("PASS scopes: tether.launch reaches only /launch/v1; tether.session does not reach it; tether.presence reads /presence/v1 and changes nothing", flush=True)
             # CONTRACT_REPEAT=N runs the contract N times against this one instance (flake hunting).
             runs, rc = int(os.environ.get("CONTRACT_REPEAT", "1")), 0
