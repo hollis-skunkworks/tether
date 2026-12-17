@@ -12,8 +12,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument("repository",type=Path)
 parser.add_argument("model")
 parser.add_argument("--codex",action="store_true")
+parser.add_argument("--codex-work",action="store_true",help="also offer Codex with workspace-write (edits inside its workspace)")
+parser.add_argument("--claude",action="store_true",help="offer Claude in acceptEdits mode (edits in its workspace; shell and other tools asked)")
+parser.add_argument("--agy",action="store_true",help="offer Agy in its default ask mode")
 parser.add_argument("--local-model", action="append", default=[])
 parser.add_argument("--codex-model", action="append", default=[])
+parser.add_argument("--codex-work-model", action="append", default=[],help="default: the --codex-model list")
+parser.add_argument("--claude-model", action="append", default=[])
+parser.add_argument("--agy-model", action="append", default=[])
 args = parser.parse_args()
 
 def git(*argv):
@@ -28,6 +34,14 @@ catalog={"revision":rev,"templates":[],"profiles":[{"id":"local","label":"Local 
 catalog["profiles"][0]["models"] = args.local_model
 if args.codex or args.codex_model:
     catalog["profiles"].append({"id":"codex","label":"Codex · read-only workspace","model":"account default","models":args.codex_model})
+# Each profile names an adapter (default: its id) and an ACP session mode. Tether refuses a mode that
+# skips asking (Claude auto and bypassPermissions, Codex agent and agent-full-access), so none is offered.
+if args.codex_work or args.codex_work_model:
+    catalog["profiles"].append({"id":"codex-work","adapter":"codex","mode":"workspace-write","label":"Codex · works in its workspace","model":"account default","models":args.codex_work_model or args.codex_model})
+if args.claude or args.claude_model:
+    catalog["profiles"].append({"id":"claude","mode":"acceptEdits","label":"Claude · works in its workspace","model":"account default","models":args.claude_model})
+if args.agy or args.agy_model:
+    catalog["profiles"].append({"id":"agy","mode":"default","label":"Agy · asks before editing","model":"account default","models":args.agy_model})
 for name in sorted(files):
     match=re.fullmatch(r"seats/([a-z][a-z0-9-]{0,47})/seat.yaml",name)
     if not match:
