@@ -135,6 +135,12 @@ func serve(ctx context.Context, app *module.App) error {
 			}
 		}
 	}
+	bus, err := startLifecycle(app)
+	if err != nil {
+		return err
+	}
+	defer bus.Close(10 * time.Second)
+	hcfg.Lifecycle = bus
 	db, err := database.Named(app, "chat").Get()
 	if err != nil {
 		return err
