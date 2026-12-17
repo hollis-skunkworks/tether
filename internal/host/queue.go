@@ -72,6 +72,9 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 	}
 	if len(rec.Queue) == 0 && (!rec.QueuePaused || !queue) {
 		r, err := s.h.svc.Submit(ctx, rec.ConversationID, tn)
+		if errors.Is(err, chat.ErrBusy) && !queue {
+			r, err = s.submitWhileSlotReleases(ctx, rec.ConversationID, tn)
+		}
 		if err == nil {
 			out.RunID = r.RunID
 			s.rememberKey(key, out)
@@ -101,6 +104,37 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 	s.rememberKey(key, out)
 	return out, nil
 }
+
+// submitWhileSlotReleases covers the tail of a turn. The host marks a session idle when the ACP turn
+// ends (turnDone), but the chat service releases the conversation's run slot a moment later, after it
+// has published the run's end. In that window status says idle while Submit still returns ErrBusy, so
+// a caller that read "idle" and sent without queueing got a spurious run_active (the C3c flake in the
+// launch contract test). When the host believes the session idle, retry for a short while instead of
+// reporting busy; a session that really is mid-turn (a turn in flight) is refused at once.
+func (s *session) submitWhileSlotReleases(ctx context.Context, conv string, tn chat.Turn) (chat.Receipt, error) {
+	deadline := time.Now().Add(slotReleaseWait)
+	for {
+		s.mu.Lock()
+		turnInFlight := s.cur != nil
+		s.mu.Unlock()
+		if turnInFlight || time.Now().After(deadline) {
+			return chat.Receipt{}, chat.ErrBusy
+		}
+		select {
+		case <-ctx.Done():
+			return chat.Receipt{}, ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+		r, err := s.h.svc.Submit(ctx, conv, tn)
+		if !errors.Is(err, chat.ErrBusy) {
+			return r, err
+		}
+	}
+}
+
+// slotReleaseWait bounds how long a non-queued send waits for the chat service to release the run
+// slot of a turn the host already considers finished.
+const slotReleaseWait = 300 * time.Millisecond
 
 // rememberKey records an accepted idempotency key (persisted with the session).
 func (s *session) rememberKey(key string, res SendResult) {

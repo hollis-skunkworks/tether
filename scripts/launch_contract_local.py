@@ -85,9 +85,18 @@ def main(root):
             request("GET", "/seats", status=403, key=keys["launch_a"])
             request("GET", "/launch/v1/seats", status=401)
             print("PASS scopes: tether.launch reaches only /launch/v1; tether.session does not reach it", flush=True)
-            rc = subprocess.run([sys.executable, "-I", str(REPO / "scripts" / "launch_contract.py"), "--url", origin + "/launch/v1",
-                                 "--token-file", str(root / "launch_a.key"), "--other-token-file", str(root / "launch_b.key"),
-                                 "--seat", "worker", "--busy-text", "long", "--mode", "tether"]).returncode
+            # CONTRACT_REPEAT=N runs the contract N times against this one instance (flake hunting).
+            runs, rc = int(os.environ.get("CONTRACT_REPEAT", "1")), 0
+            for i in range(runs):
+                r = subprocess.run([sys.executable, "-I", str(REPO / "scripts" / "launch_contract.py"), "--url", origin + "/launch/v1",
+                                    "--token-file", str(root / "launch_a.key"), "--other-token-file", str(root / "launch_b.key"),
+                                    "--seat", "worker", "--busy-text", "long", "--mode", "tether"],
+                                   capture_output=runs > 1, text=True)
+                if runs > 1 and r.returncode != 0:
+                    print(f"run {i + 1}/{runs} FAILED:\n{r.stdout}", flush=True)
+                rc = rc or r.returncode
+            if runs > 1:
+                print(f"{runs} contract runs, {'all passed' if rc == 0 else 'FAILURES'}", flush=True)
             return rc
         finally:
             p.terminate()

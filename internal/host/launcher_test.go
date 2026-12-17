@@ -269,8 +269,12 @@ func TestLaunchSendResultsAreExplicit(t *testing.T) {
 	// busy: a long turn, then a non-queued send is refused, a queued one is queued
 	e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"long","session":"`+id+`"}`)
 	time.Sleep(300 * time.Millisecond)
+	busyAt := time.Now()
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"now","session":"`+id+`"}`); code != 409 || out["code"] != "run_active" || out["result"] != "refused" {
 		t.Fatalf("busy: %d %v", code, out)
+	}
+	if took := time.Since(busyAt); took > 200*time.Millisecond {
+		t.Fatalf("a mid-turn session must be refused at once, not after the slot-release wait: %v", took)
 	}
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"later","session":"`+id+`","queue":true}`); code != 202 || out["result"] != "queued" || out["message_id"] == "" {
 		t.Fatalf("queued: %d %v", code, out)

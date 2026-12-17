@@ -137,15 +137,28 @@ def run(args):
         n_after = sum(len(s.get("sessions", [])) for s in c.call("GET", "/seats")[1].get("seats", []) if s.get("seat") == args.seat)
         check("C3b", "send to an unknown session is refused and opens nothing", code != 202 and n_after == n_before, f"HTTP {code}, sessions {n_before} -> {n_after}")
         if args.busy_text:
-            # let the queued turns above finish, so the busy turn starts at once
-            for _ in range(100):
-                _, cur = c.call("GET", f"/sessions/{sid}")
-                if not cur.get("queued") and cur.get("state") == "idle" and not cur.get("active_run"):
+            # The busy turn must be accepted and observably active before the refusal is meaningful. The run
+            # slot is taken inside the chat service before the host's status shows an active run, so a turn
+            # drained from the queue moments earlier can still hold the slot: retry the busy send until it is
+            # accepted (202), then wait for status to say the run is active. Never sleep a fixed time.
+            extra = {} if v2 else {"start": False}
+            accepted, deadline = False, time.time() + 15
+            while time.time() < deadline:
+                code, _ = c.call("POST", f"/seats/{args.seat}/send", {"text": args.busy_text, "session": sid, "queue": False, **extra})
+                if code == 202:
+                    accepted = True
                     break
                 time.sleep(0.1)
-            code, _ = c.call("POST", f"/seats/{args.seat}/send", {"text": args.busy_text, "session": sid, "queue": False, **({} if v2 else {"start": False})})
-            time.sleep(0.5)
-            code2, busy = c.call("POST", f"/seats/{args.seat}/send", {"text": "now?", "session": sid, "queue": False, **({} if v2 else {"start": False})})
+            check("C3c", "the busy turn is accepted (202) once earlier turns drain", accepted, "never accepted within 15 s")
+            active = False
+            while accepted and time.time() < deadline:
+                _, cur = c.call("GET", f"/sessions/{sid}")
+                if cur.get("active_run") or cur.get("state") in ("running", "waiting"):
+                    active = True
+                    break
+                time.sleep(0.05)
+            check("C3c", "status shows the busy turn as active", accepted and active, "no active_run in status within the deadline")
+            code2, busy = c.call("POST", f"/seats/{args.seat}/send", {"text": "now?", "session": sid, "queue": False, **extra})
             check("C3c", "non-queued send to a busy agent is 409 run_active", code2 == 409 and busy.get("code") == "run_active", f"HTTP {code2} {busy}")
         else:
             rep.add("C3c", "busy 409", "SKIP", "no --busy-text")
