@@ -71,6 +71,7 @@ func readInstallation(dir, id string, removed bool) (installation, map[string]an
 	var l struct {
 		Seat, Name, Version, Summary, Runtime, Model string
 		PermissionMode                               string `json:"permission_mode"`
+		MCPConfig                                    string `json:"mcp_config"`
 		ACP                                          struct{ Adapter string }
 	}
 	if json.Unmarshal(lock, &provenance) != nil || !slug.MatchString(provenance.Definition) ||
@@ -92,6 +93,9 @@ func readInstallation(dir, id string, removed bool) (installation, map[string]an
 	}
 	active.Model = l.Model
 	launch := newLaunch(id, l.Name, l.Summary, l.Version, active)
+	if l.MCPConfig == seatMCPConfig {
+		launch["mcp_config"] = seatMCPConfig
+	}
 	canonical, _ := json.Marshal(launch)
 	var actual map[string]any
 	if json.Unmarshal(raw, &actual) != nil {

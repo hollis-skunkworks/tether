@@ -78,3 +78,7 @@ New installations use strict native resume. A mismatched runtime or unavailable 
 ## Validation
 
 Run `go test -race ./...`, `go vet ./...` and `python3 scripts/smoke_substrate.py`. The smoke uses test adapters. Run a separate real-provider check for each operator profile before relying on it. Use [the cutover runbook](cutover.md) for live data. The optional `scripts/rehearse_snapshot.py` creates a private read-only snapshot of the databases and session metadata plus a separate sandbox. It does not transfer credential homes or enable a live takeover. Check `audit.json` for busy work, changes during the copy and unmatched sessions. Never expose a rehearsal database to a production endpoint.
+
+## Tools for created agents
+
+`default_mcp` in the host settings names a `.mcp.json`-shaped file: this machine's tool set. Every agent created from a template gets it, and agents created earlier without one are given it at host start. A template may narrow it with `"mcp": ["name", ...]`; names the host does not have are left out. Without `default_mcp`, created agents have no tools.

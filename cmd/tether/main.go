@@ -80,9 +80,11 @@ type settings struct {
 	MaxConcurrent int                 `json:"max_concurrent"`
 	// approvals: "allow" (default) answers permission requests with allow and logs them, refusing the
 	// hard floor; "ask" sends every request the floor does not refuse to the approvals queue.
-	Approvals string           `json:"approvals"`
-	AskSeats  []string         `json:"ask_seats"`
-	Floor     host.FloorConfig `json:"floor"`
+	// DefaultMCP is this machine's tool set for created agents, in .mcp.json shape.
+	DefaultMCP string           `json:"default_mcp"`
+	Approvals  string           `json:"approvals"`
+	AskSeats   []string         `json:"ask_seats"`
+	Floor      host.FloorConfig `json:"floor"`
 }
 
 func readSettings(app *module.App) (settings, error) {
