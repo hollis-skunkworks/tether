@@ -51,7 +51,14 @@ distinct.
 
 The response also carries `discussion`, the verified `messaging_address` and `mailbox`
 (`cursor`, `pending_ids`, `pump_running`): pending ids stay readable after the session exits or closes,
-so the provider rebinding a replacement can account for requests still waiting.
+so the provider rebinding a replacement can account for requests still waiting. They are the runtime's
+view: mail the pump saw while the instance ran. Mail that arrived after its last run (for example while it
+was stopped) is not in the list; a later start replays it from the cursor. The authoritative list for
+takeover is Messaging's own: requests still open to the instance's address.
+
+`scripts/mailbox_proof.py` proves this end to end against the compiled binary with a fake warden and a
+fake Messaging (per-instance readiness, a misbound endpoint, the agent's environment, exact-session wake,
+batching, manual read and echo, host restart, close); it runs in CI.
 
 `inbox`, `receipt`, `reply` and `wake` are Tether's, each from a real call: whoami for inbox, the
 alerts connection for wake, and whoami plus the agent's `session_mcp` messaging server for receipt

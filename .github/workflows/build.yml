@@ -11,7 +11,7 @@ jobs:
       app: tether-v2
       binary: tether
       main_pkg: ./cmd/tether
-      test_cmd: "go vet ./... && go test -race -count=1 -timeout 8m ./... && python3 scripts/smoke_substrate.py && python3 scripts/launch_contract_local.py && python3 -I scripts/test_agent_catalog.py && python3 scripts/engine_proof.py"
+      test_cmd: "go vet ./... && go test -race -count=1 -timeout 8m ./... && python3 scripts/smoke_substrate.py && python3 scripts/launch_contract_local.py && python3 -I scripts/test_agent_catalog.py && python3 scripts/engine_proof.py && python3 scripts/mailbox_proof.py"
       targets: '["linux/amd64","darwin/arm64"]'
       extra_files: cmd/tether/substrate.yaml
       ldflags_var: github.com/hollis-skunkworks/tether/internal/host.Version

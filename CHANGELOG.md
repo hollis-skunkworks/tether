@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Mailbox proof against the compiled binary** (`scripts/mailbox_proof.py`, in CI): per-instance readiness,
+  a misbound endpoint never ready, the agent's environment (token paths, no parent), exact-session wake,
+  batching, manual read and echo, host restart with mail sent while down, close with pending ids and
+  revoke, and no process left behind.
+
 - **Instance readiness only on the instance's own endpoint (CW-20261218-0053 #32234).** The mailbox accepts
   whoami only when the endpoint is bound to the session's own principal (and named `<seat>.<handle>@…`
   when the launch gave a handle); a shared seat endpoint stays `endpoint_unbound`. Readiness also returns
