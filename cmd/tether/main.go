@@ -270,6 +270,9 @@ func serve(ctx context.Context, app *module.App) error {
 	if err := startMailbox(ctx, app, bus, h); err != nil {
 		return err
 	}
+	if err := startOpsLease(ctx, app, h); err != nil {
+		return err
+	}
 	registerTools(app, h)
 
 	routes := h.SessionHandler(stopChatStreams(ch))

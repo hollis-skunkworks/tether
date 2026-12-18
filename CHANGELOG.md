@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Ops lease heartbeat (`ops_lease`).** While a launched session has a run in progress, the runtime renews
+  its Ops lease with the session's own ops token (`session_heartbeat` is per credential family) every
+  two minutes, so a long turn no longer outlives the 300 s lease (the 0063 worker's status_post and
+  session_close were refused after a six-minute first turn). Never opens or closes a lease. Off unless
+  configured.
+
 - **Mailbox start retries from 1 s.** After a host restart the pump's first whoami can precede the
   reattached holder's new token; the retry now backs off from 1 s to 30 s instead of waiting 30 s, so
   pickup resumes within seconds (the mailbox proof's M7 took 30 s in CI).

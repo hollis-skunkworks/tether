@@ -149,6 +149,9 @@ func (h *Holder) log() *slog.Logger {
 
 func (c Config) dir(id string) string       { return filepath.Join(c.StateRoot, "actors", id) }
 func (c Config) tokenFile(id string) string { return filepath.Join(c.dir(id), "out", "ops.token") }
+
+// TokenFile is where the session's ops token is kept (the runtime's Ops lease heartbeat reads it).
+func (c Config) TokenFile(id string) string { return c.tokenFile(id) }
 func (c Config) statusFile(id string) string {
 	return filepath.Join(c.dir(id), "out", "status.json")
 }

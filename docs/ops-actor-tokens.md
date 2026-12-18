@@ -33,4 +33,11 @@ config:
 - **Messaging (optional):** the same grant path and a third holder: `out/messaging.token`, exported as
   `MESSAGING_TOKEN_FILE` with `MESSAGING_SESSION` (the session id) and `MESSAGING_URL`. Closed like the
   gateway (`messaging-status.json`). The runtime's mailbox pump (`docs/mailbox.md`) reads it by path.
+- **Ops lease heartbeat (optional, `ops_lease {url, interval_seconds}`):** while a launched session has a
+  run in progress, the runtime calls Ops `session_heartbeat` with the session's own ops token every
+  `interval_seconds` (default 120; Ops leases last 300 s). `url` is the Ops MCP endpoint the session's
+  tools use (e.g. `http://127.0.0.1:8994/mcp`). It never opens, re-opens or closes a lease: before the
+  agent's `session_open`, or after its lease expired or closed, the call fails and is only logged (Ops
+  answers `lease_expired` with the remedy). Added after the live 0063 run, whose lease expired during a
+  six-minute first turn (CW-20261218-0053 #32383).
 - **Switch:** use `config_file` to turn the holder on or off without a restart (a missing file is off).
