@@ -521,3 +521,35 @@ func TestRecentlyWokenMailIsNotRepeatedInTheNextWake(t *testing.T) {
 		t.Fatalf("second wake %+v", w)
 	}
 }
+
+// Mail the agent picked up after a wake leaves the pending set at the next recheck, not at the
+// rewake (live 0063 run, CW-20261218-0053 #32389), and no extra turn is spent.
+func TestWokenMailIsDroppedOnceReadWithoutAnotherTurn(t *testing.T) {
+	f, tgt := newFake(), newTarget()
+	r := start(t, f, tgt, me, func(c *Config) { c.Rewake = time.Hour; c.Recheck = 50 * time.Millisecond })
+	f.send("msg_1", "pm@agent-system", me, "", "request", "x")
+	eventually(t, "wake", func() bool { return len(tgt.got()) == 1 })
+	if r.pump.Status().Pending != 1 {
+		t.Fatalf("pending after wake: %d", r.pump.Status().Pending)
+	}
+	never(t, "dropped while still unread", 150*time.Millisecond, func() bool { return r.pump.Status().Pending == 0 })
+	f.setStatus("msg_1", "delivered") // the agent's messaging_inbox
+	eventually(t, "dropped after pickup", func() bool { return r.pump.Status().Pending == 0 })
+	if len(tgt.got()) != 1 {
+		t.Fatalf("recheck spent a turn: %d wakes", len(tgt.got()))
+	}
+	if got := r.pump.cfg.Store.SeenReason("msg_1|" + me + "|s1"); got != "picked_up_or_delivered" {
+		t.Fatalf("seen reason %q", got)
+	}
+}
+
+// The recheck runs while the session is busy too (it reads only).
+func TestRecheckRunsWhileBusy(t *testing.T) {
+	f, tgt := newFake(), newTarget()
+	r := start(t, f, tgt, me, func(c *Config) { c.Rewake = time.Hour; c.Recheck = 50 * time.Millisecond })
+	f.send("msg_1", "pm@agent-system", me, "", "request", "x")
+	eventually(t, "wake", func() bool { return len(tgt.got()) == 1 })
+	tgt.set("s1", Busy)
+	f.setStatus("msg_1", "delivered")
+	eventually(t, "dropped while busy", func() bool { return r.pump.Status().Pending == 0 })
+}

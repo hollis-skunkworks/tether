@@ -8,6 +8,11 @@
   session_close were refused after a six-minute first turn). Never opens or closes a lease. Off unless
   configured.
 
+- **Mailbox rechecks woken mail every minute.** Mail the agent picked up after a wake left the pending set
+  only at the next rewake (15 min), so readiness `mailbox.pending_ids` over-reported (seen live on the
+  0063 run). Woken mail is now reread at most every minute (`Config.Recheck`), spending no turn and
+  whatever the session's state, and dropped once read.
+
 - **Mailbox start retries from 1 s.** After a host restart the pump's first whoami can precede the
   reattached holder's new token; the retry now backs off from 1 s to 30 s instead of waiting 30 s, so
   pickup resumes within seconds (the mailbox proof's M7 took 30 s in CI).

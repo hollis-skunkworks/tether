@@ -101,10 +101,13 @@ type Config struct {
 	Batch          time.Duration // ordinary mail waits up to this long to batch (default 20s)
 	Rewake         time.Duration // mail still unread this long after a wake wakes again (default 15m)
 	MaxWakes       int           // wakes per message before it is left for the agent's own inbox checks (default 3)
-	Tick           time.Duration // scheduler period (default 1s)
-	Store          *Store
-	Log            *slog.Logger
-	Now            func() time.Time
+	// Recheck is how often mail already woken is reread (no turn spent), so mail the agent has picked
+	// up leaves the pending set soon after, not at the next rewake (default 1m).
+	Recheck time.Duration
+	Tick    time.Duration // scheduler period (default 1s)
+	Store   *Store
+	Log     *slog.Logger
+	Now     func() time.Time
 }
 
 // pending is one message waiting for pickup.
@@ -115,6 +118,7 @@ type pending struct {
 	Seen    time.Time `json:"seen"`
 	Woken   time.Time `json:"woken,omitzero"`
 	Wakes   int       `json:"wakes,omitempty"`
+	Checked time.Time `json:"checked,omitzero"` // last reread after a wake
 }
 
 // Status is the pump's state for the readiness matrix: identifiers and counts only.
@@ -160,6 +164,9 @@ func New(cfg Config, src Source, tgt Target) (*Pump, error) {
 	}
 	if cfg.Tick <= 0 {
 		cfg.Tick = time.Second
+	}
+	if cfg.Recheck <= 0 {
+		cfg.Recheck = time.Minute
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -370,6 +377,46 @@ func (p *Pump) schedule(ctx context.Context) {
 	}
 }
 
+// recheckWoken rereads mail that was already woken, at most every Config.Recheck, and drops what was
+// picked up, cancelled or expired meanwhile. It spends no turn and runs whatever the session's state,
+// so the pending set (and readiness pending_ids) reflects pickup within about a minute.
+func (p *Pump) recheckWoken(ctx context.Context, now time.Time, ps []pending) []pending {
+	s := p.cfg.Store
+	out := ps[:0:0]
+	changed := false
+	for _, m := range ps {
+		last := m.Woken
+		if m.Checked.After(last) {
+			last = m.Checked
+		}
+		if m.Woken.IsZero() || now.Sub(last) < p.cfg.Recheck {
+			out = append(out, m)
+			continue
+		}
+		cur, err := p.src.Get(ctx, m.ID)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			s.Remove(m.ID, "not_found")
+			changed = true
+		case err != nil:
+			p.setErr(fmt.Errorf("mailbox: recheck %s: %w", m.ID, err))
+			out = append(out, m)
+		case !cur.Unread() || !p.mine(cur):
+			s.Remove(m.ID, "picked_up_or_"+cur.Status)
+			changed = true
+		default:
+			s.Checked(m.ID, now)
+			m.Checked = now
+			changed = true
+			out = append(out, m)
+		}
+	}
+	if changed {
+		_ = s.Save()
+	}
+	return out
+}
+
 // due reports whether any pending mail should wake the session now.
 func (p *Pump) due(now time.Time, ps []pending) bool {
 	for _, m := range ps {
@@ -397,7 +444,7 @@ func (p *Pump) step(ctx context.Context) TargetState {
 	if state == Gone {
 		return Gone
 	}
-	ps := s.List()
+	ps := p.recheckWoken(ctx, now, s.List())
 	if !p.due(now, ps) {
 		p.setHeld("")
 		return state
