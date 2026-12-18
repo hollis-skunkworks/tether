@@ -1,4 +1,6 @@
-// Package terminalhost hosts PTY sessions described by rendered boot directories.
+// Package terminalhost hosts PTY sessions launched from rendered boot
+// directories (seat launches) or from a caller-prepared Spec (seat-less
+// launches with a private workspace).
 package terminalhost
 
 import (
@@ -29,17 +31,37 @@ const (
 )
 
 var (
-	errNotFound    = errors.New("terminal session or seat not found")
-	errConflict    = errors.New("terminal session conflict")
-	errMaintenance = errors.New("terminal seat is held for maintenance")
+	ErrNotFound    = errors.New("terminal session or seat not found")
+	ErrConflict    = errors.New("terminal session conflict")
+	ErrMaintenance = errors.New("terminal seat is held for maintenance")
+	// ErrAdmission refuses a launch because the operator-configured
+	// Config.MaxLive limit on running terminal processes is reached. It is
+	// an infrastructure limit, never a refusal because other sessions exist.
+	ErrAdmission = errors.New("terminal admission refused")
+	// ErrExists refuses a Spec whose preassigned ID already names a session
+	// directory. Nothing is started. It matches ErrConflict too.
+	ErrExists = fmt.Errorf("%w: terminal session id already exists", ErrConflict)
+	// ErrInvalid rejects a malformed Go API request (label, dir, input size).
+	ErrInvalid = errors.New("invalid terminal request")
+
+	errNotFound    = ErrNotFound
+	errConflict    = ErrConflict
+	errMaintenance = ErrMaintenance
 )
 
 type Config struct {
-	BootRoot        string
-	Root            string
-	Adapters        map[string][]string
-	Shim            []string
-	MaxConcurrent   int
+	BootRoot string
+	Root     string
+	Adapters map[string][]string
+	Shim     []string
+	// Deprecated: MaxConcurrent is unused. Terminal launches are no longer
+	// refused at a seat's session count; use MaxLive for an infrastructure
+	// limit.
+	MaxConcurrent int
+	// MaxLive, when above zero, is the operator-configured limit on running
+	// terminal processes (state running or unreachable) across all sessions
+	// of this host. A launch at the limit fails with ErrAdmission.
+	MaxLive         int
 	MaintenanceHeld func(string) bool
 }
 
@@ -75,12 +97,35 @@ type session struct {
 	Seat            string    `json:"seat"`
 	CreatedAt       time.Time `json:"created_at"`
 	MaintenanceHold bool      `json:"maintenance_hold"`
+	// Label, LaunchID, Dir, Workspace and Context are set for Spec
+	// (seat-less) launches. Dir is the working directory; Workspace is the
+	// private workspace root (Dir when the spec gave none).
+	Label     string            `json:"label,omitempty"`
+	LaunchID  string            `json:"launch_id,omitempty"`
+	Dir       string            `json:"dir,omitempty"`
+	Workspace string            `json:"workspace,omitempty"`
+	Context   map[string]string `json:"context,omitempty"`
+	// ShimPID and Socket are recorded at spawn as recovery evidence.
+	ShimPID     int        `json:"shim_pid,omitempty"`
+	Socket      string     `json:"socket,omitempty"`
+	TakenOverAt *time.Time `json:"taken_over_at,omitempty"`
 }
+
+// Session states reported by Status.
+const (
+	StateRunning = "running" // the shim answered on its control socket
+	// StateUnreachable means the control socket did not answer but the
+	// recorded shim process is alive (or cannot be ruled out): execution
+	// state is unknown. Takeover may terminate it.
+	StateUnreachable = "unreachable"
+	StateExited      = "exited" // the shim process is gone
+)
 
 type Status struct {
 	session
-	State string `json:"state"`
-	PID   int    `json:"pid,omitempty"`
+	State    string    `json:"state"`
+	PID      int       `json:"pid,omitempty"` // the terminal program's PID, from the shim
+	Evidence *Evidence `json:"evidence,omitempty"`
 }
 
 func (h *Host) load(id string) (session, error) {
@@ -105,9 +150,15 @@ func (h *Host) load(id string) (session, error) {
 	return rec, nil
 }
 
+// socketPath is derived from the host root, never read from session.json, so
+// an edited record cannot redirect control or Takeover elsewhere.
+func (h *Host) socketPath(id string) string {
+	return filepath.Join(h.cfg.Root, id, "sock")
+}
+
 func (h *Host) controlConn(ctx context.Context, id string) (net.Conn, *json.Decoder, int, error) {
 	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "unix", filepath.Join(h.cfg.Root, id, "sock"))
+	conn, err := dialer.DialContext(ctx, "unix", h.socketPath(id))
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -138,14 +189,23 @@ func (h *Host) controlConn(ctx context.Context, id string) (net.Conn, *json.Deco
 
 func (h *Host) status(ctx context.Context, rec session) (Status, error) {
 	conn, _, pid, err := h.controlConn(ctx, rec.ID)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-		return Status{session: rec, State: "stopped"}, nil
+	if err == nil {
+		_ = conn.Close()
+		evidence := h.inspect(rec)
+		return Status{session: rec, State: StateRunning, PID: pid, Evidence: &evidence}, nil
 	}
-	if err != nil {
-		return Status{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return Status{}, ctxErr
 	}
-	_ = conn.Close()
-	return Status{session: rec, State: "running", PID: pid}, nil
+	// The control socket did not answer. Inspect the process before
+	// deciding whether the terminal is gone.
+	evidence := h.inspect(rec)
+	evidence.ControlError = err.Error()
+	state := StateExited
+	if evidence.ProcessAlive || (rec.ShimPID < 1 && evidence.SocketPresent) {
+		state = StateUnreachable
+	}
+	return Status{session: rec, State: state, Evidence: &evidence}, nil
 }
 
 func (h *Host) sessionStatus(ctx context.Context, id string) (Status, error) {
@@ -188,60 +248,72 @@ func (h *Host) launch(ctx context.Context, seatID string) (Status, error) {
 	if h.cfg.MaintenanceHeld != nil && h.cfg.MaintenanceHeld(seatID) {
 		return Status{}, errMaintenance
 	}
-	capacity := seat.MaxSessions
-	if seat.Shape == seats.Concurrent && h.cfg.MaxConcurrent > 0 {
-		capacity = h.cfg.MaxConcurrent
+	// Every launch starts a new session: other sessions of the seat, idle or
+	// not, never refuse it. Only a maintenance hold or MaxLive does.
+	if err := h.admit(ctx, seatID); err != nil {
+		return Status{}, err
+	}
+	return h.spawn(ctx, session{Seat: seat.Seat}, seat.Dir, command, env)
+}
+
+// admit applies the maintenance holds recorded on a seat's sessions (when
+// seatID is set) and the MaxLive limit, with h.mu held.
+func (h *Host) admit(ctx context.Context, seatID string) error {
+	if seatID == "" && h.cfg.MaxLive < 1 {
+		return nil
 	}
 	entries, err := os.ReadDir(h.cfg.Root)
 	if err != nil {
-		return Status{}, err
+		return err
 	}
 	live := 0
-	var continuity *Status
 	for _, e := range entries {
 		rec, err := h.load(e.Name())
 		if errors.Is(err, errNotFound) {
 			continue
 		}
 		if err != nil {
-			return Status{}, err
+			return err
 		}
-		if rec.Seat != seatID {
+		if seatID != "" && rec.Label == "" && rec.Seat == seatID && rec.MaintenanceHold {
+			return errMaintenance
+		}
+		if h.cfg.MaxLive < 1 {
 			continue
-		}
-		if rec.MaintenanceHold {
-			return Status{}, errMaintenance
 		}
 		status, err := h.status(ctx, rec)
 		if err != nil {
-			return Status{}, err
+			return err
 		}
-		if status.State == "running" {
-			if seat.Shape == seats.Continuity {
-				continuity = &status
-			}
+		if status.State == StateRunning || status.State == StateUnreachable {
 			live++
 		}
 	}
-	if continuity != nil {
-		return *continuity, nil
+	if h.cfg.MaxLive > 0 && live >= h.cfg.MaxLive {
+		return fmt.Errorf("%w: configured limit of %d running terminal processes reached (%d running)", ErrAdmission, h.cfg.MaxLive, live)
 	}
-	if live >= capacity {
-		return Status{}, fmt.Errorf("%w: seat is at its session limit", errConflict)
-	}
-	return h.spawn(ctx, seat, command, env)
+	return nil
 }
 
-func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string) (_ Status, err error) {
-	var bytes [sessionIDBytes]byte
-	_, _ = rand.Read(bytes[:])
-	rec := session{ID: hex.EncodeToString(bytes[:]), Seat: seat.Seat, CreatedAt: time.Now().UTC()}
+// spawn starts a new shim for rec (whose identity fields are filled in here)
+// in workdir, with h.mu held.
+func (h *Host) spawn(ctx context.Context, rec session, workdir string, command, env []string) (_ Status, err error) {
+	if rec.ID == "" {
+		var bytes [sessionIDBytes]byte
+		_, _ = rand.Read(bytes[:])
+		rec.ID = hex.EncodeToString(bytes[:])
+	}
+	rec.CreatedAt = time.Now().UTC()
 	dir := filepath.Join(h.cfg.Root, rec.ID)
-	socket := filepath.Join(dir, "sock")
+	socket := h.socketPath(rec.ID)
+	rec.Socket = socket
 	if len(socket) > maxSocketPathBytes {
 		return Status{}, errors.New("terminal socket path is too long; set a shorter tether.shim_dir")
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return Status{}, ErrExists
+		}
 		return Status{}, err
 	}
 	cleanup := true
@@ -257,7 +329,7 @@ func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string
 	args = append(args, "-terminal", "-socket", socket, "-journal", filepath.Join(dir, "journal"), "--")
 	args = append(args, command...)
 	child := exec.Command(args[0], args[1:]...)
-	child.Dir, child.Env = seat.Dir, env
+	child.Dir, child.Env = workdir, env
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	log, err := os.OpenFile(filepath.Join(dir, "shim.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -273,6 +345,13 @@ func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string
 		done <- child.Wait()
 		close(done)
 	}()
+	rec.ShimPID = child.Process.Pid
+	if err := h.save(rec); err != nil {
+		// Without its PID on record the session could not be recovered.
+		_ = child.Process.Kill()
+		<-done
+		return Status{}, err
+	}
 	starting, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -290,7 +369,7 @@ func (h *Host) spawn(ctx context.Context, seat seats.Seat, command, env []string
 			return Status{}, errors.New("terminal shim did not become ready")
 		case <-ticker.C:
 			status, err := h.status(starting, rec)
-			if err == nil && status.State == "running" {
+			if err == nil && status.State == StateRunning {
 				return status, nil
 			}
 		}
@@ -309,7 +388,7 @@ func (h *Host) control(ctx context.Context, id string, frame shim.TerminalFrame)
 	}
 	conn, dec, _, err := h.controlConn(ctx, id)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-		return shim.TerminalResult{}, fmt.Errorf("%w: terminal is stopped", errConflict)
+		return shim.TerminalResult{}, fmt.Errorf("%w: terminal control socket is not reachable; check status", errConflict)
 	}
 	if err != nil {
 		return shim.TerminalResult{}, err
@@ -382,5 +461,5 @@ func (h *Host) cleanFailedStart(child *exec.Cmd, done <-chan error, rec session)
 	check, stop := context.WithTimeout(context.Background(), controlTimeout)
 	defer stop()
 	status, err := h.status(check, rec)
-	return err == nil && status.State == "stopped"
+	return err == nil && status.State == StateExited
 }
