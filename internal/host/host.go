@@ -521,6 +521,9 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 		if cmd := h.cfg.Adapters[lo.Spec.Adapter]; len(cmd) == 0 {
 			return Status{}, fmt.Errorf("%w: adapter %q is not configured on this host", ErrInvalid, lo.Spec.Adapter)
 		}
+		if m := lo.Spec.MCPConfig; m != "" && m != SessionMCPConfig && !filepath.IsLocal(m) {
+			return Status{}, fmt.Errorf("%w: runtime.mcp_config is a path inside the workspace work dir (or %q), not %q", ErrInvalid, SessionMCPConfig, m)
+		}
 		if lo.Spec.MCPConfig == SessionMCPConfig && h.cfg.SessionMCP == "" {
 			return Status{}, fmt.Errorf("%w: runtime.mcp_config %q needs the host setting session_mcp", ErrInvalid, SessionMCPConfig)
 		}

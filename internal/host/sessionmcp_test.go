@@ -70,3 +70,17 @@ func TestEngineSessionMCPRefusals(t *testing.T) {
 		t.Fatalf("host variable in session_mcp: pid %d err %q", st.PID, st.LastError)
 	}
 }
+
+// runtime.mcp_config names a file inside the session's own work dir (or "session"): an absolute or
+// escaping path was silently joined onto the work dir and is now refused before anything is created.
+func TestEngineMCPConfigMustBeLocal(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	for _, bad := range []string{"/etc/mcp.json", "../outside.json", "a/../../b.json"} {
+		if code, v := e.do("POST", "/sessions", `{"runtime":{"adapter":"claude","label":"worker","mcp_config":"`+bad+`","env":{"SEATHOST_FAKE_ACP":"1"}}}`); code != 400 {
+			t.Fatalf("mcp_config %q: %d %v, want 400", bad, code, v)
+		}
+	}
+	if code, v := e.do("POST", "/sessions", `{"start":false,"runtime":{"adapter":"claude","label":"worker","mcp_config":".mcp.json","env":{"SEATHOST_FAKE_ACP":"1"}}}`); code != 200 {
+		t.Fatalf("local mcp_config: %d %v", code, v)
+	}
+}
