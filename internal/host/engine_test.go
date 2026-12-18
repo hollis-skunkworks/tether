@@ -116,6 +116,7 @@ func (e *engineEnv) pid(id string) int {
 // sessions never refuse a new launch.
 func TestEngineSeatlessLaunchesAreIndependentAndIsolated(t *testing.T) {
 	t.Setenv("TETHER_SESSION_ID", "outer-session") // the host itself runs inside a managed session
+	t.Setenv("SUBSTRATE_CONFIG", "/outer/host/config.json")
 	e := newEngineEnv(t, nil)
 	ids, cwds := map[string]bool{}, map[string]bool{}
 	for i := 0; i < 5; i++ {
@@ -138,7 +139,7 @@ func TestEngineSeatlessLaunchesAreIndependentAndIsolated(t *testing.T) {
 			t.Fatalf("agent cwd %s, receipt cwd %s", got, cwd)
 		}
 		env := procEnv(t, pid)
-		if !strings.Contains(env, "TETHER_SESSION_ID="+id+"\x00") || strings.Contains(env, "outer-session") {
+		if !strings.Contains(env, "TETHER_SESSION_ID="+id+"\x00") || strings.Contains(env, "outer-session") || strings.Contains(env, "/outer/host/config.json") {
 			t.Fatalf("agent env carries the wrong session id")
 		}
 		if !strings.Contains(env, "HOME="+filepath.Join(filepath.Dir(cwd), "home")+"\x00") || !strings.Contains(env, "CLAUDE_CONFIG_DIR="+filepath.Join(filepath.Dir(cwd), "runtime")) {

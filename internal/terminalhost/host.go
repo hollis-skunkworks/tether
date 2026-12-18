@@ -499,7 +499,7 @@ func (h *Host) runningOf(ctx context.Context, seatID string) (Status, bool) {
 func hostEnv() []string {
 	out := []string{}
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TETHER_") || strings.HasPrefix(kv, "OPS_TOKEN_FILE=") || strings.HasPrefix(kv, "OPS_TOKEN_STATUS_FILE=") {
+		if strings.HasPrefix(kv, "TETHER_") || strings.HasPrefix(kv, "OPS_TOKEN_FILE=") || strings.HasPrefix(kv, "OPS_TOKEN_STATUS_FILE=") || strings.HasPrefix(kv, "SUBSTRATE_CONFIG=") {
 			continue
 		}
 		out = append(out, kv)

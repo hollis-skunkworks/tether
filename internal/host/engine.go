@@ -176,7 +176,9 @@ func withEnv(env []string, name, value string) []string {
 // inheritedPrefixes are environment names the host's own process may carry when it was itself
 // started inside a managed session (a Tether host run by an agent). They describe that outer
 // session, never the one being launched, so they are removed from the base environment.
-var inheritedPrefixes = []string{"TETHER_", "OPS_TOKEN_FILE=", "OPS_TOKEN_STATUS_FILE="}
+// SUBSTRATE_CONFIG is the host's own configuration: an agent that inherited it would open the
+// host's databases with any Substrate program it runs.
+var inheritedPrefixes = []string{"TETHER_", "OPS_TOKEN_FILE=", "OPS_TOKEN_STATUS_FILE=", "SUBSTRATE_CONFIG="}
 
 func baseEnv(env []string) []string {
 	out := make([]string, 0, len(env))
