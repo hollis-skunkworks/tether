@@ -45,7 +45,7 @@ tether:
 Use the real adapter commands for the instance. Adapter values are argv arrays.
 `tether.root` contains session records, seat names, logs and telemetry.
 `tether.shim_dir` can override the default `<root>/shims` if the path risks
-exceeding the Unix socket path limit. `tether.max_concurrent` overrides the boot
+exceeding the Unix socket path limit. `tether.max_concurrent` (deprecated: it refuses nothing; see [engine.md](engine.md) `admission`) overrode the boot
 description cap when positive. An optional `tether.proxy_url` configures an
 upstream MCP server, with `tether.public_url` the base URL for agents to reach
 this host and `tether.proxy_name` its name in ACP. Each proxy credential is
