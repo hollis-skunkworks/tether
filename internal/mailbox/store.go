@@ -158,6 +158,16 @@ func (s *Store) Woke(id string, at time.Time) {
 	}
 }
 
+// Checked records when a woken message was last reread.
+func (s *Store) Checked(id string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.data.Pending[id]; ok {
+		p.Checked = at
+		s.data.Pending[id] = p
+	}
+}
+
 func (s *Store) Pending() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
