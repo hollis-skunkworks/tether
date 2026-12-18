@@ -42,4 +42,10 @@ config:
   six-minute first turn (CW-20261218-0053 #32383). With `always_seats: [ops-lead, ops-dispatch, ops-landing]`
   those duty seats' leases are renewed for the whole life of a running session, idle or not (a duty seat
   waits for work between turns); a stopped or archived session is never renewed.
+- **Grant renewal (`grant_renew`, default 12h):** `warden actor hold` enrolls a session once, with a grant
+  that lasts `grant_ttl` (default 24h), and never asks again. While a session's holder runs, the host renews
+  each of its grants (ops, and gateway/messaging once granted) with the session's own self-request
+  (`warden request --credential <state>/session.parent`, ground tier for session principals). The marker
+  `state/<name>.granted` records the last grant. A reattached session whose grant is old or unknown
+  renews at once. Before this, a session that lived past 24h lost its tokens (CW-20261218-0053 #32556).
 - **Switch:** use `config_file` to turn the holder on or off without a restart (a missing file is off).
