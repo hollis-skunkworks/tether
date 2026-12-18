@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Manual local attach (CW-20261218-0056).** `tether attach --ops-actor <file> --seat <seat> --handle <h>`
+  gives a local agent the same per-instance identity and renewable grants as a launched session (ops,
+  gateway and messaging holders under `session:tether/<seat>/local-<h>-<rand>`, each instance its own
+  family), writes a 0600 env file of paths, prints readiness (wake is `manual_no_target`), and with
+  `--mailbox-dir` records mail pointers. No host or Substrate config needed. See `docs/mailbox.md`.
+
 - **Mailbox: runtime-owned Messaging pickup and wake (CW-20261218-0056/0057).** A launched session can
   hold its own Messaging token (`ops_actor.messaging`, a third holder on the session's parent:
   `MESSAGING_TOKEN_FILE`, `MESSAGING_SESSION`, `MESSAGING_URL`). With the `mailbox` block, the runtime

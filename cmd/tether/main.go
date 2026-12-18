@@ -29,6 +29,7 @@ import (
 	"github.com/hollis-labs/substrate/modules/identity"
 	"github.com/spf13/cobra"
 
+	"github.com/hollis-skunkworks/tether/internal/attach"
 	"github.com/hollis-skunkworks/tether/internal/eventsrelay"
 	"github.com/hollis-skunkworks/tether/internal/host"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
@@ -40,6 +41,10 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "shim" {
 		os.Exit(shim.Main(os.Args[2:]))
+	}
+	// Manual local attach (CW-20261218-0056): no host and no Substrate config, only ops_actor settings.
+	if len(os.Args) > 1 && os.Args[1] == "attach" {
+		os.Exit(attach.Main(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
