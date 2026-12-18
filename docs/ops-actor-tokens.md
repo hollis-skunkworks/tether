@@ -39,5 +39,7 @@ config:
   tools use (e.g. `http://127.0.0.1:8994/mcp`). It never opens, re-opens or closes a lease: before the
   agent's `session_open`, or after its lease expired or closed, the call fails and is only logged (Ops
   answers `lease_expired` with the remedy). Added after the live 0063 run, whose lease expired during a
-  six-minute first turn (CW-20261218-0053 #32383).
+  six-minute first turn (CW-20261218-0053 #32383). With `always_seats: [ops-lead, ops-dispatch, ops-landing]`
+  those duty seats' leases are renewed for the whole life of a running session, idle or not (a duty seat
+  waits for work between turns); a stopped or archived session is never renewed.
 - **Switch:** use `config_file` to turn the holder on or off without a restart (a missing file is off).

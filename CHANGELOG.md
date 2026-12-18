@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`ops_lease.always_seats`.** Duty seats (ops-lead, ops-dispatch, ops-landing) wait for work between turns;
+  their Ops lease is now renewed for the whole life of a running session, idle or not, when listed.
+  Other sessions are still renewed only while a run is active; stopped or archived sessions never.
+
 - **Ops lease heartbeat (`ops_lease`).** While a launched session has a run in progress, the runtime renews
   its Ops lease with the session's own ops token (`session_heartbeat` is per credential family) every
   two minutes, so a long turn no longer outlives the 300 s lease (the 0063 worker's status_post and
