@@ -119,6 +119,9 @@ func (c Config) Valid() error {
 	return nil
 }
 
+// Principal is the session's Warden principal, session:<prefix>/<seat>/<id>.
+func (c Config) Principal(seat, id string) string { return c.sub(seat, id) }
+
 func (c Config) sub(seat, id string) string {
 	p := c.SessionPrefix
 	if p == "" {

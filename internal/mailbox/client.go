@@ -24,6 +24,9 @@ type HTTPSource struct {
 	URL       string // Messaging base URL
 	TokenFile string
 	Client    *http.Client // default: 15s timeout for requests; the alerts stream has none
+	// Expect, when set, checks whoami's answer: an instance is ready only on its own endpoint (bound
+	// to its own principal), never on a shared seat endpoint (CW-20261218-0053 #32234).
+	Expect func(address, principal string) error
 }
 
 func (c *HTTPSource) token() (string, error) {
@@ -70,13 +73,19 @@ func (c *HTTPSource) do(ctx context.Context, method, path string, out any) error
 // Whoami implements Source.
 func (c *HTTPSource) Whoami(ctx context.Context) (string, error) {
 	var w struct {
-		Address string `json:"address"`
+		Address   string `json:"address"`
+		Principal string `json:"principal"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/v1/whoami", &w); err != nil {
 		return "", err
 	}
 	if w.Address == "" {
 		return "", errors.New("whoami: no address bound to this credential")
+	}
+	if c.Expect != nil {
+		if err := c.Expect(w.Address, w.Principal); err != nil {
+			return "", err
+		}
 	}
 	return w.Address, nil
 }

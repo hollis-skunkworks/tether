@@ -164,6 +164,16 @@ func (s *Store) Pending() int {
 	return len(s.data.Pending)
 }
 
+// PendingIDs are the ids of mail still waiting for pickup, oldest first (for takeover accounting).
+func (s *Store) PendingIDs() []string {
+	ps := s.List()
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, p.ID)
+	}
+	return out
+}
+
 // List is the pending mail, oldest first.
 func (s *Store) List() []pending {
 	s.mu.Lock()

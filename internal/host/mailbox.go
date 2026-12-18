@@ -89,6 +89,12 @@ type addressSource interface {
 	MessagingAddress(id string) string
 }
 
+// mailboxSource is an optional ReadinessSource extension: the session's pickup state (cursor, pending
+// ids), readable after close so a replacement's binding can account for pending requests.
+type mailboxSource interface {
+	MailboxState(id string) map[string]any
+}
+
 // SetReadinessSource installs the runtime probes.
 func (h *Host) SetReadinessSource(rs ReadinessSource) {
 	h.readinessMu.Lock()
@@ -152,9 +158,14 @@ func (h *Host) Readiness(id string) (map[string]any, error) {
 	}
 	out := map[string]any{"session": id, "seat": st.Seat, "instance_handle": st.LaunchContext["instance_handle"],
 		"discussion": st.LaunchContext["discussion"], "runtime_ready": ready, "missing": missing, "requested": want, "capabilities": rows}
-	if as, ok := rs.(addressSource); ok && rs != nil {
+	if as, ok := rs.(addressSource); ok {
 		if a := as.MessagingAddress(id); a != "" {
 			out["messaging_address"] = a
+		}
+	}
+	if ms, ok := rs.(mailboxSource); ok {
+		if v := ms.MailboxState(id); v != nil {
+			out["mailbox"] = v
 		}
 	}
 	return out, nil
