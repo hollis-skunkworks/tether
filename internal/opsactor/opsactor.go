@@ -242,7 +242,7 @@ func (h *Holder) startGateway(c Config, seat, id string) error {
 	args := []string{"actor", "hold", "--url", c.WardenURL, "--credential", c.AgentCredential,
 		"--sub", c.sub(seat, id), "--parent", c.AgentSub, "--display", seat + " session " + id + " (gateway)",
 		"--state-dir", filepath.Join(dir, "state"), "--token-out", c.gatewayTokenFile(id),
-		"--status-file", filepath.Join(dir, "out", "gateway-status.json"),
+		"--status-file", c.gatewayStatusFile(id),
 		"--audience", c.Gateway.audience(), "--scope", c.Gateway.Scopes,
 		"--purpose", "launched seat session " + seat + "/" + id + " (mcp gateway)"}
 	return h.spawn(c, gatewayKey(id), id, "gateway-holder.log", args)
@@ -346,7 +346,59 @@ func (h *Holder) revoke(ctx context.Context, c Config, seat, id string) error {
 		return fmt.Errorf("revoke session ops credentials: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
 	}
 	h.log().Info("session ops credentials revoked", "session", id)
+	if c.Gateway != nil {
+		return h.revokeGateway(ctx, c, seat, id)
+	}
 	return nil
+}
+
+// gatewayStatusFile is the gateway holder's status (identifiers only, like status.json).
+func (c Config) gatewayStatusFile(id string) string {
+	return filepath.Join(c.dir(id), "out", "gateway-status.json")
+}
+
+// revokeGateway closes the gateway holder's record after the ops revoke (CW-20261218-0045). Both
+// holders share the session's parent, so normally one credential family: the ops revoke already denied
+// the gateway token, and its status is marked revoked (with the time) without another Warden call. A
+// gateway token in a different family is revoked through Warden like the ops one.
+func (h *Holder) revokeGateway(ctx context.Context, c Config, seat, id string) error {
+	gwPath := c.gatewayStatusFile(id)
+	gw, err := readStatus(gwPath)
+	if err != nil || gw["state"] == "revoked" || gw["family"] == nil || gw["family"] == "" {
+		return nil // no gateway token was ever issued, or it is already closed
+	}
+	ops, _ := readStatus(c.statusFile(id))
+	if ops != nil && ops["state"] == "revoked" && ops["family"] == gw["family"] {
+		gw["state"] = "revoked"
+		gw["revoked_at"] = time.Now().UTC().Format(time.RFC3339)
+		b, _ := json.Marshal(gw)
+		tmp := gwPath + ".tmp"
+		if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, gwPath)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.WardenCmd, "actor", "revoke", "--url", c.WardenURL, "--sub", c.sub(seat, id), //nolint:gosec // G204: the operator-configured warden CLI
+		"--state-dir", filepath.Join(c.dir(id), "state"), "--status-file", gwPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("revoke session gateway credentials: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
+	}
+	h.log().Info("session gateway credentials revoked", "session", id)
+	return nil
+}
+
+func readStatus(path string) (map[string]any, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func clip(s string, n int) string {

@@ -23,6 +23,10 @@ request)
   echo "req_fake granted"; exit 0;;
 esac
 case "$2" in
+revoke)
+  while [ $# -gt 0 ]; do case "$1" in --status-file) S="$2";; esac; shift; done
+  [ -f "$S" ] && sed -i 's/"state":"active"/"state":"revoked"/' "$S"
+  exit 0;;
 hold)
   while [ $# -gt 0 ]; do case "$1" in --token-out) T="$2";; --status-file) S="$2";; --state-dir) D="$2";; esac; shift; done
   [ -f "$D/session.parent" ] || echo "parent" > "$D/session.parent"
@@ -255,4 +259,70 @@ func waitFile(t *testing.T, path string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("%s never appeared", path)
+}
+
+// CW-20261218-0045: on close the gateway status is closed too. Same family (the usual case: both holders
+// share the session's parent): marked revoked with a time, no second Warden call. A different family is
+// revoked through Warden. No gateway status: nothing to do.
+func TestCloseMarksGatewayStatusRevoked(t *testing.T) {
+	on := true
+	h, c, dir := newHolder(t, &on)
+	c.Gateway = &Gateway{Scopes: "mcp-gateway.use"}
+	h.Source = func() (Config, bool) { return c, on }
+	ctx := context.Background()
+	write := func(id, name, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(c.dir(id), "out"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(c.dir(id), "out", name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id string) map[string]any {
+		t.Helper()
+		m, err := readStatus(c.gatewayStatusFile(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	closed := func(id string) {
+		t.Helper()
+		if err := h.Handle(ctx, lifecycle.Event{Kind: lifecycle.Closed, Session: id, Seat: "worker"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("same", "status.json", `{"family":"fam_1","jti":"o1","state":"active"}`)
+	write("same", "gateway-status.json", `{"family":"fam_1","jti":"g5","seq":5,"state":"active"}`)
+	closed("same")
+	if g := read("same"); g["state"] != "revoked" || g["revoked_at"] == nil || g["jti"] != "g5" || g["seq"] != float64(5) {
+		t.Fatalf("same family: gateway status %v", g)
+	}
+	if n := strings.Count(calls(dir), "actor revoke"); n != 1 {
+		t.Fatalf("same family: %d revoke calls, want 1 (the ops family)\n%s", n, calls(dir))
+	}
+
+	write("diff", "status.json", `{"family":"fam_2","state":"active"}`)
+	write("diff", "gateway-status.json", `{"family":"fam_3","state":"active"}`)
+	closed("diff")
+	if !strings.Contains(calls(dir), "--status-file "+c.gatewayStatusFile("diff")) {
+		t.Fatalf("different family not revoked through warden:\n%s", calls(dir))
+	}
+	if g := read("diff"); g["state"] != "revoked" {
+		t.Fatalf("different family: gateway status %v", g)
+	}
+
+	write("none", "status.json", `{"family":"fam_4","state":"active"}`)
+	before := strings.Count(calls(dir), "actor revoke")
+	closed("none")
+	if after := strings.Count(calls(dir), "actor revoke"); after != before+1 {
+		t.Fatalf("no gateway status: %d revoke calls, want 1", after-before)
+	}
+	// A second close is a no-op for the gateway record.
+	closed("same")
+	if g := read("same"); g["state"] != "revoked" {
+		t.Fatalf("repeat close: %v", g)
+	}
 }
