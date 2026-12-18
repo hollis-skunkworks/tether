@@ -429,7 +429,9 @@ func TestEngineRecoveryEvidenceAndTakeover(t *testing.T) {
 	if _, err := second.h.Start(st.ID); err != nil {
 		t.Fatalf("start after takeover: %v", err)
 	}
+	prev := second.h.session(st.ID).record().Shim
 	second.stop()
+	engineWait(t, func() bool { a, _ := processAlive(prev.PID, prev.Socket); return !a })
 
 	// Confirmed loss: the shim is killed while no host runs.
 	third := startHost(t, boot, root, shims)
