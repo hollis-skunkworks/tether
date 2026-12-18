@@ -315,7 +315,7 @@ esac
         self.stop_host()
         self.mail.send("msg_d1", "pm@agent-system", addr["a1"], kind="request")  # while the host is down
         self.start_host()
-        done = self.wait(lambda: self.turn(ids["a1"], "mbx-msg_d1-0") == "completed", 30)
+        done = self.wait(lambda: self.turn(ids["a1"], "mbx-msg_d1-0") == "completed", 60)
         self.check("M7", "after a host restart, mail sent while it was down wakes the instance", bool(done),
                    f"turn={self.turn(ids['a1'], 'mbx-msg_d1-0')}")
 

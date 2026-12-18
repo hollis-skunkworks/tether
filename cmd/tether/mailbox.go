@@ -161,6 +161,9 @@ func (m *mailboxModule) ensure(seat, id string) {
 	m.pumps[id] = sp
 	go func() {
 		defer close(sp.done)
+		// Retry quickly at first (a reattached holder rewrites the token a moment after the start
+		// event), then back off to m.retry while the endpoint stays unbound.
+		delay := min(time.Second, m.retry)
 		for {
 			err := p.Start(ctx)
 			m.mu.Lock()
@@ -179,8 +182,9 @@ func (m *mailboxModule) ensure(seat, id string) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(m.retry):
+			case <-time.After(delay):
 			}
+			delay = min(delay*2, m.retry)
 		}
 	}()
 }
