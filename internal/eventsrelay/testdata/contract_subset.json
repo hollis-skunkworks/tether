@@ -1,0 +1,53 @@
+{
+ "note": "Subset of hollis-labs/shared-services events/internal/contract/data (catalog.json, producers.json) at commit 4dfc0fa (LIBS_COMMIT eb9aee4197c7a7aa703e6050b4c92de1806fc6fc): the kinds the Tether lifecycle relay publishes and the tether producer entry.",
+ "kinds": [
+  {
+   "kind": "session.state_changed",
+   "category": "state",
+   "payload_schema": "urn:hollis-labs:events:state_changed@1",
+   "status": "stable",
+   "note": "Tether emits {from,to,exit_code,reason} today; add entity and trigger (CW-20261016-0136)"
+  },
+  {
+   "kind": "session.compacted",
+   "category": "activity",
+   "payload_schema": "urn:hollis-labs:events:session_compacted@1",
+   "status": "new",
+   "note": "Tether; the provider session's context was compacted"
+  }
+ ],
+ "producers": [
+  {
+   "app": "tether",
+   "note": "off-box workers and relays acting for the hub; the hub's own producers publish in process",
+   "kinds": [
+    "process.",
+    "session.",
+    "turn.",
+    "stdin.",
+    "stdout.",
+    "stderr.",
+    "agent.",
+    "policy.",
+    "plant.",
+    "sandbox.",
+    "interrupt.",
+    "message.",
+    "wake.",
+    "tool.",
+    "daemon.",
+    "fleet.",
+    "audit.",
+    "alert.",
+    "sysop.",
+    "ai.",
+    "workspace.",
+    "provider.",
+    "broker.",
+    "routing.",
+    "event.",
+    "seat."
+   ]
+  }
+ ]
+}
