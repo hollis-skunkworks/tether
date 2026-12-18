@@ -25,5 +25,6 @@ config:
   fleet's self-grant policy) and a second `actor hold` on the same state dir keeps
   `<state_root>/actors/<id>/out/gateway.token`; its path is exported as `MCP_GATEWAY_TOKEN_FILE` (also
   when the grant failed, so the MCP bridge names the missing file). Only the ops holder revokes; the
-  family revocation at close ends both tokens. List only scopes for upstreams the gateway serves.
+  family revocation at close ends both tokens, and `gateway-status.json` is then marked `revoked` (with
+  `revoked_at`), or revoked through Warden itself should its family ever differ. List only scopes for upstreams the gateway serves.
 - **Switch:** use `config_file` to turn the holder on or off without a restart (a missing file is off).

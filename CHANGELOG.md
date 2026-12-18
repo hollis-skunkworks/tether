@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Gateway status closed with the session (CW-20261218-0045).** On close, after the ops revoke, the
+  gateway holder's `gateway-status.json` is marked `revoked` with `revoked_at` (same credential family,
+  already denied by the ops revoke; no second Warden call), or revoked through Warden if its family
+  differs. It used to read "active" after the family was revoked.
+
 - **Staging publishes on macOS (CW-20261218-0032).** A staged upload is renamed into place while still
   owner-writable and sealed (0555) right after, under the store lock; macOS and BSD refuse to rename a
   directory without write permission on it, so `POST /staging` answered 500 there. An entry that cannot
