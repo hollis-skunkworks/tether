@@ -50,3 +50,27 @@ alerts connection for wake, and whoami plus the agent's `session_mcp` messaging 
 and reply. `read` and `post` are Ops's to prove with the session's own token; they never count
 toward `runtime_ready`. The launch context `capabilities` (comma-separated) chooses which rows
 `runtime_ready` requires; all of them when absent.
+
+## Manual local attach
+
+A local agent that Tether did not launch gets the same per-instance identity and renewable grants
+(CW-20261218-0056), with no host and no Substrate config:
+
+```sh
+tether attach --ops-actor /path/ops-actor.json --seat ops-lead --handle mac1 \
+  --env-file ~/.local/state/tether/mac1.env --mailbox-dir ~/.local/state/tether/mailbox [--close-on-exit]
+```
+
+- The instance id is `local-<handle>-<random>` and the principal is `session:tether/<seat>/<id>`, under the
+  launcher agent in the ops_actor settings. Every attach is its own credential family, so two local
+  instances of one seat never share a token.
+- The ops, gateway and messaging holders run exactly as for a launched session, renewing until exit.
+  The env file (0600) holds only paths and identifiers, never a credential: `OPS_TOKEN_FILE`,
+  `MCP_GATEWAY_TOKEN_FILE`, `MESSAGING_TOKEN_FILE`, `MESSAGING_SESSION`, `TETHER_SESSION_ID` and
+  `TETHER_INSTANCE_HANDLE`. Point the agent's messaging MCP at
+  `messaging mcp --token-file $MESSAGING_TOKEN_FILE --session $MESSAGING_SESSION`.
+- One JSON line is printed: the session, principal, env, facts (`token_jti`, for Ops's
+  `assignment_bind`) and readiness. A local instance has no Tether session to wake, so `wake` is
+  `manual_no_target`; with `--mailbox-dir`, pointers are appended to `<dir>/<id>.pointers.jsonl`.
+- On exit the holders stop and the tokens expire on their own (about 15 minutes). `--close-on-exit`
+  revokes the family instead.
