@@ -110,3 +110,27 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// An instance is ready only on its own endpoint: whoami answering another principal (a shared seat
+// endpoint) or another name is refused.
+func TestHTTPSourceExpectRefusesASharedEndpoint(t *testing.T) {
+	tok := filepath.Join(t.TempDir(), "t")
+	_ = os.WriteFile(tok, []byte("x"), 0o600)
+	answer := `{"Kind":"endpoint","Address":"ops-lead@agent-system","Principal":"agent:agent-system/ops-lead"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, answer) }))
+	defer srv.Close()
+	want := "session:tether/ops-lead/s1"
+	c := &HTTPSource{URL: srv.URL, TokenFile: tok, Expect: func(addr, p string) error {
+		if p != want {
+			return fmt.Errorf("endpoint_not_instance: %s bound to %s", addr, p)
+		}
+		return nil
+	}}
+	if _, err := c.Whoami(context.Background()); err == nil || !contains(err.Error(), "endpoint_not_instance") {
+		t.Fatalf("shared endpoint accepted: %v", err)
+	}
+	answer = `{"Kind":"endpoint","Address":"ops-lead.a1@agent-system","Principal":"` + want + `"}`
+	if a, err := c.Whoami(context.Background()); err != nil || a != "ops-lead.a1@agent-system" {
+		t.Fatalf("own endpoint: %q %v", a, err)
+	}
+}

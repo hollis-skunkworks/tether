@@ -221,3 +221,105 @@ func TestOnboardingContextFitsAndReadinessCarriesAddress(t *testing.T) {
 		t.Fatalf("17 entries: %d %v", code, v)
 	}
 }
+
+// recordingTarget delegates to the engine and records which session each pointer went to.
+type recordingTarget struct {
+	mailbox.Target
+	mu    sync.Mutex
+	wakes []wakeRec
+}
+
+type wakeRec struct{ session, text, reqID string }
+
+func (r *recordingTarget) Wake(ctx context.Context, id, text, reqID string) error {
+	err := r.Target.Wake(ctx, id, text, reqID)
+	if err == nil {
+		r.mu.Lock()
+		r.wakes = append(r.wakes, wakeRec{id, text, reqID})
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func (r *recordingTarget) ids(session string) (own map[string]bool, all []wakeRec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	own = map[string]bool{}
+	for _, w := range r.wakes {
+		if w.session != session {
+			continue
+		}
+		all = append(all, w)
+		for _, f := range strings.Fields(strings.NewReplacer(",", " ", ".", " ").Replace(w.text)) {
+			if strings.HasPrefix(f, "msg_") {
+				own[f] = true
+			}
+		}
+	}
+	return own, all
+}
+
+// CW-20261218-0053 #32234: two concurrent instances of one seat, each on its own endpoint, receive only
+// their own mail on one engine: every wake goes to its own session as a completed turn there and never
+// on the sibling. Mail on A's endpoint scoped to B's session id wakes neither.
+func TestTwoSameSeatInstancesReceiveOnlyTheirOwnMail(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	ids := map[string]string{}
+	fakes := map[string]*mailFake{}
+	rec := &recordingTarget{Target: e.h.MailTarget()}
+	for _, h := range []string{"a1", "b2"} {
+		_, r := e.do("POST", "/sessions", `{`+workerRuntime+`,"context":{"instance_handle":"`+h+`"}}`)
+		ids[h] = r["id"].(string)
+		e.pid(ids[h])
+	}
+	for _, h := range []string{"a1", "b2"} {
+		id := ids[h]
+		f := newMailFake("worker." + h + "@agent-system")
+		fakes[h] = f
+		store, err := mailbox.OpenStore(filepath.Join(t.TempDir(), id+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := mailbox.New(mailbox.Config{Session: id, Scope: id, AcceptUnscoped: true, Batch: 30 * time.Millisecond,
+			Tick: 15 * time.Millisecond, Store: store}, f, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Stop)
+	}
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(2)
+		go func() { defer wg.Done(); fakes["a1"].push("msg_a"+strconv.Itoa(i), "request", "") }()
+		go func() { defer wg.Done(); fakes["b2"].push("msg_b"+strconv.Itoa(i), "request", "") }()
+	}
+	wg.Wait()
+	fakes["a1"].push("msg_x", "request", ids["b2"]) // on A's endpoint, scoped to B's session id
+	engineWait(t, func() bool {
+		a, _ := rec.ids(ids["a1"])
+		b, _ := rec.ids(ids["b2"])
+		return len(a) == 6 && len(b) == 6
+	})
+	time.Sleep(200 * time.Millisecond)
+	for h, prefix := range map[string]string{"a1": "msg_a", "b2": "msg_b"} {
+		own, wakes := rec.ids(ids[h])
+		for id := range own {
+			if !strings.HasPrefix(id, prefix) {
+				t.Fatalf("%s was woken for %s", h, id)
+			}
+		}
+		other := ids["b2"]
+		if h == "b2" {
+			other = ids["a1"]
+		}
+		for _, w := range wakes {
+			engineWait(t, func() bool { tr, _ := e.h.TurnStatus(ids[h], w.reqID); return tr.State == ledger.TurnCompleted })
+			if tr, ok := e.h.TurnStatus(other, w.reqID); ok && tr.State != "" {
+				t.Fatalf("%s's wake %s is also a turn on the sibling (%s)", h, w.reqID, tr.State)
+			}
+		}
+	}
+}

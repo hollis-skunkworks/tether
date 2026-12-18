@@ -15,8 +15,12 @@ config:
 
 For each started session the pump:
 
-- resolves the session's address with `GET /v1/whoami` (its own token: `messaging.agent,messaging.read`);
-  until that answers, readiness reports `endpoint_unbound` and the start is retried every 30 s;
+- resolves the session's address with `GET /v1/whoami` (its own token: `messaging.agent,messaging.read`)
+  and accepts it only on the instance's own endpoint: bound to `session:tether/<seat>/<id>` and named
+  `<seat>.<handle>@…` when the launch gave `instance_handle` (CW-20261218-0053 #32234; a shared seat
+  endpoint is never instance readiness). Until then readiness reports `endpoint_unbound` (with
+  `endpoint_not_instance` when an endpoint answered that is not this instance's) and the start is
+  retried every 30 s, so a binding made after start is picked up without a restart;
 - watches `GET /v1/alerts`, resuming from the persisted `Last-Event-ID`; at start it also sweeps
   received mail still `queued` or `held`, which the stream does not replay;
 - classifies each alert with `GET /v1/messages/{id}` (never reading or forwarding the text) and keeps
@@ -44,6 +48,10 @@ distinct.
  "capabilities":{"inbox":{"ok":true,"owner":"tether","evidence":"whoami answered …","checked_at":"…"},
                  "read":{"ok":null,"owner":"ops","reason":"proven by Ops (assignment_get, status_post)","evidence":"session ops token <jti> issued; …"}, …}}
 ```
+
+The response also carries `discussion`, the verified `messaging_address` and `mailbox`
+(`cursor`, `pending_ids`, `pump_running`): pending ids stay readable after the session exits or closes,
+so the provider rebinding a replacement can account for requests still waiting.
 
 `inbox`, `receipt`, `reply` and `wake` are Tether's, each from a real call: whoami for inbox, the
 alerts connection for wake, and whoami plus the agent's `session_mcp` messaging server for receipt

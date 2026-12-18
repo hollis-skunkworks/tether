@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Instance readiness only on the instance's own endpoint (CW-20261218-0053 #32234).** The mailbox accepts
+  whoami only when the endpoint is bound to the session's own principal (and named `<seat>.<handle>@…`
+  when the launch gave a handle); a shared seat endpoint stays `endpoint_unbound`. Readiness also returns
+  the session's `mailbox` state (cursor, pending ids), readable after close for takeover accounting.
+  `tether attach` applies the same check. Proven on one engine: two same-seat instances each receive
+  only their own mail.
+
 - **Launch context holds 16 entries (was 8).** Ops's onboarding launch sends up to seven keys and the
   0056/0057 runtime contract adds `discussion`, `instance_handle` and `capabilities`; eight refused that
   launch with a 400. Readiness also returns `discussion` and the verified `messaging_address`.

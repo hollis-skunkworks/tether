@@ -144,3 +144,57 @@ func TestStartMailboxConfig(t *testing.T) {
 		t.Fatalf("mailbox without ops_actor: %v", err)
 	}
 }
+
+func TestInstanceCheck(t *testing.T) {
+	check := instanceCheck("session:tether/ops-lead/s1", "ops-lead", "a1")
+	for _, c := range []struct {
+		addr, principal string
+		ok              bool
+	}{
+		{"ops-lead.a1@agent-system", "session:tether/ops-lead/s1", true},
+		{"ops-lead@agent-system", "agent:agent-system/ops-lead", false},   // the shared seat endpoint
+		{"ops-lead.a1@agent-system", "session:tether/ops-lead/s2", false}, // another instance's binding
+		{"ops-lead.b2@agent-system", "session:tether/ops-lead/s1", false}, // wrong handle
+	} {
+		if err := check(c.addr, c.principal); (err == nil) != c.ok {
+			t.Errorf("%s / %s: %v", c.addr, c.principal, err)
+		}
+	}
+	if err := instanceCheck("session:tether/x/s1", "x", "")("anything@agent-system", "session:tether/x/s1"); err != nil {
+		t.Fatalf("no handle: only the principal is checked: %v", err)
+	}
+}
+
+// After the pump stops (exit, close), the session's pending ids stay readable for takeover accounting.
+func TestMailboxStateAfterExit(t *testing.T) {
+	cfg := opsactor.Config{StateRoot: t.TempDir(), Messaging: &opsactor.Gateway{Scopes: "messaging.agent", URL: "https://messaging.test"}}
+	dir := t.TempDir()
+	m := newMailboxModule(context.Background(), nil, mailboxSettings{StateDir: dir, BatchSeconds: 3600}, func() (opsactor.Config, bool) { return cfg, true })
+	src := &pendingSource{modSource: modSource{addr: "ops-lead.a1@agent-system"}}
+	m.source = func(string, string) mailbox.Source { return src }
+	m.target = busyTarget{}
+	_ = m.Handle(context.Background(), lifecycle.Event{Kind: lifecycle.Started, Session: "s1", Seat: "ops-lead"})
+	waitFor(t, "pending", func() bool {
+		v := m.MailboxState("s1")
+		return v != nil && len(v["pending_ids"].([]string)) == 1
+	})
+	_ = m.Handle(context.Background(), lifecycle.Event{Kind: lifecycle.Closed, Session: "s1", Seat: "ops-lead"})
+	v := m.MailboxState("s1")
+	if v["pump_running"] != false || v["pending_ids"].([]string)[0] != "msg_req" {
+		t.Fatalf("after close: %v", v)
+	}
+	if m.MailboxState("never") != nil {
+		t.Fatal("state for a session without a store")
+	}
+}
+
+type pendingSource struct{ modSource }
+
+func (p *pendingSource) Unread(context.Context) ([]mailbox.Message, error) {
+	return []mailbox.Message{{ID: "msg_req", From: "pm@agent-system", To: "ops-lead.a1@agent-system", Status: "queued", Kind: "request"}}, nil
+}
+
+type busyTarget struct{}
+
+func (busyTarget) State(string) mailbox.TargetState                   { return mailbox.Busy }
+func (busyTarget) Wake(context.Context, string, string, string) error { return nil }

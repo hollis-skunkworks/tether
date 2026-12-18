@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -155,7 +156,15 @@ func (a *Attached) startMailbox(ctx context.Context) {
 	}
 	src := a.o.Source
 	if src == nil {
-		src = func(url, tok string) mailbox.Source { return &mailbox.HTTPSource{URL: url, TokenFile: tok} }
+		principal, seat, handle := a.Principal, a.Seat, a.Handle
+		src = func(url, tok string) mailbox.Source {
+			return &mailbox.HTTPSource{URL: url, TokenFile: tok, Expect: func(addr, got string) error {
+				if got != principal || !strings.HasPrefix(addr, seat+"."+handle+"@") {
+					return fmt.Errorf("endpoint_not_instance: %s (bound to %q) is not %s.%s@<domain> for %s", addr, got, seat, handle, principal)
+				}
+				return nil
+			}}
+		}
 	}
 	a.notify = &notifyTarget{path: filepath.Join(a.o.MailboxDir, a.Session+".pointers.jsonl")}
 	p, err := mailbox.New(mailbox.Config{Session: a.Session, Scope: a.Session, AcceptUnscoped: true, Store: store, Log: a.o.Log},

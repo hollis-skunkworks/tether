@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -144,9 +145,13 @@ func (m *mailboxModule) ensure(seat, id string) {
 	if m.set.AcceptUnscoped != nil {
 		accept = *m.set.AcceptUnscoped
 	}
+	src := m.source(mc.URL, c.MessagingTokenFile(id))
+	if hs, ok := src.(*mailbox.HTTPSource); ok {
+		hs.Expect = instanceCheck(c.Principal(seat, id), seat, m.handle(id))
+	}
 	p, err := mailbox.New(mailbox.Config{Session: id, Scope: id, AcceptUnscoped: accept,
 		Batch: time.Duration(m.set.BatchSeconds) * time.Second, Rewake: time.Duration(m.set.RewakeSeconds) * time.Second,
-		Store: store, Log: m.log.With("seat", seat)}, m.source(mc.URL, c.MessagingTokenFile(id)), m.target)
+		Store: store, Log: m.log.With("seat", seat)}, src, m.target)
 	if err != nil {
 		m.log.Warn("mailbox pump not created", "session", id, "err", err)
 		return
@@ -240,6 +245,49 @@ func (m *mailboxModule) Readiness(id string) map[string]host.Capability {
 		agent = host.Capability{OK: &f, Owner: "tether", Reason: "agent_tool_missing: session_mcp has no " + tool + " server"}
 	}
 	return map[string]host.Capability{"inbox": inbox, "receipt": agent, "reply": agent, "wake": wake}
+}
+
+// instanceCheck accepts whoami only on the instance's own endpoint: bound to its own session principal,
+// and named <seat>.<handle>@… when the launch gave a handle. A shared seat endpoint never passes.
+func instanceCheck(principal, seat, handle string) func(address, gotPrincipal string) error {
+	return func(address, got string) error {
+		if got != principal {
+			return fmt.Errorf("endpoint_not_instance: %s is bound to %q, not this instance's %s", address, got, principal)
+		}
+		if handle != "" && !strings.HasPrefix(address, seat+"."+handle+"@") {
+			return fmt.Errorf("endpoint_not_instance: %s is not %s.%s@<domain>", address, seat, handle)
+		}
+		return nil
+	}
+}
+
+// handle is the session's instance_handle from its launch context ("" when none or no host).
+func (m *mailboxModule) handle(id string) string {
+	if m.h == nil {
+		return ""
+	}
+	st, err := m.h.Status(id)
+	if err != nil {
+		return ""
+	}
+	return st.LaunchContext["instance_handle"]
+}
+
+// MailboxState is the session's pickup state from its store: cursor and pending ids (ids only), also
+// after the pump stopped, so a replacement's binding can account for pending requests on takeover.
+func (m *mailboxModule) MailboxState(id string) map[string]any {
+	path := filepath.Join(m.set.StateDir, id+".json")
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	st, err := mailbox.OpenStore(path)
+	if err != nil {
+		return map[string]any{"error": err.Error()}
+	}
+	m.mu.Lock()
+	_, running := m.pumps[id]
+	m.mu.Unlock()
+	return map[string]any{"cursor": st.Cursor(), "pending_ids": st.PendingIDs(), "pump_running": running}
 }
 
 // MessagingAddress is the session's address as whoami answered it ("" until it has).
