@@ -94,7 +94,7 @@ func TestLaunchOpenValidation(t *testing.T) {
 		"bad launch id": `{"launch_id":"a b"}`,
 		"bad ctx key":   `{"launch_id":"launch-x1","context":{"Bad Key":"v"}}`,
 		"multiline ctx": `{"launch_id":"launch-x2","context":{"k":"a\nb"}}`,
-		"too many ctx":  `{"launch_id":"launch-x3","context":{"a":"1","b":"1","c":"1","d":"1","e":"1","f":"1","g":"1","h":"1","i":"1"}}`,
+		"too many ctx":  `{"launch_id":"launch-x3","context":{"a":"1","b":"1","c":"1","d":"1","e":"1","f":"1","g":"1","h":"1","i":"1","j":"1","k":"1","l":"1","m":"1","n":"1","o":"1","p":"1","q":"1"}}`,
 		"not json":      `nope`,
 	} {
 		if code, _, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", body); code != 400 {

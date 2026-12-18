@@ -437,8 +437,8 @@ func (b *openBody) validate(needLaunchID bool) error {
 	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
 		return errors.New("launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 	}
-	if len(b.Context) > 8 {
-		return errors.New("at most 8 context entries")
+	if len(b.Context) > MaxContextEntries {
+		return fmt.Errorf("at most %d context entries", MaxContextEntries)
 	}
 	for k, v := range b.Context {
 		if !ctxKeyRE.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {

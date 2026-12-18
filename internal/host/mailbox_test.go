@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -175,5 +176,48 @@ func TestReadinessMatrix(t *testing.T) {
 	}
 	if code, _ := e.do("GET", "/sessions/nope/readiness", ""); code != 404 {
 		t.Fatalf("unknown session: %d", code)
+	}
+}
+
+type stubAddressed struct{ stubReadiness }
+
+func (stubAddressed) MessagingAddress(string) string { return "worker.a1@agent-system" }
+
+// The Ops onboarding launch shape plus the runtime contract's keys (ten, eleven with the start's
+// correlation_id) fits; more than MaxContextEntries is refused. Readiness echoes the discussion and the
+// verified Messaging address.
+func TestOnboardingContextFitsAndReadinessCarriesAddress(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	ctx := `"context":{"workstream_id":"workstream:01MA32A9GH4FX9RCRH0NV9T1K1","job":"CW-20261218-0050","parent_correlation_id":"corr-parent",` +
+		`"requesting_task":"CW-20261218-0053","boot_ref":"stg_0123","guide_ref":"stg_4567","discussion":"torque:CW-20261218-0050",` +
+		`"instance_handle":"a1","capabilities":"inbox,wake,read,post"}`
+	code, r := e.do("POST", "/sessions", `{`+workerRuntime+`,"start":false,`+ctx+`}`)
+	if code != 201 && code != 200 {
+		t.Fatalf("onboarding-shaped launch: %d %v", code, r)
+	}
+	id := r["id"].(string)
+	if code, v := e.do("POST", "/sessions/"+id+"/start", `{"context":{"correlation_id":"corr-1"}}`); code != 200 && code != 202 {
+		t.Fatalf("start with correlation: %d %v", code, v)
+	}
+	st, _ := e.h.Status(id)
+	if len(st.LaunchContext) != 10 || st.LaunchContext["correlation_id"] != "corr-1" {
+		t.Fatalf("context %v", st.LaunchContext)
+	}
+	e.h.SetReadinessSource(stubAddressed{stubReadiness{}})
+	_, v := e.do("GET", "/sessions/"+id+"/readiness", "")
+	if v["messaging_address"] != "worker.a1@agent-system" || v["discussion"] != "torque:CW-20261218-0050" || v["instance_handle"] != "a1" {
+		t.Fatalf("readiness %v", v)
+	}
+	var b strings.Builder
+	b.WriteString(`{` + workerRuntime + `,"context":{`)
+	for i := range MaxContextEntries + 1 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`"k` + strconv.Itoa(i) + `":"v"`)
+	}
+	b.WriteString(`}}`)
+	if code, v := e.do("POST", "/sessions", b.String()); code != 400 || !strings.Contains(fmt.Sprint(v["message"]), "at most 16") {
+		t.Fatalf("17 entries: %d %v", code, v)
 	}
 }

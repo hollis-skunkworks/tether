@@ -90,6 +90,9 @@ func TestMailboxModuleLifecycleAndReadiness(t *testing.T) {
 		r := m.Readiness("s1")
 		return *r["inbox"].OK && *r["wake"].OK
 	})
+	if a := m.MessagingAddress("s1"); a != "ops-lead.a1@agent-system" {
+		t.Fatalf("address %q", a)
+	}
 	r := m.Readiness("s1")
 	if !strings.Contains(r["inbox"].Evidence, "ops-lead.a1@agent-system") || r["inbox"].CheckedAt.IsZero() {
 		t.Fatalf("inbox evidence %+v", r["inbox"])
