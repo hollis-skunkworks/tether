@@ -236,3 +236,37 @@ func TestHandler(t *testing.T) {
 		})
 	}
 }
+
+// macOS and BSD refuse to rename a directory the caller cannot write. Hold the store to that rule:
+// a publish must rename an owner-writable entry and seal it (0555) afterwards (CW-20261218-0032).
+func TestPublishRenamesBeforeSealing(t *testing.T) {
+	prev := renameDir
+	t.Cleanup(func() { renameDir = prev })
+	renameDir = func(oldpath, newpath string) error {
+		if fi, err := os.Stat(oldpath); err == nil && fi.IsDir() && fi.Mode().Perm()&0o200 == 0 {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrPermission}
+		}
+		return prev(oldpath, newpath)
+	}
+	st, dir := openStore(t)
+	tb := mkTar(t, tarEntry{name: "a/b.txt", body: "content"})
+	got, err := st.Put(bytes.NewReader(tb), sha(tb))
+	if err != nil {
+		t.Fatalf("Put under macOS rename rules: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, got.Ref))
+	if err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("published entry mode %v (%v), want 0555", fi.Mode().Perm(), err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, got.Ref, stagedFile)); err != nil || fi.Mode().Perm() != 0o444 {
+		t.Fatalf("record mode %v (%v), want 0444", fi.Mode().Perm(), err)
+	}
+	if ents := storeEntries(t, dir); len(ents) != 1 || ents[0] != got.Ref {
+		t.Fatalf("store holds %v (no temp entries may remain)", ents)
+	}
+	if _, tree, err := st.Get(got.Ref); err != nil {
+		t.Fatal(err)
+	} else if td, _ := TreeDigest(tree); td != got.TreeDigest {
+		t.Fatal("published tree does not match its record")
+	}
+}
