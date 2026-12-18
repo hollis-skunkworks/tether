@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Staging publishes on macOS (CW-20261218-0032).** A staged upload is renamed into place while still
+  owner-writable and sealed (0555) right after, under the store lock; macOS and BSD refuse to rename a
+  directory without write permission on it, so `POST /staging` answered 500 there. An entry that cannot
+  be sealed is withdrawn. Integrity (digest and tree digest), concurrency and sealed modes are unchanged.
+
 - **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
   (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
   (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and
