@@ -97,6 +97,9 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 	if rec.Archived {
 		return refuse(ErrConflict)
 	}
+	if rec.CloseRequested != nil {
+		return refuse(ErrClosing)
+	}
 	if rec.MaintenanceHold {
 		return refuse(ErrMaintenance)
 	}

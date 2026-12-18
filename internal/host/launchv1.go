@@ -7,6 +7,7 @@ package host
 //	GET    /staging/{ref}
 //	GET    /sessions/{id}/capabilities
 //	POST   /sessions/{id}/start|wake|stop|restart|reboot|shutdown|terminate|interrupt|checkpoint|recover
+//	POST   /sessions/{id}/close               {when: "idle", expected_incarnation?} -> closed | closing (deferred)
 //	PUT    /sessions/{id}/hold                {hold}
 //	POST   /sessions/{id}/send                {text, client_request_id?, mode?: now|queue|steer}
 //	POST   /sessions/{id}/nudge               {text, client_request_id?}  (queued input with a receipt)
@@ -393,6 +394,22 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"result": "cancel_requested", "run_id": st.ActiveRun, "pending_input": ids, "queue_paused": true,
 			"message": "only the targeted run is cancelled; pending input stays queued and paused. POST /sessions/{id}/start resumes draining"})
 	})
+	ctl("POST /sessions/{id}/close", func(w http.ResponseWriter, r *http.Request, id string, b controlBody) {
+		if b.When != "idle" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {when: \"idle\", expected_incarnation?}; DELETE closes at once"})
+			return
+		}
+		result, err := l.h.CloseWhenIdle(id, principalID(r), b.Expected)
+		if err != nil {
+			l.controlErr(w, Status{}, err)
+			return
+		}
+		status := http.StatusOK
+		if result == "closing" {
+			status = http.StatusAccepted
+		}
+		writeJSON(w, status, map[string]any{"result": result, "session": l.receiptOf(id)})
+	})
 	ctl("POST /sessions/{id}/recover", func(w http.ResponseWriter, r *http.Request, id string, b controlBody) {
 		if st, err := l.h.Recover(id, b.Action); err != nil {
 			l.controlErr(w, st, err)
@@ -473,6 +490,8 @@ type controlBody struct {
 	// Context (start only) adds launch context before the session's first start, for example the
 	// launch's own correlation_id once the launcher has registered it.
 	Context map[string]string `json:"context"`
+	// When (close only) is "idle": close once no run is active and nothing is queued.
+	When string `json:"when"`
 }
 
 func (l *Launcher) receiptOf(id string) Receipt {
@@ -502,6 +521,10 @@ func sendErr(err error) (code string, status int, result string) {
 		return "unsupported", http.StatusConflict, "unsupported"
 	case errors.Is(err, ErrQueueFull):
 		return "queue_full", http.StatusConflict, "refused"
+	case errors.Is(err, ErrClosing):
+		return "session_closing", http.StatusConflict, "refused"
+	case errors.Is(err, ErrQueuedInput):
+		return "queued_input", http.StatusConflict, "refused"
 	case errors.Is(err, ErrPrepared):
 		return "prepared", http.StatusConflict, "refused"
 	case errors.Is(err, ErrRecovery):

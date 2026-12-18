@@ -378,7 +378,7 @@ func Capabilities(transport string, steering bool) map[string]string {
 		"interrupt": "supported: cancels only the targeted run", "hold": "supported", "checkpoint": "supported",
 		"stop": "supported", "resume": "supported", "restart": "supported", "reboot": "supported",
 		"recover": "supported", "takeover": "supported", "shutdown": "supported", "terminate": "supported", "archive": "supported",
-		"turn_reconcile": "supported", "handoff": "supported",
+		"turn_reconcile": "supported", "handoff": "supported", "close": "supported: when idle (deferred until the running turn ends)",
 		"resize": "unsupported: ACP sessions have no terminal", "input_raw": "unsupported: ACP sessions take turns, not bytes",
 	}
 }
@@ -441,6 +441,78 @@ func (h *Host) SetLaunchContext(id string, ctx map[string]string) error {
 		return err
 	}
 	return h.persistDurable()
+}
+
+// CloseRequest records a deferred close: when it was asked and by whom (the launcher principal).
+type CloseRequest struct {
+	At time.Time `json:"at"`
+	By string    `json:"by"`
+}
+
+// ErrClosing: the session is closing (a deferred close is pending); it takes no new input.
+var ErrClosing = errors.New("the session is closing and takes no new input")
+
+// ErrQueuedInput: a deferred close was refused because input is queued; nothing changed.
+var ErrQueuedInput = errors.New("input is queued for the session; close refused so nothing waiting is lost")
+
+// CloseWhenIdle closes a session once it is idle (CW-20261218-0049): archived now when no run is
+// active, otherwise marked closing and archived by the maintenance loop as soon as the running turn
+// ends. Queued input refuses the close (nothing waiting is dropped); while closing, new input is
+// refused. Archiving keeps the workspace and evidence and emits Closed as a DELETE does. It returns
+// "closed" or "closing"; a repeat is idempotent.
+func (h *Host) CloseWhenIdle(id, by string, expected *time.Time) (string, error) {
+	s := h.session(id)
+	if s == nil {
+		return "", chat.ErrNotFound
+	}
+	if err := h.checkIncarnation(s, expected); err != nil {
+		return "", err
+	}
+	s.queueMu.Lock()
+	rec := s.record()
+	if rec.Archived {
+		s.queueMu.Unlock()
+		return "closed", nil
+	}
+	if rec.CloseRequested == nil {
+		if len(rec.Queue) > 0 {
+			s.queueMu.Unlock()
+			return "", ErrQueuedInput
+		}
+		s.update(func(r *Record) { r.CloseRequested = &CloseRequest{At: time.Now().UTC(), By: by} })
+	}
+	s.queueMu.Unlock()
+	if err := h.persistDurable(); err != nil {
+		return "", err
+	}
+	if s.closeIfRequested() {
+		return "closed", nil
+	}
+	return "closing", nil
+}
+
+// closeIfRequested archives a session with a pending deferred close once it is idle: no run in
+// flight, nothing queued. It reports whether the session is archived.
+func (s *session) closeIfRequested() bool {
+	rec := s.record()
+	if rec.Archived {
+		return true
+	}
+	if rec.CloseRequested == nil || len(rec.Queue) > 0 {
+		return false
+	}
+	s.mu.Lock()
+	busy := s.cur != nil
+	s.mu.Unlock()
+	if busy {
+		return false
+	}
+	if err := s.h.ArchiveBy(rec.ID, rec.CloseRequested.By); err != nil {
+		s.h.log.Warn("deferred close not done yet", "session", rec.ID, "err", err)
+		return false
+	}
+	s.h.log.Info("session closed when idle", "session", rec.ID, "requested_at", rec.CloseRequested.At)
+	return true
 }
 
 // ErrPrepared: the session was prepared without starting; it starts only on an explicit start.

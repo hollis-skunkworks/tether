@@ -133,6 +133,10 @@ func (h *Host) Steer(ctx context.Context, id, text, turnID string) (SendResult, 
 		out.Duplicate, out.RunID, out.TurnState = true, prior.RunID, string(prior.State)
 		return out, nil
 	}
+	if s.record().CloseRequested != nil {
+		h.turnMark(id, out.TurnID, ledger.TurnRefused, func(x *ledger.Turn) { x.Error = "refused: the session is closing" })
+		return out, ErrClosing
+	}
 	s.mu.Lock()
 	t := s.cur
 	s.mu.Unlock()

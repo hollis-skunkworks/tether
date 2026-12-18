@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Close when idle (CW-20261218-0049).** `POST /launch/v1/sessions/{id}/close {when: "idle"}` closes a
+  launched session once its running turn ends and nothing is queued (202 closing, then archived by the
+  host; 200 closed when already idle). Queued input refuses it; new input is refused while closing. Lets
+  Ops free a one-shot profile slot on the worker's own session_close, which runs inside its final turn.
+
 - **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
   (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
   (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and
