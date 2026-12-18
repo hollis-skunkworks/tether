@@ -94,7 +94,9 @@ func (l *Launcher) follow(_ context.Context, e lifecycle.Event) error {
 			return err
 		}
 	case lifecycle.Closed:
-		if en.State != ledger.LaunchClosed {
+		// A failed launch keeps its outcome when its session is archived (the failure is what a
+		// retry must see); anything else becomes closed.
+		if en.State != ledger.LaunchClosed && en.State != ledger.LaunchFailed {
 			_, err := l.launches.Transition(en.Namespace, en.LaunchID, ledger.LaunchClosed, "")
 			return err
 		}
@@ -554,8 +556,10 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	if b.FirstTurn != nil {
 		text, err := l.firstTurnText(st, *b.FirstTurn)
 		if err != nil {
-			_ = l.h.ArchiveBy(st.ID, "system")
+			// Failed first, then archive: the archive's Closed event must not turn a failed launch into a
+			// closed one (follow keeps failed), so a retry or replay reports the real outcome.
 			_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, "first_turn: "+err.Error())
+			_ = l.h.ArchiveBy(st.ID, "system")
 			en, _ = l.launches.Get(me, launchID)
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": "first_turn_unavailable", "message": err.Error(), "launch_id": launchID, "session": st.ID, "launch_state": en.State})
 			return
