@@ -97,7 +97,15 @@ func (l *Launcher) receipt(st Status, en ledger.Launch, replayed bool) Receipt {
 			Revision: ws.Revision, Protection: ws.Protection, Resources: ws.ReadOnly}
 	}
 	if ev := st.Recovery; ev != nil {
-		rc.Recovery = &RecoveryView{State: ev.State, ProcessAlive: ev.ProcessAlive, TurnInFlight: ev.ActivePrompt != 0, Error: ev.Error, CheckedAt: ev.CheckedAt, Resolution: ev.Resolution}
+		errText := ev.Error
+		if ev.Shim != nil {
+			errText = strings.ReplaceAll(errText, ev.Shim.Socket, "<shim socket>")
+		}
+		rc.Recovery = &RecoveryView{State: ev.State, ProcessAlive: ev.ProcessAlive, TurnInFlight: ev.ActivePrompt != 0, Error: errText, CheckedAt: ev.CheckedAt, Resolution: ev.Resolution}
+		if ev.ResolvedAt.IsZero() && ev.State == "unreachable" && rc.LauncherView.StartedAt == nil {
+			// Execution is unknown: never report the process dead or the session safely stopped.
+			rc.State, rc.ProcessAlive = "unreachable", ev.ProcessAlive
+		}
 	}
 	switch {
 	case st.PendingHandoff != "":

@@ -204,6 +204,9 @@ func (h *Host) Checkpoint(ctx context.Context, id, handoff string, hold bool) (C
 	if st := s.status(); st.ActiveRun != "" {
 		missing = append(missing, "turn_in_flight: run "+st.ActiveRun+" was running; its tail is not in this checkpoint")
 	}
+	if missing == nil {
+		missing = []string{}
+	}
 	ck.Captured, ck.Missing = captured, missing
 	s.update(func(r *Record) {
 		r.Checkpoints = append(r.Checkpoints, ck)

@@ -14,11 +14,25 @@ import (
 // terminal host.
 type terminalEngine struct{ t *terminalhost.Host }
 
+// asMap is the launch API's view of a terminal record: host-internal process and socket facts
+// (socket path, pids, the shim's own fields) are dropped, as for ACP receipts.
 func asMap(v any) map[string]any {
 	b, _ := json.Marshal(v)
 	out := map[string]any{}
 	_ = json.Unmarshal(b, &out)
+	redactTerminal(out)
 	return out
+}
+
+func redactTerminal(m map[string]any) {
+	for _, k := range []string{"socket", "shim_pid", "pid", "dir", "workspace", "journal"} {
+		delete(m, k)
+	}
+	for _, v := range m {
+		if sub, ok := v.(map[string]any); ok {
+			redactTerminal(sub)
+		}
+	}
 }
 
 func (e terminalEngine) NewTerminalID() string {
