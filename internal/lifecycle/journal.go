@@ -3,11 +3,14 @@ package lifecycle
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // Entry is one journaled event with its sequence number.
 type Entry struct {
 	Seq uint64 `json:"seq"`
+	// RecordedAt is when the journal stored the event (DurableJournal only; zero in memory).
+	RecordedAt time.Time `json:"recorded_at,omitzero"`
 	Event
 }
 

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,6 +31,8 @@ type ShimRef struct {
 	Journal string `json:"journal"`
 	// Offset is how far into the journal the host has read and kept.
 	Offset int64 `json:"offset"`
+	// PID is the shim process (recovery evidence: a failed dial alone never proves it is gone).
+	PID int `json:"pid,omitempty"`
 }
 
 func (h *Host) shimDir() string {
@@ -40,7 +43,7 @@ func (h *Host) shimDir() string {
 }
 
 // spawnShim starts the agent under a shim and connects to it.
-func (s *session) spawnShim(rec Record, seat seats.Seat, cmd, env []string, logf *os.File, logPath string) (*acp.Conn, error) {
+func (s *session) spawnShim(rec Record, workdir string, cmd, env []string, logf *os.File, logPath string) (*acp.Conn, error) {
 	dir := s.h.shimDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -52,7 +55,7 @@ func (s *session) spawnShim(rec Record, seat seats.Seat, cmd, env []string, logf
 	args = append(args, "-socket", sock, "-journal", journal, "-log", logPath, "-log-max-bytes", strconv.FormatInt(s.h.cfg.LogMaxBytes, 10), "-log-backups", strconv.Itoa(s.h.cfg.LogBackups), "--")
 	args = append(args, cmd...)
 	x := exec.Command(args[0], args[1:]...)
-	x.Dir, x.Env, x.Stdout, x.Stderr = seat.Dir, env, logf, logf
+	x.Dir, x.Env, x.Stdout, x.Stderr = workdir, env, logf, logf
 	x.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := x.Start(); err != nil {
 		return nil, fmt.Errorf("start shim: %w", err)
@@ -73,8 +76,15 @@ func (s *session) spawnShim(rec Record, seat seats.Seat, cmd, env []string, logf
 		_ = x.Process.Kill()
 		return nil, fmt.Errorf("the shim did not come up: %v", err)
 	}
+	pid := 0
+	if len(s.h.cfg.ShimLauncher) == 0 {
+		pid = x.Process.Pid
+	} else {
+		pid = shimPIDFor(sock) // a launcher (systemd-run --scope) execs the shim in place, or forks it
+	}
 	s.mu.Lock()
-	s.rec.Shim = &ShimRef{Socket: sock, Journal: journal}
+	s.rec.Shim = &ShimRef{Socket: sock, Journal: journal, PID: pid}
+	s.rec.Recovery = nil
 	s.mu.Unlock()
 	return c, nil
 }
@@ -88,20 +98,22 @@ func (s *session) reattach() {
 	if rec.Shim == nil || rec.Archived {
 		return
 	}
-	seat, _ := s.h.seat(rec.Seat)
+	seat, _ := s.h.seatFor(rec)
 	var c *acp.Conn
 	ready := make(chan struct{})
 	onLine := func(m *acp.Message, raw []byte) { <-ready; s.handle(c)(m, raw) }
 	onOrphan := func(m *acp.Message, raw []byte) { <-ready; s.orphanResponse(c, seat, m, raw) }
 	c, err := acp.Dial(rec.Shim.Socket, rec.Shim.Offset, onLine, onOrphan, nil)
 	if err != nil {
-		s.h.log.Info("agent did not outlive the restart; it resumes on the next turn", "session", rec.ID, "err", err)
-		s.update(func(r *Record) { r.Shim, r.ActivePrompt, r.ActiveRun = nil, 0, "" })
+		s.recordLoss(rec, err)
 		return
 	}
 	var t *turn
 	s.mu.Lock()
 	now := time.Now()
+	if s.rec.Recovery != nil {
+		s.rec.Recovery.ResolvedAt, s.rec.Recovery.Resolution = now.UTC(), "reattached"
+	}
 	s.conn, s.seat, s.agentInfo = c, seat, rec.AgentInfo
 	s.mcpToken, s.mcpTools = rec.MCPToken, s.reattachGrant(rec, seat)
 	s.startedAt, s.lastEvent = now, now
@@ -112,6 +124,7 @@ func (s *session) reattach() {
 	}
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
 		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
+		t.turnID, t.acked = rec.ActiveTurn, true
 		t.prevCost = s.lastCost
 		s.cur = t
 	}
@@ -177,4 +190,71 @@ func (s *session) reattachGrant(rec Record, seat seats.Seat) seatsTools {
 		s.rec.SurfaceDigest = d
 	}
 	return now
+}
+
+// recordLoss keeps the evidence of an agent the host could not reattach to. A failed dial alone
+// leaves execution unknown: when the shim process is (or may be) alive the session is
+// "unreachable" and nothing restarts it until the caller recovers it explicitly. Only a confirmed
+// process loss is "lost"; its turn in flight becomes uncertain (never replayed), and the session
+// can be restored from durable state on request (a start, a turn or recover {action: restore}).
+func (s *session) recordLoss(rec Record, dialErr error) {
+	pid := rec.Shim.PID
+	if pid == 0 {
+		// A shim from before pids were recorded: find it by the socket it was started with.
+		pid = shimPIDFor(rec.Shim.Socket)
+	}
+	alive, checked := processAlive(pid, rec.Shim.Socket)
+	if pid == 0 {
+		// No process names this socket. That is a confirmed loss only where /proc can be read.
+		_, perr := os.Stat("/proc/self/cmdline")
+		alive, checked = false, perr == nil
+	}
+	state := "lost"
+	if alive || !checked {
+		state = "unreachable"
+	}
+	ev := &Recovery{State: state, Shim: rec.Shim, ActivePrompt: rec.ActivePrompt, ActiveRun: rec.ActiveRun, PID: pid,
+		ProcessAlive: alive, Error: dialErr.Error(), CheckedAt: time.Now().UTC()}
+	s.h.log.Warn("could not reattach to the agent", "session", rec.ID, "recovery", state, "pid", pid, "err", dialErr)
+	s.update(func(r *Record) {
+		r.Recovery = ev
+		if state == "lost" {
+			// The process is gone: the live references are cleared, the evidence stays in Recovery.
+			r.Shim, r.ActivePrompt, r.ActiveRun = nil, 0, ""
+		}
+	})
+	if state != "lost" {
+		// Execution is unknown: no exit is reported (a consumer such as the Ops close signal would
+		// close the session on it). The session waits for the caller's recover.
+		return
+	}
+	s.h.turnsUncertain(rec.ID, "the agent process was lost while the host was down")
+	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Exited, lifecycle.ReasonSupervisor, func(e *lifecycle.Event) {
+		e.LastStatus = "recovery lost: the agent process is gone (" + dialErr.Error() + ")"
+	}))
+}
+
+// shimPIDFor finds the shim serving socket among this user's processes (Linux /proc). 0 if none.
+func shimPIDFor(socket string) int {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(b), "\x00")
+		for i, a := range args {
+			if a == "-socket" && i+1 < len(args) && args[i+1] == socket {
+				return pid
+			}
+		}
+	}
+	return 0
 }

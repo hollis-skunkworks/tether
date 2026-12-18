@@ -1,0 +1,10 @@
+Copied, unmodified unless noted, from hollis-labs/shared-services at commit 4dfc0fa
+(merge of PR #293), read-only, on 2026-12-18:
+
+  ingest_item_valid_full.json      <- events/internal/envelope/testdata/ingest/item/valid/full.json
+  ingest_response_valid_mixed.json <- events/internal/envelope/testdata/ingest/response/valid/mixed.json
+  contract_subset.json             <- extracted from events/internal/contract/data/catalog.json and
+                                      producers.json (only the session.state_changed and
+                                      session.compacted kinds and the "tether" producer entry)
+
+Refresh them when the Shared Events contract changes.

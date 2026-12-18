@@ -31,15 +31,20 @@ never fatal to a launch.
 | `session.closed` | the session was archived | `Actor`: principal id, `owner` or `system` |
 | `session.detached` | the host is going down and leaves the agent running under its shim | do **not** close the session or revoke anything |
 | `session.reattached` | after a host restart the agent was still running | same `Incarnation` as before; restart holders, never revoke |
-| `session.checkpoint` | reserved for compaction checkpoints | not emitted yet |
+| `session.checkpoint` | `POST /launch/v1/sessions/{id}/checkpoint` persisted a checkpoint | `Reason` `checkpoint`; Ops treats it as a checkpoint, never a close |
 
 Every event names `Session`, `Seat`, `LaunchID`, `Context` and `Incarnation`. `Event.Key()` is
 `kind|session|incarnation|reason`.
 
 **Delivery:** per subscriber, in order, one at a time; a failed `Handle` is retried (4 tries, 1 s doubling); an event with the
 same key reaches a subscriber at most once per host process; a full queue drops the event with an error log rather than
-stall the host. A host restart does not replay events: a subscriber that needs durability owns it once it has accepted an
-event (Ops does for `session_close_system`). `Handle` must be idempotent.
+stall the host. A host restart does not replay events to subscribers: a subscriber that needs durability owns it once it has
+accepted an event (Ops does for `session_close_system`). `Handle` must be idempotent.
+
+The `journal` subscriber is durable (`internal/lifecycle/durable.go`, `<root>/data/events/`): sequence numbers and the epoch
+survive restarts, a torn last line is truncated on open, and readers detect gaps. The optional Shared Events relay reads it by
+cursor (`docs/engine.md`). `session.exited` with reason `supervisor` is also emitted when a restarted host confirms an
+agent process was lost; an agent that is merely unreachable reports no exit.
 
 ## What the agent gets
 

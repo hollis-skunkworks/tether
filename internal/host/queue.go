@@ -8,6 +8,8 @@ import (
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
+
+	"github.com/hollis-skunkworks/tether/internal/ledger"
 )
 
 const maxQueuedTurns = 100
@@ -28,6 +30,10 @@ type SendResult struct {
 	Queued  bool   `json:"queued"`
 	// Duplicate: client_request_id was already accepted; this is the first answer, replayed.
 	Duplicate bool `json:"duplicate,omitempty"`
+	// TurnID is the turn's id in the host's turn ledger (the client_request_id when one was given).
+	TurnID string `json:"turn_id,omitempty"`
+	// TurnState is the turn's current delivery state, on a duplicate answer.
+	TurnState string `json:"turn_state,omitempty"`
 }
 
 // SendKey remembers an accepted client_request_id so a retried send lands once, across restarts.
@@ -43,33 +49,58 @@ func (s *session) submitOrQueue(ctx context.Context, tn chat.Turn, queue bool) (
 }
 
 // submitOrQueueKeyed is submitOrQueue with an idempotency key: a key already accepted answers
-// with its first result and delivers nothing.
+// with its first result and delivers nothing. Every send is accepted in the turn ledger (under the
+// key, or a generated id) before it is submitted, and its turn id travels in the turn's meta.
 func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bool, key string) (SendResult, error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	rec := s.record()
 	out := SendResult{Session: rec.ID}
-	if key != "" {
+	_, inLedger := s.h.TurnStatus(rec.ID, key)
+	if key != "" && !inLedger { // a key accepted before the turn ledger existed
 		for _, k := range rec.SendKeys {
 			if k.Key == key {
 				first := k.Result
 				first.Duplicate = true
+				first.TurnID = key
+				if t, ok := s.h.TurnStatus(rec.ID, key); ok {
+					first.TurnState = string(t.State)
+				}
 				return first, nil
 			}
 		}
 	}
-	if s.h.closing.Load() {
-		return out, errors.New("the seat host is shutting down")
-	}
-	if rec.Archived {
-		return out, ErrConflict
-	}
-	if rec.MaintenanceHold {
-		return out, ErrMaintenance
-	}
 	if strings.TrimSpace(tn.Text) == "" {
 		return out, errors.New("text is empty")
 	}
+	id := key
+	if id == "" {
+		id = newTurnID()
+	}
+	out.TurnID = id
+	prior, existing, err := s.h.turnAccept(rec.ID, id, tn.Text)
+	if err != nil {
+		return out, err
+	}
+	if existing {
+		out.RunID, out.QueueID, out.Queued, out.Duplicate = prior.RunID, prior.QueueID, prior.QueueID != "" && prior.RunID == "", true
+		out.TurnState = string(prior.State)
+		return out, nil
+	}
+	refuse := func(err error) (SendResult, error) {
+		s.h.turnMark(rec.ID, id, ledger.TurnRefused, func(t *ledger.Turn) { t.Error = "refused: " + err.Error() })
+		return out, err
+	}
+	if s.h.closing.Load() {
+		return refuse(errors.New("the seat host is shutting down"))
+	}
+	if rec.Archived {
+		return refuse(ErrConflict)
+	}
+	if rec.MaintenanceHold {
+		return refuse(ErrMaintenance)
+	}
+	tn.Meta = withTurnID(tn.Meta, id)
 	if len(rec.Queue) == 0 && (!rec.QueuePaused || !queue) {
 		r, err := s.h.svc.Submit(ctx, rec.ConversationID, tn)
 		if errors.Is(err, chat.ErrBusy) && !queue {
@@ -81,14 +112,14 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 			return out, nil
 		}
 		if !errors.Is(err, chat.ErrBusy) {
-			return out, err
+			return refuse(err)
 		}
 	}
 	if !queue {
-		return out, chat.ErrBusy
+		return refuse(chat.ErrBusy)
 	}
 	if len(rec.Queue) >= maxQueuedTurns {
-		return out, ErrLimit
+		return refuse(ErrQueueFull)
 	}
 	item := QueuedTurn{ID: newID("queued"), Text: tn.Text, Meta: tn.Meta, CreatedAt: time.Now().UTC()}
 	s.mu.Lock()
@@ -98,12 +129,16 @@ func (s *session) submitOrQueueKeyed(ctx context.Context, tn chat.Turn, queue bo
 		s.mu.Lock()
 		s.rec.Queue = s.rec.Queue[:len(s.rec.Queue)-1]
 		s.mu.Unlock()
-		return out, err
+		return refuse(err)
 	}
+	s.h.turnMark(rec.ID, id, ledger.TurnQueued, func(t *ledger.Turn) { t.QueueID = item.ID })
 	out.QueueID, out.Queued = item.ID, true
 	s.rememberKey(key, out)
 	return out, nil
 }
+
+// ErrQueueFull refuses a queued send when the session already holds maxQueuedTurns.
+var ErrQueueFull = errors.New("the session's input queue is full")
 
 // submitWhileSlotReleases covers the tail of a turn. The host marks a session idle when the ACP turn
 // ends (turnDone), but the chat service releases the conversation's run slot a moment later, after it

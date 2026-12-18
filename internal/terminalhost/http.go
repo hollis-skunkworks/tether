@@ -49,7 +49,7 @@ func (h *Host) Handler() http.Handler {
 				return
 			}
 		}
-		page, err := h.events(r.PathValue("id"), offset)
+		page, err := h.Events(r.PathValue("id"), offset)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -119,13 +119,20 @@ func (h *Host) Handler() http.Handler {
 	return mux
 }
 
-type eventPage struct {
+// EventPage is one page of terminal journal frames. Pass NextOffset back as
+// the next offset (the replay cursor).
+type EventPage struct {
 	Events     []shim.TerminalFrame `json:"events"`
 	NextOffset int64                `json:"next_offset"`
 }
 
-func (h *Host) events(id string, offset int64) (eventPage, error) {
-	page := eventPage{Events: []shim.TerminalFrame{}, NextOffset: offset}
+// Events reads up to 64 journal frames starting at offset, which must be 0
+// or a previous NextOffset.
+func (h *Host) Events(id string, offset int64) (EventPage, error) {
+	page := EventPage{Events: []shim.TerminalFrame{}, NextOffset: offset}
+	if offset < 0 {
+		return page, errOffset
+	}
 	if _, err := h.load(id); err != nil {
 		return page, err
 	}
@@ -190,8 +197,10 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errNotFound):
 		status, code = http.StatusNotFound, "not_found"
-	case errors.Is(err, errOffset):
+	case errors.Is(err, errOffset), errors.Is(err, ErrInvalid):
 		status, code = http.StatusBadRequest, "invalid_request"
+	case errors.Is(err, ErrAdmission):
+		status, code = http.StatusTooManyRequests, "admission_refused"
 	case errors.Is(err, errMaintenance):
 		status, code = http.StatusConflict, "maintenance_hold"
 	case errors.Is(err, errConflict):

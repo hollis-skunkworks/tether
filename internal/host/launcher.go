@@ -1,9 +1,10 @@
 package host
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -18,7 +19,9 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 	libauth "github.com/hollis-labs/libs/security/auth"
 
+	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
 // The launch API (/launch/v1, scope tether.launch) is the narrow surface Ops uses to start and
@@ -39,77 +42,67 @@ import (
 //     DELETE /launch/v1/sessions/{id}           close; only a session this principal opened
 //     GET    /launch/v1/events?after=N          lifecycle events of this principal's launches
 type Launcher struct {
-	h       *Host
-	journal *lifecycle.Journal
+	h        *Host
+	journal  lifecycle.Reader
+	launches *ledger.Launches
+	term     TerminalHost // optional: seat-less terminal launches
 
-	mu      sync.Mutex
-	path    string
-	byLaunc map[string]ledgerEntry // principal + "\x00" + launch_id
-	bySess  map[string]ledgerEntry
-	locks   map[string]*sync.Mutex // per launch key: serializes concurrent opens of one launch
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex // per launch key: serializes concurrent opens of one launch
 }
 
-type ledgerEntry struct {
-	Principal string    `json:"principal"`
-	LaunchID  string    `json:"launch_id"`
-	Session   string    `json:"session"`
-	Seat      string    `json:"seat"`
-	At        time.Time `json:"at"`
+// TerminalHost is the terminal side of a seat-less launch (internal/terminalhost), wired by the
+// command so this package does not depend on it.
+type TerminalHost interface {
+	LaunchTerminal(ctx context.Context, id, label, adapter, dir string, env []string, launchID string, context map[string]string, ws string) (map[string]any, error)
+	TerminalStatus(ctx context.Context, id string) (map[string]any, error)
+	TerminalControl(ctx context.Context, id, op string, hold bool) (map[string]any, error)
+	TerminalCapabilities() map[string]string
+	NewTerminalID() string
 }
 
-// NewLauncher opens the launch ledger under the host's data root. journal may be nil (the events
-// route then reports none).
-func (h *Host) NewLauncher(journal *lifecycle.Journal) (*Launcher, error) {
-	dir := filepath.Join(h.cfg.Root, "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+// SetTerminal enables runtime.transport "terminal" on POST /launch/v1/sessions.
+func (l *Launcher) SetTerminal(t TerminalHost) { l.term = t }
+
+// NewLauncher opens the write-ahead launch ledger (<journal dir>/launches.jsonl; the earlier
+// after-the-fact ledger lines in the same file are read as started launches). journal may be nil
+// (the events route then reports none).
+func (h *Host) NewLauncher(journal lifecycle.Reader) (*Launcher, error) {
+	launches, err := ledger.OpenLaunches(filepath.Join(h.cfg.JournalDir, "launches.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("launch ledger: %w", err)
 	}
-	l := &Launcher{h: h, journal: journal, path: filepath.Join(dir, "launches.jsonl"), byLaunc: map[string]ledgerEntry{}, bySess: map[string]ledgerEntry{}, locks: map[string]*sync.Mutex{}}
-	if f, err := os.Open(l.path); err == nil {
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
-		for sc.Scan() {
-			var e ledgerEntry
-			if json.Unmarshal(sc.Bytes(), &e) == nil && e.Session != "" {
-				l.byLaunc[e.Principal+"\x00"+e.LaunchID] = e
-				l.bySess[e.Session] = e
-			}
-		}
-		f.Close()
+	if journal != nil {
+		h.SetJournal(journal)
 	}
+	l := &Launcher{h: h, journal: journal, launches: launches, locks: map[string]*sync.Mutex{}}
+	// The ledger follows the session: started, failed to start, closed.
+	h.cfg.Lifecycle.Subscribe("launch-ledger", lifecycle.SubscriberFunc(l.follow), lifecycle.Started, lifecycle.Closed)
 	return l, nil
 }
 
-func (l *Launcher) record(e ledgerEntry) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+// follow moves a launch's ledger state with its session's lifecycle.
+func (l *Launcher) follow(_ context.Context, e lifecycle.Event) error {
+	en, ok := l.launches.BySession(e.Session)
+	if !ok {
+		return nil
 	}
-	defer f.Close()
-	raw, _ := json.Marshal(e)
-	if _, err := f.Write(append(raw, '\n')); err != nil {
-		return err
+	switch e.Kind {
+	case lifecycle.Started:
+		if en.State == ledger.LaunchReserved || en.State == ledger.LaunchPrepared || en.State == ledger.LaunchFailed {
+			_, err := l.launches.Transition(en.Namespace, en.LaunchID, ledger.LaunchStarted, "")
+			return err
+		}
+	case lifecycle.Closed:
+		if en.State != ledger.LaunchClosed {
+			_, err := l.launches.Transition(en.Namespace, en.LaunchID, ledger.LaunchClosed, "")
+			return err
+		}
 	}
-	l.byLaunc[e.Principal+"\x00"+e.LaunchID] = e
-	l.bySess[e.Session] = e
 	return nil
 }
 
-func (l *Launcher) lookupLaunch(principal, launchID string) (ledgerEntry, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e, ok := l.byLaunc[principal+"\x00"+launchID]
-	return e, ok
-}
-
-func (l *Launcher) owner(session string) (ledgerEntry, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e, ok := l.bySess[session]
-	return e, ok
-}
+func (l *Launcher) owner(session string) (ledger.Launch, bool) { return l.launches.BySession(session) }
 
 func (l *Launcher) launchLock(key string) *sync.Mutex {
 	l.mu.Lock()
@@ -219,10 +212,14 @@ func (l *Launcher) Handler() http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]any{"result": "held", "code": "maintenance_hold", "message": "the session is held for maintenance; the turn was not accepted", "session": result.Session})
 		case errors.Is(err, ErrConflict):
 			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "session_closed", "message": "the session is closed", "session": result.Session})
+		case errors.Is(err, ErrQueueFull):
+			// Same code as before the turn ledger (ErrLimit, 409 session_limit) so callers keep working.
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "session_limit", "message": err.Error(), "session": result.Session, "turn_id": result.TurnID})
 		case err != nil:
-			writeErr(w, err)
+			code, status, res := sendErr(err)
+			writeJSON(w, status, map[string]any{"result": res, "code": code, "message": err.Error(), "session": result.Session, "turn_id": result.TurnID})
 		default:
-			out := map[string]any{"result": "delivered", "session": result.Session, "queued": result.Queued, "message_id": result.RunID}
+			out := map[string]any{"result": "delivered", "session": result.Session, "queued": result.Queued, "message_id": result.RunID, "turn_id": result.TurnID}
 			if result.Queued {
 				out["result"], out["message_id"] = "queued", result.QueueID
 			}
@@ -241,7 +238,7 @@ func (l *Launcher) Handler() http.Handler {
 		}
 		id, me := r.PathValue("id"), principalID(r)
 		e, ok := l.owner(id)
-		if !ok || e.Principal != me {
+		if !ok || e.Namespace != me {
 			writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": "a launcher closes only sessions it opened"})
 			return
 		}
@@ -252,6 +249,7 @@ func (l *Launcher) Handler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, false) })
+	l.engineRoutes(mux)
 	return mux
 }
 
@@ -328,13 +326,24 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
 }
 
+// sessionGet is inspection: the full receipt (launcher view plus engine facts), never a wake.
 func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request) {
-	st, err := l.h.Status(r.PathValue("id"))
+	id := r.PathValue("id")
+	st, err := l.h.Status(id)
 	if err != nil {
+		if l.term != nil {
+			if ts, terr := l.term.TerminalStatus(r.Context(), id); terr == nil {
+				en, _ := l.owner(id)
+				writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State,
+					"terminal": ts, "controls": l.term.TerminalCapabilities(), "observed_at": time.Now().UTC()})
+				return
+			}
+		}
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, viewOf(st))
+	en, _ := l.owner(id)
+	writeJSON(w, 200, l.receipt(st, en, false))
 }
 
 // eventsList serves lifecycle events: of this principal's launches, or of every launch (all) for a
@@ -352,7 +361,7 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 			return true
 		}
 		o, ok := l.owner(e.Session)
-		return ok && o.Principal == me
+		return ok && o.Namespace == me
 	})
 	if evs == nil {
 		evs = []lifecycle.Entry{}
@@ -364,61 +373,253 @@ type openBody struct {
 	LaunchID string            `json:"launch_id"`
 	Context  map[string]string `json:"context"`
 	Wait     *int              `json:"wait_seconds"` // how long to wait for the first start (default 25, 0: do not wait)
+	// Engine options, also on the seat route: start false prepares without starting; workspace
+	// selects a private workspace; predecessor and handoff make a successor launch.
+	Start       *bool          `json:"start"`
+	Workspace   *workspaceBody `json:"workspace"`
+	Predecessor *Predecessor   `json:"predecessor"`
+	Handoff     string         `json:"handoff"`
+	Runtime     *RuntimeSpec   `json:"runtime"` // POST /sessions only
+	Seat        string         `json:"seat"`    // POST /sessions only: launch a configured seat
+	// FirstTurn is delivered once the session starts, persisted in the turn ledger first (its id is
+	// client_request_id, default the launch_id). File is read from the planted work tree, so a
+	// private assignment reaches the agent verbatim without passing through the caller's prompt.
+	FirstTurn *firstTurnBody `json:"first_turn"`
 }
 
-func (l *Launcher) open(w http.ResponseWriter, r *http.Request) {
-	var b openBody
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&b); err != nil || !launchIDRE.MatchString(b.LaunchID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {launch_id, context?, wait_seconds?}; launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -"})
-		return
+type firstTurnBody struct {
+	Text            string `json:"text,omitempty"`
+	File            string `json:"file,omitempty"`
+	ClientRequestID string `json:"client_request_id,omitempty"`
+}
+
+type workspaceBody struct {
+	Mode            string               `json:"mode"`
+	Source          string               `json:"source,omitempty"`
+	Staging         string               `json:"staging,omitempty"`
+	Resources       []workspace.Resource `json:"resources,omitempty"`
+	Exclude         []string             `json:"exclude,omitempty"`
+	RequireEnforced bool                 `json:"require_enforced,omitempty"`
+}
+
+func (w *workspaceBody) request() (*workspace.Request, error) {
+	if w == nil {
+		return nil, nil
+	}
+	req := &workspace.Request{Source: w.Source, Staging: w.Staging, Resources: w.Resources, Exclude: w.Exclude, RequireEnforced: w.RequireEnforced}
+	switch w.Mode {
+	case "new", "":
+		req.Mode = workspace.ModeNew
+	case "prepared":
+		req.Mode = workspace.ModePrepared
+	case "staged":
+		req.Mode = workspace.ModeStaged
+	default:
+		return nil, fmt.Errorf("%w: workspace.mode is new, prepared or staged", ErrInvalid)
+	}
+	return req, nil
+}
+
+func (b *openBody) validate(needLaunchID bool) error {
+	if ft := b.FirstTurn; ft != nil {
+		if (ft.Text == "") == (ft.File == "") {
+			return errors.New("first_turn needs exactly one of text or file")
+		}
+		if ft.File != "" && (filepath.IsAbs(ft.File) || !filepath.IsLocal(ft.File)) {
+			return errors.New("first_turn.file is a path relative to the workspace work dir")
+		}
+		if ft.ClientRequestID != "" && !launchIDRE.MatchString(ft.ClientRequestID) {
+			return errors.New("first_turn.client_request_id: 3 to 127 characters of A-Z a-z 0-9 . _ : -")
+		}
+		if b.Start != nil && !*b.Start {
+			return errors.New("first_turn needs start (a prepared session takes its first turn after POST /sessions/{id}/start)")
+		}
+	}
+	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
+		return errors.New("launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 	}
 	if len(b.Context) > 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "at most 8 context entries"})
-		return
+		return errors.New("at most 8 context entries")
 	}
 	for k, v := range b.Context {
 		if !ctxKeyRE.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "context keys are [a-z][a-z0-9_]*, values one line of at most 200 characters"})
+			return errors.New("context keys are [a-z][a-z0-9_]*, values one line of at most 200 characters")
+		}
+	}
+	return nil
+}
+
+// open is the seat route: POST /launch/v1/seats/{seat}/sessions. Every launch is a new instance.
+func (l *Launcher) open(w http.ResponseWriter, r *http.Request) {
+	var b openBody
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&b); err != nil || b.Runtime != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {launch_id, context?, wait_seconds?, start?, workspace?, predecessor?, handoff?}"})
+		return
+	}
+	if err := b.validate(true); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
+		return
+	}
+	b.Seat = r.PathValue("seat")
+	l.launch(w, r, b)
+}
+
+// create is the seat-less route: POST /launch/v1/sessions with a runtime (or a configured seat).
+// Without a launch_id every call starts a fresh instance.
+func (l *Launcher) create(w http.ResponseWriter, r *http.Request) {
+	var b openBody
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&b); err != nil || (b.Runtime == nil) == (b.Seat == "") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request",
+			"message": "body: {launch_id?, runtime: {adapter, transport?, model?, effort?, permission_mode?, label?, env?, env_files?, mcp_config?} | seat, workspace?: {mode: new|prepared|staged, source?, staging?, resources?, exclude?, require_enforced?}, context?, start?, wait_seconds?, predecessor?, handoff?}"})
+		return
+	}
+	if err := b.validate(false); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
+		return
+	}
+	l.launch(w, r, b)
+}
+
+// launch runs one launch request through the write-ahead ledger: the request fingerprint and the
+// session id are persisted before anything is created; a retry with the same launch_id returns
+// that session and its current outcome (including a failure or closure); changed input under the
+// same launch_id is a conflict.
+func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
+	me := principalID(r)
+	wsReq, err := b.Workspace.request()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
+		return
+	}
+	terminal := b.Runtime != nil && b.Runtime.Transport == "terminal"
+	label := b.Seat
+	if b.Runtime != nil {
+		if label = b.Runtime.Label; label == "" {
+			label = b.Runtime.Adapter
+		}
+		if !labelRE.MatchString(label) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "runtime.label (or adapter) must match [a-z0-9][a-z0-9-]{0,62}"})
 			return
 		}
 	}
-	me, seatID := principalID(r), r.PathValue("seat")
-	key := me + "\x00" + b.LaunchID
-	lock := l.launchLock(key)
-	lock.Lock()
-	defer lock.Unlock()
-	if e, ok := l.lookupLaunch(me, b.LaunchID); ok {
-		st, err := l.h.Status(e.Session)
-		switch {
-		case err != nil || st.Archived:
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "launch_closed", "message": "this launch_id opened a session that is closed; use a new launch_id"})
-		case e.Seat != seatID:
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "launch_conflict", "message": "this launch_id opened a session of another seat"})
-		default:
-			v := viewOf(st)
-			v.Replayed = true
-			writeJSON(w, 200, v)
-		}
-		return
-	}
-	st, err := l.h.OpenSessionWith(r.Context(), seatID, LaunchOpts{LaunchID: b.LaunchID, Context: b.Context})
+	fp, err := requestFingerprint(b)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if st.Seat != seatID || st.LaunchID != b.LaunchID {
-		// A continuity seat hands back its one existing session: it is not this launch's.
-		writeJSON(w, http.StatusConflict, map[string]any{"code": "continuity_seat", "message": "the seat keeps one session; a launch cannot own it"})
+	launchID := b.LaunchID
+	if launchID == "" {
+		launchID = "auto-" + newTurnID()[5:] // no retry key: a fresh instance, still recorded before spawning
+	}
+	lock := l.launchLock(me + "\x00" + launchID)
+	lock.Lock()
+	defer lock.Unlock()
+	newSession := func() string { return newID(label) }
+	if terminal {
+		if l.term == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "unsupported", "message": "terminal sessions need agents_outlive_host (the terminal shim)"})
+			return
+		}
+		newSession = l.term.NewTerminalID
+	}
+	en, existing, err := l.launches.Reserve(me, launchID, fp, label, newSession)
+	switch {
+	case errors.Is(err, ledger.ErrConflict):
+		writeJSON(w, http.StatusConflict, map[string]any{"code": "launch_conflict", "message": "this launch_id was used with different input; use a new launch_id", "session": en.Session})
+		return
+	case err != nil:
+		writeErr(w, err)
 		return
 	}
-	if err := l.record(ledgerEntry{Principal: me, LaunchID: b.LaunchID, Session: st.ID, Seat: seatID, At: time.Now().UTC()}); err != nil {
-		_ = l.h.ArchiveBy(st.ID, "system")
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": "ledger", "message": "could not record the launch; the session was closed"})
+	if existing && (en.State != ledger.LaunchReserved || l.exists(en.Session, terminal)) {
+		l.replay(w, r, en, terminal)
 		return
 	}
+	// Reserved and not yet created (first call, or a crash between reservation and creation): create
+	// it now under the reserved id.
+	start := b.Start == nil || *b.Start
+	if terminal {
+		l.launchTerminal(w, r, b, en, label, wsReq)
+		return
+	}
+	// With a first turn the session is created held, the turn's text is resolved (a file from the
+	// planted work tree), and only then is the agent started: incomplete input fails before any process.
+	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Context: b.Context, Instance: true, SessionID: en.Session,
+		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
+	if err != nil {
+		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
+		en, _ = l.launches.Get(me, launchID)
+		code, status := launchErrCode(err)
+		writeJSON(w, status, map[string]any{"code": code, "message": err.Error(), "launch_id": launchID, "session": en.Session, "launch_state": en.State})
+		return
+	}
+	en, _ = l.launches.Transition(me, launchID, ledger.LaunchPrepared, "")
+	if b.FirstTurn != nil {
+		text, err := l.firstTurnText(st, *b.FirstTurn)
+		if err != nil {
+			_ = l.h.ArchiveBy(st.ID, "system")
+			_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, "first_turn: "+err.Error())
+			en, _ = l.launches.Get(me, launchID)
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": "first_turn_unavailable", "message": err.Error(), "launch_id": launchID, "session": st.ID, "launch_state": en.State})
+			return
+		}
+		if s := l.h.session(st.ID); s != nil {
+			s.update(func(r *Record) { r.HoldStart = false })
+		}
+		if err := l.deliverFirstTurn(r.Context(), st, launchID, *b.FirstTurn, text); err != nil {
+			l.h.log.Warn("first turn not delivered", "session", st.ID, "err", err)
+		}
+	}
+	if start {
+		st = l.waitStart(st, b.Wait)
+	}
+	en, _ = l.launches.Get(me, launchID)
+	writeJSON(w, 200, l.receipt(st, en, false))
+}
+
+// requestFingerprint identifies a launch request's input: a retry under the same launch_id must
+// match it. wait_seconds is not input (it only shapes the response).
+func requestFingerprint(b openBody) (string, error) {
+	return ledger.Fingerprint(map[string]any{"seat": b.Seat, "runtime": b.Runtime, "workspace": b.Workspace, "context": b.Context,
+		"start": b.Start == nil || *b.Start, "predecessor": b.Predecessor, "handoff": b.Handoff, "first_turn": b.FirstTurn})
+}
+
+// exists reports whether the host has the session (for a reserved ledger entry after a crash).
+func (l *Launcher) exists(id string, terminal bool) bool {
+	if terminal {
+		_, err := l.term.TerminalStatus(context.Background(), id)
+		return err == nil
+	}
+	return l.h.session(id) != nil
+}
+
+// replay answers a retried launch with the session it created and its current outcome.
+func (l *Launcher) replay(w http.ResponseWriter, r *http.Request, en ledger.Launch, terminal bool) {
+	if terminal {
+		st, err := l.term.TerminalStatus(r.Context(), en.Session)
+		out := map[string]any{"id": en.Session, "launch_id": en.LaunchID, "launch_state": en.State, "replayed": true, "transport": "terminal"}
+		if en.Error != "" {
+			out["launch_error"] = en.Error
+		}
+		if err == nil {
+			out["terminal"] = st
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	st, err := l.h.Status(en.Session)
+	if err != nil {
+		// Recorded but never created, or purged: the outcome is the ledger's.
+		writeJSON(w, 200, map[string]any{"id": en.Session, "launch_id": en.LaunchID, "launch_state": en.State, "launch_error": en.Error, "replayed": true, "closed": en.State == ledger.LaunchClosed})
+		return
+	}
+	writeJSON(w, 200, l.receipt(st, en, true))
+}
+
+func (l *Launcher) waitStart(st Status, waitSeconds *int) Status {
 	wait := 25 * time.Second
-	if b.Wait != nil && *b.Wait >= 0 && *b.Wait <= 60 {
-		wait = time.Duration(*b.Wait) * time.Second
+	if waitSeconds != nil && *waitSeconds >= 0 && *waitSeconds <= 60 {
+		wait = time.Duration(*waitSeconds) * time.Second
 	}
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
@@ -435,7 +636,31 @@ func (l *Launcher) open(w http.ResponseWriter, r *http.Request) {
 	if cur, err := l.h.Status(st.ID); err == nil {
 		st = cur
 	}
-	writeJSON(w, 200, viewOf(st))
+	if st.StartedAt == nil && st.LastError != "" {
+		if en, ok := l.launches.BySession(st.ID); ok && en.State != ledger.LaunchStarted {
+			_, _ = l.launches.Transition(en.Namespace, en.LaunchID, ledger.LaunchFailed, st.LastError)
+		}
+	}
+	return st
+}
+
+func launchErrCode(err error) (string, int) {
+	var adm *ErrAdmission
+	switch {
+	case errors.As(err, &adm):
+		return "admission_refused", http.StatusTooManyRequests
+	case errors.Is(err, ErrInvalid):
+		return "invalid_request", http.StatusBadRequest
+	case errors.Is(err, ErrWorkspace) && errors.Is(err, workspace.ErrProtectionUnsupported):
+		return "protection_unsupported", http.StatusUnprocessableEntity
+	case errors.Is(err, ErrWorkspace):
+		return "workspace_failed", http.StatusUnprocessableEntity
+	case errors.Is(err, chat.ErrNotFound):
+		return "not_found", http.StatusNotFound
+	case errors.Is(err, ErrConflict):
+		return "conflict", http.StatusConflict
+	}
+	return "launch_failed", http.StatusInternalServerError
 }
 
 // seatSessions lists a seat's open (not archived) sessions.
@@ -449,4 +674,45 @@ func (h *Host) seatSessions(seat string) []string {
 		}
 	}
 	return ids
+}
+
+// deliverFirstTurn hands a launch's first turn to its session: accepted in the turn ledger (under
+// client_request_id, default the launch id) before submission, queued behind the start. A file is
+// read from the session's own work tree, never from a caller path.
+func (l *Launcher) deliverFirstTurn(ctx context.Context, st Status, launchID string, ft firstTurnBody, text string) error {
+	id := ft.ClientRequestID
+	if id == "" {
+		id = launchID
+	}
+	if s := l.h.session(st.ID); s != nil {
+		s.update(func(r *Record) { r.FirstTurn = id })
+	}
+	_, err := l.h.SendToSeatOpts(ctx, st.Seat, SendOpts{Text: text, Session: st.ID, Queue: true, RequestID: id})
+	return err
+}
+
+// firstTurnText resolves a launch's first turn: its text, or a file read from the session's own
+// work tree (never a caller path), at most 1 MiB and not empty.
+func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
+	if ft.File == "" {
+		return ft.Text, nil
+	}
+	if st.Workspace == nil {
+		return "", fmt.Errorf("%w: first_turn.file needs a private workspace", ErrInvalid)
+	}
+	root, err := os.OpenRoot(st.Workspace.Work)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	f, err := root.Open(ft.File)
+	if err != nil {
+		return "", fmt.Errorf("first_turn.file %s: %w", ft.File, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+	if err != nil || len(b) > 1<<20 || strings.TrimSpace(string(b)) == "" {
+		return "", fmt.Errorf("first_turn.file %s is unreadable, empty or larger than 1 MiB", ft.File)
+	}
+	return string(b), nil
 }

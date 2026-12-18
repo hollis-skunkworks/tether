@@ -85,6 +85,12 @@ type turn struct {
 	agentStarted bool
 	agentTask    string
 	agentIdle    *time.Timer
+
+	// turnID is the turn's id in the host's turn ledger; acked is set by the agent's first update.
+	turnID string
+	acked  bool
+	// lost: the agent exited while the turn was in flight; whether it ran is unknown.
+	lost bool
 }
 
 func newTurn(s *session, conn *acp.Conn, sid, runID, provider, model string) *turn {

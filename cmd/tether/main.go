@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -30,10 +29,12 @@ import (
 	"github.com/hollis-labs/substrate/modules/identity"
 	"github.com/spf13/cobra"
 
+	"github.com/hollis-skunkworks/tether/internal/eventsrelay"
 	"github.com/hollis-skunkworks/tether/internal/host"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/shim"
 	"github.com/hollis-skunkworks/tether/internal/terminalhost"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
 func main() {
@@ -85,7 +86,35 @@ type settings struct {
 	Approvals  string           `json:"approvals"`
 	AskSeats   []string         `json:"ask_seats"`
 	Floor      host.FloorConfig `json:"floor"`
+
+	// Session engine (docs/engine.md).
+	Admission            host.Admission                  `json:"admission"`
+	SeatWorkspaces       string                          `json:"seat_workspaces"`
+	SeatWorkspaceExclude []string                        `json:"seat_workspace_exclude"`
+	RuntimeSeeds         map[string][]workspace.SeedFile `json:"runtime_seeds"`
+	WorkspaceRoot        string                          `json:"workspace_root"`
+	StagingRoot          string                          `json:"staging_root"`
+	Journal              journalSettings                 `json:"journal"`
+	EventsRelay          *relaySettings                  `json:"events_relay"`
 }
+
+type journalSettings struct {
+	MaxEntries int   `json:"max_entries"`
+	MaxBytes   int64 `json:"max_bytes"`
+}
+
+// relaySettings turns on the optional queued publisher of lifecycle facts to Shared Events. An
+// outage never blocks local control: it reads the durable journal by cursor on its own.
+type relaySettings struct {
+	URL             string `json:"url"`
+	TokenFile       string `json:"token_file"`
+	App             string `json:"app"`
+	IntervalSeconds int    `json:"interval_seconds"`
+}
+
+// defaultSeatWorkspaceExclude keeps per-seat runtime homes, local credentials and render state out of
+// a private copy of a seat's boot dir.
+var defaultSeatWorkspaceExclude = []string{".homes", ".nanite", "*.token", ".git"}
 
 func readSettings(app *module.App) (settings, error) {
 	var cfg settings
@@ -118,6 +147,26 @@ func readSettings(app *module.App) (settings, error) {
 	if cfg.MaxConcurrent < 0 {
 		return cfg, errors.New("tether: max_concurrent cannot be negative")
 	}
+	if cfg.MaxConcurrent > 0 {
+		slog.Warn("tether: max_concurrent no longer refuses launches (idle sessions never do); use admission.max_live_processes for an infrastructure limit")
+	}
+	if cfg.Admission.MaxLiveProcesses < 0 || cfg.Admission.MinFreeMemoryMB < 0 {
+		return cfg, errors.New("tether: admission limits cannot be negative")
+	}
+	switch cfg.SeatWorkspaces {
+	case "", host.SeatWorkspacesShared, host.SeatWorkspacesPrivate:
+	default:
+		return cfg, fmt.Errorf("tether: seat_workspaces must be %q or %q", host.SeatWorkspacesShared, host.SeatWorkspacesPrivate)
+	}
+	if cfg.SeatWorkspaceExclude == nil {
+		cfg.SeatWorkspaceExclude = defaultSeatWorkspaceExclude
+	}
+	if r := cfg.EventsRelay; r != nil {
+		u, err := url.Parse(r.URL)
+		if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || r.TokenFile == "" {
+			return cfg, errors.New("tether: events_relay needs an absolute HTTP(S) url without credentials and a token_file")
+		}
+	}
 	for name, command := range cfg.Adapters {
 		if strings.TrimSpace(name) == "" || len(command) == 0 || strings.TrimSpace(command[0]) == "" {
 			return cfg, fmt.Errorf("tether adapters: %q needs a command", name)
@@ -138,6 +187,8 @@ func serve(ctx context.Context, app *module.App) error {
 		SurfaceMCP: cfg.ProxyURL, SurfaceName: cfg.ProxyName, SelfURL: cfg.PublicURL,
 		MaxConcurrent: cfg.MaxConcurrent, ShimDir: cfg.ShimDir,
 		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
+		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
+		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()
@@ -156,8 +207,27 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	defer bus.Close(10 * time.Second)
-	journal := lifecycle.NewJournal(2000, strconv.FormatInt(time.Now().UnixNano(), 36))
+	// The lifecycle journal is durable: sequence numbers and the epoch survive a restart, so a
+	// consumer's cursor stays valid and a gap is reported, never silently skipped.
+	journal, err := lifecycle.OpenDurable(filepath.Join(cfg.Root, "data", "events"), lifecycle.DurableOptions{MaxEntries: cfg.Journal.MaxEntries, MaxBytes: cfg.Journal.MaxBytes})
+	if err != nil {
+		return fmt.Errorf("lifecycle journal: %w", err)
+	}
+	defer func() { _ = journal.Close() }()
 	bus.Subscribe("journal", journal)
+	if r := cfg.EventsRelay; r != nil {
+		host, _ := os.Hostname()
+		relayCtx, stopRelay := context.WithCancel(ctx)
+		defer stopRelay()
+		interval := time.Duration(r.IntervalSeconds) * time.Second
+		go func() {
+			err := eventsrelay.Run(relayCtx, journal, eventsrelay.Config{URL: r.URL, TokenFile: r.TokenFile, App: r.App, Host: host,
+				StateFile: filepath.Join(cfg.Root, "data", "events-relay.json"), Interval: interval}, slog.Default())
+			if err != nil && relayCtx.Err() == nil {
+				slog.Error("events relay stopped", "err", err)
+			}
+		}()
+	}
 	hcfg.Lifecycle = bus
 	db, err := database.Named(app, "chat").Get()
 	if err != nil {
@@ -242,12 +312,13 @@ func serve(ctx context.Context, app *module.App) error {
 		}
 		terminal, err := terminalhost.New(terminalhost.Config{
 			BootRoot: cfg.BootRoot, Root: filepath.Join(root, "term"), Adapters: cfg.Adapters,
-			Shim:          append(append([]string{}, hcfg.ShimLauncher...), hcfg.Shim...),
-			MaxConcurrent: cfg.MaxConcurrent, MaintenanceHeld: h.MaintenanceHeld,
+			Shim:    append(append([]string{}, hcfg.ShimLauncher...), hcfg.Shim...),
+			MaxLive: cfg.Admission.MaxLiveProcesses, MaintenanceHeld: h.MaintenanceHeld,
 		})
 		if err != nil {
 			return err
 		}
+		launcher.SetTerminal(terminalEngine{t: terminal})
 		scopes.Route("*", "/terminal/*", "tether.session")
 		mounts = append(mounts, httphost.Mount{Pattern: "/terminal/", Handler: terminal.Handler(), Raw: true})
 	}

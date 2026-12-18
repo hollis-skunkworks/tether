@@ -18,7 +18,7 @@ Plan: https://artifacts.nanite.cloud/a/project/agent-system/2026-12-16-s05-tethe
                   observed_at and complete; no match is an authoritative empty list      [tether]
   C4 status       state, started_at and last_event_at present; no credential, shim path or retry key
   C5 close-own    another principal's close is 403, ?purge is refused, the owner's close is 204
-  C5b relaunch    the closed launch_id cannot be reused (409)                          [tether]
+  C5b relaunch    a retry of the closed launch_id returns that session, closed (no new one) [tether]
   C6 exit signal  the closed session's exited and closed events arrive, exited names the
                   incarnation that started, reason stop                                 [tether]
 
@@ -200,7 +200,8 @@ def run(args):
         created.remove(sid)
         if v2:
             code, again = c.call("POST", f"/seats/{args.seat}/sessions", body)
-            check("C5b", "a closed launch_id cannot be reused (409 launch_closed)", code == 409 and again.get("code") == "launch_closed", f"HTTP {code} {again}")
+            check("C5b", "a retried closed launch_id returns that session and its closure, never a new one",
+                  code == 200 and again.get("id") == sid and again.get("closed") is True and again.get("replayed") is True, f"HTTP {code} {again}")
 
             # C6
             seen, after, deadline = {}, 0, time.time() + 20

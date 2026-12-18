@@ -281,8 +281,16 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "not_found", http.StatusNotFound
 	case errors.Is(err, ErrConflict):
 		code, status = "conflict", http.StatusConflict
-	case errors.Is(err, ErrLimit):
+	case errors.Is(err, ErrLimit), errors.Is(err, ErrQueueFull):
 		code, status = "session_limit", http.StatusConflict
+	case errors.Is(err, ErrRecovery):
+		code, status = "recovery_required", http.StatusConflict
+	case errors.Is(err, ErrPrepared):
+		code, status = "prepared", http.StatusConflict
+	case errors.Is(err, ErrTurnConflict):
+		code, status = "turn_conflict", http.StatusConflict
+	case errors.Is(err, ErrInvalid):
+		code, status = "invalid_request", http.StatusBadRequest
 	case errors.Is(err, ErrMaintenance):
 		code, status = "maintenance_hold", http.StatusConflict
 	case errors.Is(err, chat.ErrBusy):
