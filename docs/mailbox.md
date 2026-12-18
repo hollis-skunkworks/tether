@@ -20,7 +20,7 @@ For each started session the pump:
   `<seat>.<handle>@…` when the launch gave `instance_handle` (CW-20261218-0053 #32234; a shared seat
   endpoint is never instance readiness). Until then readiness reports `endpoint_unbound` (with
   `endpoint_not_instance` when an endpoint answered that is not this instance's) and the start is
-  retried every 30 s, so a binding made after start is picked up without a restart;
+  retried (from 1 s, backing off to 30 s), so a binding made after start is picked up without a restart;
 - watches `GET /v1/alerts`, resuming from the persisted `Last-Event-ID`; at start it also sweeps
   received mail still `queued` or `held`, which the stream does not replay;
 - classifies each alert with `GET /v1/messages/{id}` (never reading or forwarding the text) and keeps

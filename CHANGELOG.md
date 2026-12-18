@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Mailbox start retries from 1 s.** After a host restart the pump's first whoami can precede the
+  reattached holder's new token; the retry now backs off from 1 s to 30 s instead of waiting 30 s, so
+  pickup resumes within seconds (the mailbox proof's M7 took 30 s in CI).
+
 - **Mailbox proof against the compiled binary** (`scripts/mailbox_proof.py`, in CI): per-instance readiness,
   a misbound endpoint never ready, the agent's environment (token paths, no parent), exact-session wake,
   batching, manual read and echo, host restart with mail sent while down, close with pending ids and
