@@ -92,9 +92,11 @@ need `tether.mcp` at the transport and `tether.session` for session tools.
 | `tether_session_start` | `session_id` |
 | `tether_session_stop` | `session_id` |
 | `tether_session_restart` | `session_id` |
-| `tether_session_send_turn` | `session_id`, `text`, optional `client_request_id` |
+| `tether_session_send_turn` | `session_id`, `text`, optional `mode` (`now` default: refused while the agent is busy, never a steer; `queue`: held for the next turn, wakes an idle agent; `steer`: into the running turn, refused with nothing running or no steering support), optional `client_request_id` (a retry lands once) |
+| `tether_session_wake` | `session_id`: starts a stopped session and delivers input queued meanwhile, or reports `already_running` |
+| `tether_session_interrupt` | `session_id`, optional `run_id`: cancels only the running turn; pending input stays queued and paused (`tether_session_start` resumes) |
 
-Clients should inspect the v2 schemas. Legacy Tether's agent catalog, orchestration,
+These follow the launch API's `send`, `wake` and `interrupt` (one dispatch, `Host.SendMode`). The CLI has no session commands: `tether` serves and administers the host (`serve`, `config`, `health`, `db`, `identity`). Clients should inspect the v2 schemas. Legacy Tether's agent catalog, orchestration,
 policy, seat messaging, federation, organization and standing-grant APIs are
 retired on this branch. The session host forwards ACP approval events and the
 attached caller answers them in chat.

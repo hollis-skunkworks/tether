@@ -97,6 +97,23 @@ func (h *Host) Interrupt(id, runID string, expected *time.Time) (Status, []Queue
 	return s.status(), s.record().Queue, nil
 }
 
+// SendMode delivers text to session id the same way on every surface (launch API, MCP):
+// "now" or "" submits a turn and refuses a busy agent (chat.ErrBusy, never a steer), "queue" holds
+// it for the next turn (and wakes an idle agent), "steer" puts it into the active run.
+func (h *Host) SendMode(ctx context.Context, id, text, requestID, mode string) (SendResult, error) {
+	switch mode {
+	case "steer":
+		return h.Steer(ctx, id, text, requestID)
+	case "", "now", "queue":
+		st, err := h.Status(id)
+		if err != nil {
+			return SendResult{}, err
+		}
+		return h.SendToSeatOpts(ctx, st.Seat, SendOpts{Text: text, Session: id, Queue: mode == "queue", RequestID: requestID})
+	}
+	return SendResult{}, fmt.Errorf("%w: mode is now, queue or steer", ErrInvalid)
+}
+
 // Steer puts text into the active run (ACP steering). It never opens a turn: with no active run
 // or no steering support it reports so, and the caller can send or queue instead.
 func (h *Host) Steer(ctx context.Context, id, text, turnID string) (SendResult, error) {

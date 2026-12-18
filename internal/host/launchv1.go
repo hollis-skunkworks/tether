@@ -417,15 +417,8 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 			var res SendResult
 			var err error
 			switch mode {
-			case "steer":
-				res, err = l.h.Steer(r.Context(), id, text, b.ClientRequestID)
-			case "", "now", "queue":
-				st, serr := l.h.Status(id)
-				if serr != nil {
-					writeErr(w, serr)
-					return
-				}
-				res, err = l.h.SendToSeatOpts(r.Context(), st.Seat, SendOpts{Text: text, Session: id, Queue: mode == "queue", RequestID: b.ClientRequestID})
+			case "", "now", "queue", "steer":
+				res, err = l.h.SendMode(r.Context(), id, text, b.ClientRequestID, mode)
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "mode is now, queue or steer"})
 				return

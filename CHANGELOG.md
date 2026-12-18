@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
+  (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
+  (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and
+  MCP share one send dispatch (`Host.SendMode`).
+
 - **MCP for launched sessions (CW-20261218-0011, pilot 0014 gap 3).** `runtime.mcp_config: "session"`
   gives a seat-less session the host's trusted `session_mcp` set (strict), with `${VAR}` expanded from
   the session's own environment (allow-listed names; anything else fails the start). The ops_actor
