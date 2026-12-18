@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **No telemetry after Shutdown.** A turn writes its run record from its own goroutine after it ends;
+  Shutdown now waits for a write in progress and refuses later ones, so nothing is written under the
+  host root once it returns. Fixes an intermittent CI failure (a test's TempDir cleanup racing a late
+  telemetry write).
+
 - **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
   (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
   (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and

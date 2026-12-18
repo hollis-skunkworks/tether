@@ -42,6 +42,12 @@ type RunRecord struct {
 }
 
 func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, t *turn) {
+	h.telMu.Lock()
+	closed := h.telClosed
+	h.telMu.Unlock()
+	if closed || t == nil {
+		return // after Shutdown nothing is written under Root
+	}
 	t.mu.Lock()
 	end := time.Now()
 	r := RunRecord{
@@ -91,6 +97,9 @@ func (h *Host) writeRun(rec Record, seat seats.Seat, agentInfo json.RawMessage, 
 	}
 	h.telMu.Lock()
 	defer h.telMu.Unlock()
+	if h.telClosed {
+		return
+	}
 	p := filepath.Join(h.cfg.Root, "telemetry", end.UTC().Format("2006-01-02")+".jsonl")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
