@@ -219,11 +219,14 @@ func (s *session) recordLoss(rec Record, dialErr error) {
 			r.Shim, r.ActivePrompt, r.ActiveRun = nil, 0, ""
 		}
 	})
-	if state == "lost" {
-		s.h.turnsUncertain(rec.ID, "the agent process was lost while the host was down")
+	if state != "lost" {
+		// Execution is unknown: no exit is reported (a consumer such as the Ops close signal would
+		// close the session on it). The session waits for the caller's recover.
+		return
 	}
+	s.h.turnsUncertain(rec.ID, "the agent process was lost while the host was down")
 	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Exited, lifecycle.ReasonSupervisor, func(e *lifecycle.Event) {
-		e.LastStatus = "recovery " + state + ": " + dialErr.Error()
+		e.LastStatus = "recovery lost: the agent process is gone (" + dialErr.Error() + ")"
 	}))
 }
 
