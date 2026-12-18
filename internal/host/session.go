@@ -116,6 +116,9 @@ type Record struct {
 	FirstTurn string `json:"first_turn,omitempty"`
 	// ShutdownBy is set by a graceful shutdown or terminate so the exit is attributed.
 	ShutdownBy string `json:"shutdown_by,omitempty"`
+	// CloseRequested is a deferred close (POST /launch/v1/sessions/{id}/close {when: idle}): new input
+	// is refused and the session is archived as soon as no run is active and nothing is queued.
+	CloseRequested *CloseRequest `json:"close_requested,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,

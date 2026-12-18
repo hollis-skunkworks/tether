@@ -141,6 +141,7 @@ must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
 | `POST /restart {expected_incarnation?}` | Replaces the process (native resume where supported) as a new incarnation. |
 | `POST /reboot {checkpoint?, expected_incarnation?}` | Rebuilds the runtime from configuration with a fresh native context. Keeps the workspace, queue and conversation. The checkpoint's handoff is given on the first turn. |
 | `POST /recover {action: reattach\|takeover\|restore}` | See Recovery. |
+| `POST /close {when: "idle", expected_incarnation?}` | Deferred close for one-shot launches (a worker's own close runs inside its final turn). Idle with nothing queued: archived now, `200 closed`. A run active: marked closing, `202 closing`, and archived by the host as soon as that run ends. Queued input refuses it (`409 queued_input`, nothing changes). While closing, sends and steers get `409 session_closing`. Archiving keeps the workspace and evidence and emits Closed, like `DELETE`. Repeats are idempotent; the pending close is persisted, so a restarted host finishes it. |
 | `DELETE` | Archive (close). |
 
 **Binding a launch before it runs (two-phase launch).** A launcher that registers its own record of the

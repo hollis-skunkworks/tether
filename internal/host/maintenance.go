@@ -29,6 +29,9 @@ func (h *Host) maintenanceLoop(stop <-chan struct{}) {
 						defer h.background.Done()
 						defer s.maintenanceBusy.Store(false)
 						s.checkStall(time.Now())
+						if s.closeIfRequested() {
+							return
+						}
 						s.drainQueue(context.Background())
 					}()
 				}

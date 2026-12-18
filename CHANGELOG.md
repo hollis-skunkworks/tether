@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Close when idle (CW-20261218-0049).** `POST /launch/v1/sessions/{id}/close {when: "idle"}` closes a
+  launched session once its running turn ends and nothing is queued (202 closing, then archived by the
+  host; 200 closed when already idle). Queued input refuses it; new input is refused while closing. Lets
+  Ops free a one-shot profile slot on the worker's own session_close, which runs inside its final turn.
+
 - **No telemetry after Shutdown.** A turn writes its run record from its own goroutine after it ends;
   Shutdown now waits for a write in progress and refuses later ones, so nothing is written under the
   host root once it returns. Fixes an intermittent CI failure (a test's TempDir cleanup racing a late
