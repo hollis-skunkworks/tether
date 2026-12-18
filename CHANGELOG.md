@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Reattach records the shim pid.** Sessions whose agents outlived a host from before shim pids were
+  kept had none in their record; on reattach the pid is now looked up from the socket (the lookup
+  recovery already used) and persisted, so records describe themselves.
+
 - **`runtime.mcp_config` must be inside the work dir.** An absolute or escaping path was joined onto the
   workspace work dir (`/etc/x.json` became `<work>/etc/x.json`) and failed only at start; it is now a
   `400` at launch. Use a relative path inside the work tree, or `"session"` for the host's trusted set.

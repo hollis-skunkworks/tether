@@ -119,8 +119,17 @@ func (s *session) reattach() {
 		s.recordLoss(rec, err)
 		return
 	}
+	// A record from a host before shim pids were kept has none: look it up now from the socket (the
+	// same verified lookup recovery uses), so the record names its shim from here on.
+	backfill := 0
+	if rec.Shim.PID == 0 {
+		backfill = shimPIDFor(rec.Shim.Socket)
+	}
 	var t *turn
 	s.mu.Lock()
+	if backfill > 0 && s.rec.Shim != nil && s.rec.Shim.PID == 0 {
+		s.rec.Shim.PID = backfill
+	}
 	now := time.Now()
 	if s.rec.Recovery != nil {
 		s.rec.Recovery.ResolvedAt, s.rec.Recovery.Resolution = now.UTC(), "reattached"
@@ -142,6 +151,9 @@ func (s *session) reattach() {
 	s.mu.Unlock()
 	go func() { <-c.Done(); s.exited(c) }()
 	close(ready)
+	if backfill > 0 {
+		_ = s.h.persist()
+	}
 	s.h.log.Info("reattached to an agent that outlived the restart", "session", rec.ID, "pid", c.PID(), "turn_in_flight", t != nil)
 	s.h.cfg.Lifecycle.Emit(s.event(lifecycle.Reattached, "", nil))
 	if t != nil {
