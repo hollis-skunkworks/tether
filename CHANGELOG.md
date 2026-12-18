@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **No telemetry after Shutdown.** A turn writes its run record from its own goroutine after it ends;
+  Shutdown now waits for a write in progress and refuses later ones, so nothing is written under the
+  host root once it returns. Fixes an intermittent CI failure (a test's TempDir cleanup racing a late
+  telemetry write).
+
 - **Gateway status closed with the session (CW-20261218-0045).** On close, after the ops revoke, the
   gateway holder's `gateway-status.json` is marked `revoked` with `revoked_at` (same credential family,
   already denied by the ops revoke; no second Warden call), or revoked through Warden if its family

@@ -131,6 +131,7 @@ type Host struct {
 	mu         sync.Mutex
 	sessions   map[string]*session
 	telMu      sync.Mutex
+	telClosed  bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
 	persistMu  sync.Mutex
 	background sync.WaitGroup
 
@@ -923,6 +924,11 @@ func (h *Host) Shutdown() {
 	}
 	wg.Wait()
 	h.background.Wait()
+	// A turn writes its run record from its own goroutine after it ends; wait for one in progress and
+	// refuse later ones, so nothing is written under Root once Shutdown returns.
+	h.telMu.Lock()
+	h.telClosed = true
+	h.telMu.Unlock()
 	if h.turns != nil {
 		_ = h.turns.Close()
 	}
