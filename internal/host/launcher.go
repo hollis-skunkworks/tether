@@ -381,7 +381,7 @@ type openBody struct {
 	Handoff     string         `json:"handoff"`
 	Runtime     *RuntimeSpec   `json:"runtime"` // POST /sessions only
 	Seat        string         `json:"seat"`    // POST /sessions only: launch a configured seat
-	// FirstTurn is delivered once the session starts, persisted in the turn ledger first (its id is
+	// FirstTurn is delivered once the session starts (with start:false, after POST start), persisted in the turn ledger first (its id is
 	// client_request_id, default the launch_id). File is read from the planted work tree, so a
 	// private assignment reaches the agent verbatim without passing through the caller's prompt.
 	FirstTurn *firstTurnBody `json:"first_turn"`
@@ -430,9 +430,6 @@ func (b *openBody) validate(needLaunchID bool) error {
 		}
 		if ft.ClientRequestID != "" && !launchIDRE.MatchString(ft.ClientRequestID) {
 			return errors.New("first_turn.client_request_id: 3 to 127 characters of A-Z a-z 0-9 . _ : -")
-		}
-		if b.Start != nil && !*b.Start {
-			return errors.New("first_turn needs start (a prepared session takes its first turn after POST /sessions/{id}/start)")
 		}
 	}
 	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
@@ -564,10 +561,20 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 			return
 		}
 		if s := l.h.session(st.ID); s != nil {
-			s.update(func(r *Record) { r.HoldStart = false })
+			if start {
+				s.update(func(r *Record) { r.HoldStart = false })
+			} else {
+				// Prepared (start:false): the first turn is accepted and queued now and delivered only
+				// after POST /sessions/{id}/start, so a launcher can bind the launch first (for example
+				// register its correlation and pass it as start context).
+				s.pauseQueue(true)
+			}
 		}
 		if err := l.deliverFirstTurn(r.Context(), st, launchID, *b.FirstTurn, text); err != nil {
 			l.h.log.Warn("first turn not delivered", "session", st.ID, "err", err)
+		}
+		if cur, err := l.h.Status(st.ID); err == nil {
+			st = cur // the receipt names the first turn and its state
 		}
 	}
 	if start {
