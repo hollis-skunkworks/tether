@@ -27,6 +27,7 @@ POST /launch/v1/sessions
 | `context` | Up to 8 one-line caller references (`workstream_id`, `correlation_id`, `job`, ...). The agent gets them as `TETHER_<NAME>`. They have no meaning to Tether. |
 | `start` | Default `true`. `false` prepares the session without starting it: the receipt carries the session id, and `POST /sessions/{id}/start` starts it after the caller has supplied credentials or bindings. |
 | `predecessor`, `handoff` | A successor launch, see Changing model, provider or machine. |
+| `first_turn` | `{text \| file, client_request_id?}` is delivered once the session starts. The turn is persisted in the turn ledger under `client_request_id` (default: the `launch_id`) before it is submitted. `file` is read from the session's own work tree, so a private assignment planted in a prepared or staged workspace reaches the agent verbatim and never passes through the caller. A retried launch never delivers it twice. The receipt shows `first_turn {turn_id, state}`. |
 | `wait_seconds` | How long the call waits for the first start (default 25, at most 60). It is not part of the request's identity. |
 
 The seat route `POST /launch/v1/seats/{seat}/sessions` (Ops today) takes the same optional

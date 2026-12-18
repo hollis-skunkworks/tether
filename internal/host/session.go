@@ -112,6 +112,8 @@ type Record struct {
 	Checkpoints []CheckpointRef `json:"checkpoints,omitempty"`
 	// HandoffAckAt is when the agent's first turn carrying PendingHandoff was accepted.
 	HandoffAckAt *time.Time `json:"handoff_ack_at,omitempty"`
+	// FirstTurn is the turn ledger id of the launch's first turn, when the launch supplied one.
+	FirstTurn string `json:"first_turn,omitempty"`
 	// ShutdownBy is set by a graceful shutdown or terminate so the exit is attributed.
 	ShutdownBy string `json:"shutdown_by,omitempty"`
 }

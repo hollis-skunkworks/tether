@@ -53,7 +53,14 @@ type Receipt struct {
 	Recovery       *RecoveryView     `json:"recovery,omitempty"`
 	Predecessor    *Predecessor      `json:"predecessor,omitempty"`
 	Handoff        string            `json:"handoff,omitempty"` // "pending" | "acknowledged"
+	FirstTurn      *TurnRef          `json:"first_turn,omitempty"`
 	Controls       map[string]string `json:"controls"`
+}
+
+// TurnRef is a turn's id and delivery state.
+type TurnRef struct {
+	TurnID string `json:"turn_id"`
+	State  string `json:"state,omitempty"`
 }
 
 // WorkspaceView is the receipt's description of a private workspace (paths are the agent's own).
@@ -112,6 +119,12 @@ func (l *Launcher) receipt(st Status, en ledger.Launch, replayed bool) Receipt {
 		rc.Handoff = "pending"
 	case st.HandoffAckAt != nil:
 		rc.Handoff = "acknowledged"
+	}
+	if st.FirstTurn != "" {
+		rc.FirstTurn = &TurnRef{TurnID: st.FirstTurn}
+		if t, ok := l.h.TurnStatus(st.ID, st.FirstTurn); ok {
+			rc.FirstTurn.State = string(t.State)
+		}
 	}
 	rc.Controls = Capabilities("acp", st.Steering)
 	return rc

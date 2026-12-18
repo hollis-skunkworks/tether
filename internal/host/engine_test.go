@@ -533,3 +533,40 @@ func TestEngineStagedResourcesReachTheWorkspace(t *testing.T) {
 		t.Fatalf("digest mismatch accepted")
 	}
 }
+
+// A first turn read from the prepared workspace reaches the agent verbatim, once, under the
+// launch id; a retried launch does not deliver it again.
+func TestEngineFirstTurnFromPreparedFile(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "docs", "task.md"), []byte("hello from the task"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"launch_id":"launch-ft1",` + workerRuntime + `,"workspace":{"mode":"prepared","source":"` + src + `"},"first_turn":{"file":"docs/task.md"}}`
+	code, rc := e.do("POST", "/sessions", body)
+	if code != 200 {
+		t.Fatalf("launch: %d %v", code, rc)
+	}
+	id := rc["id"].(string)
+	engineWait(t, func() bool { tr, _ := e.h.TurnStatus(id, "launch-ft1"); return tr.State == ledger.TurnCompleted })
+	code, again := e.do("POST", "/sessions", body)
+	ft, _ := again["first_turn"].(map[string]any)
+	if code != 200 || again["replayed"] != true || ft["turn_id"] != "launch-ft1" || ft["state"] != "completed" {
+		t.Fatalf("replay: %d %v", code, again)
+	}
+	if tr, _ := e.h.TurnStatus(id, "launch-ft1"); tr.Attempts != 1 {
+		t.Fatalf("first turn admitted %d times", tr.Attempts)
+	}
+	for name, bad := range map[string]string{
+		"escape": `{"first_turn":{"file":"../x"},` + workerRuntime + `}`,
+		"both":   `{"first_turn":{"file":"a","text":"b"},` + workerRuntime + `}`,
+		"held":   `{"start":false,"first_turn":{"text":"b"},` + workerRuntime + `}`,
+	} {
+		if code, _ := e.do("POST", "/sessions", bad); code != 400 {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+}

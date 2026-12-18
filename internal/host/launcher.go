@@ -377,6 +377,16 @@ type openBody struct {
 	Handoff     string         `json:"handoff"`
 	Runtime     *RuntimeSpec   `json:"runtime"` // POST /sessions only
 	Seat        string         `json:"seat"`    // POST /sessions only: launch a configured seat
+	// FirstTurn is delivered once the session starts, persisted in the turn ledger first (its id is
+	// client_request_id, default the launch_id). File is read from the planted work tree, so a
+	// private assignment reaches the agent verbatim without passing through the caller's prompt.
+	FirstTurn *firstTurnBody `json:"first_turn"`
+}
+
+type firstTurnBody struct {
+	Text            string `json:"text,omitempty"`
+	File            string `json:"file,omitempty"`
+	ClientRequestID string `json:"client_request_id,omitempty"`
 }
 
 type workspaceBody struct {
@@ -407,6 +417,20 @@ func (w *workspaceBody) request() (*workspace.Request, error) {
 }
 
 func (b *openBody) validate(needLaunchID bool) error {
+	if ft := b.FirstTurn; ft != nil {
+		if (ft.Text == "") == (ft.File == "") {
+			return errors.New("first_turn needs exactly one of text or file")
+		}
+		if ft.File != "" && (filepath.IsAbs(ft.File) || !filepath.IsLocal(ft.File)) {
+			return errors.New("first_turn.file is a path relative to the workspace work dir")
+		}
+		if ft.ClientRequestID != "" && !launchIDRE.MatchString(ft.ClientRequestID) {
+			return errors.New("first_turn.client_request_id: 3 to 127 characters of A-Z a-z 0-9 . _ : -")
+		}
+		if b.Start != nil && !*b.Start {
+			return errors.New("first_turn needs start (a prepared session takes its first turn after POST /sessions/{id}/start)")
+		}
+	}
 	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
 		return errors.New("launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 	}
@@ -524,6 +548,11 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 		return
 	}
 	en, _ = l.launches.Transition(me, launchID, ledger.LaunchPrepared, "")
+	if b.FirstTurn != nil {
+		if err := l.deliverFirstTurn(r.Context(), st, launchID, *b.FirstTurn); err != nil {
+			l.h.log.Warn("first turn not delivered", "session", st.ID, "err", err)
+		}
+	}
 	if start {
 		st = l.waitStart(st, b.Wait)
 	}
@@ -535,7 +564,7 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 // match it. wait_seconds is not input (it only shapes the response).
 func requestFingerprint(b openBody) (string, error) {
 	return ledger.Fingerprint(map[string]any{"seat": b.Seat, "runtime": b.Runtime, "workspace": b.Workspace, "context": b.Context,
-		"start": b.Start == nil || *b.Start, "predecessor": b.Predecessor, "handoff": b.Handoff})
+		"start": b.Start == nil || *b.Start, "predecessor": b.Predecessor, "handoff": b.Handoff, "first_turn": b.FirstTurn})
 }
 
 // exists reports whether the host has the session (for a reserved ledger entry after a crash).
@@ -628,4 +657,40 @@ func (h *Host) seatSessions(seat string) []string {
 		}
 	}
 	return ids
+}
+
+// deliverFirstTurn hands a launch's first turn to its session: accepted in the turn ledger (under
+// client_request_id, default the launch id) before submission, queued behind the start. A file is
+// read from the session's own work tree, never from a caller path.
+func (l *Launcher) deliverFirstTurn(ctx context.Context, st Status, launchID string, ft firstTurnBody) error {
+	id := ft.ClientRequestID
+	if id == "" {
+		id = launchID
+	}
+	if s := l.h.session(st.ID); s != nil {
+		s.update(func(r *Record) { r.FirstTurn = id })
+	}
+	text := ft.Text
+	if ft.File != "" {
+		if st.Workspace == nil {
+			return fmt.Errorf("%w: first_turn.file needs a private workspace", ErrInvalid)
+		}
+		root, err := os.OpenRoot(st.Workspace.Work)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		f, err := root.Open(ft.File)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+		if err != nil || len(b) > 1<<20 {
+			return fmt.Errorf("%w: first_turn.file unreadable or larger than 1 MiB", ErrInvalid)
+		}
+		text = string(b)
+	}
+	_, err := l.h.SendToSeatOpts(ctx, st.Seat, SendOpts{Text: text, Session: st.ID, Queue: true, RequestID: id})
+	return err
 }
