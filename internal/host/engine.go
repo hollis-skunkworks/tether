@@ -1,0 +1,316 @@
+package host
+
+// The session engine (design: "Tether v2 as a session engine", 2026-12-18). Tether runs sessions
+// on this machine; the consumer decides what a session means. This file holds what a session is
+// beyond a seat: an optional runtime spec (a seat-less launch), a private workspace, recovery
+// evidence, a predecessor reference for successor launches, and checkpoints. None of it names an
+// actor, account or workstream: those stay caller references (LaunchContext).
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hollis-skunkworks/tether/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
+)
+
+// RuntimeSpec is what a seat-less launch runs: an adapter configured on this host and its options.
+// It is runtime configuration, not identity.
+type RuntimeSpec struct {
+	// Label names the session's kind for display and its id prefix ([a-z0-9][a-z0-9-]{0,62});
+	// default: the adapter name.
+	Label          string `json:"label,omitempty"`
+	Adapter        string `json:"adapter"`
+	Transport      string `json:"transport,omitempty"` // "acp" (default) or "terminal"
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+	RequireMode    bool   `json:"require_mode,omitempty"`
+	// Env is non-secret environment for the agent. EnvFiles maps a name to a host-local file whose
+	// trimmed contents become its value (how a credential reaches an agent without the request
+	// carrying it).
+	Env      map[string]string `json:"env,omitempty"`
+	EnvFiles map[string]string `json:"env_files,omitempty"`
+	// MCPConfig is a .mcp.json path relative to the workspace's work dir (or absolute).
+	MCPConfig string `json:"mcp_config,omitempty"`
+	StrictMCP bool   `json:"strict_mcp,omitempty"`
+}
+
+var labelRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// seatOf synthesizes the seat a spec session runs as. Dir is the private work dir.
+func (sp RuntimeSpec) seatOf(label, dir string) seats.Seat {
+	var st seats.Seat
+	st.Schema, st.Seat, st.Name, st.Shape, st.MaxSessions = "seat-launch/0", label, label, seats.Concurrent, 0
+	st.Runtime, st.Model, st.Effort, st.PermissionMode, st.RequireMode = sp.Adapter, sp.Model, sp.Effort, sp.PermissionMode, sp.RequireMode
+	st.ACP.Adapter, st.ACP.Protocol = sp.Adapter, 1
+	st.Env, st.EnvFiles, st.MCPConfig, st.StrictMCP = sp.Env, sp.EnvFiles, sp.MCPConfig, sp.StrictMCP
+	st.Dir = dir
+	return st
+}
+
+// Recovery is the evidence kept when the host could not reattach to an agent after its own
+// restart. A failed connection alone leaves execution unknown; only a confirmed process loss is
+// "lost". Until the caller acts, nothing is restarted and no evidence is cleared.
+type Recovery struct {
+	State string `json:"state"` // "unreachable" (process alive or unverifiable) | "lost" (process confirmed gone) | "taken_over"
+	// The shim reference and turn in flight as they were when the host lost contact.
+	Shim         *ShimRef  `json:"shim,omitempty"`
+	ActivePrompt int64     `json:"active_prompt,omitempty"`
+	ActiveRun    string    `json:"active_run,omitempty"`
+	PID          int       `json:"pid,omitempty"`
+	ProcessAlive bool      `json:"process_alive"`
+	Error        string    `json:"error,omitempty"`
+	CheckedAt    time.Time `json:"checked_at"`
+	ResolvedAt   time.Time `json:"resolved_at,omitzero"`
+	Resolution   string    `json:"resolution,omitempty"` // "reattached", "restore", "takeover", "dismissed"
+}
+
+// Predecessor references the execution a successor launch continues. It is a reference for the
+// consumer and the agent; the host never feeds NativeRef to a different runtime.
+type Predecessor struct {
+	Session    string `json:"session,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Harness    string `json:"harness,omitempty"` // claude, codex, ...
+	NativeRef  string `json:"native_ref,omitempty"`
+	Transcript string `json:"transcript,omitempty"` // a transcript locator, when the consumer has one
+	Checkpoint string `json:"checkpoint,omitempty"`
+	Position   string `json:"position,omitempty"` // last known journal position or turn
+}
+
+var predecessorFieldRE = regexp.MustCompile(`^[^\x00-\x1f]{0,512}$`)
+
+func (p Predecessor) valid() bool {
+	for _, v := range []string{p.Session, p.Host, p.Harness, p.NativeRef, p.Transcript, p.Checkpoint, p.Position} {
+		if !predecessorFieldRE.MatchString(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckpointRef is one persisted checkpoint of a session. Captured lists what the runtime actually
+// captured, so a consumer never assumes more (for example a native reference an adapter lacks).
+type CheckpointRef struct {
+	ID              string    `json:"id"`
+	At              time.Time `json:"at"`
+	Incarnation     time.Time `json:"incarnation,omitzero"`
+	ConfigRevision  string    `json:"config_revision,omitempty"`
+	JournalSeq      uint64    `json:"journal_seq"`
+	JournalEpoch    string    `json:"journal_epoch,omitempty"`
+	NativeRef       string    `json:"native_ref,omitempty"`
+	Harness         string    `json:"harness,omitempty"`
+	Transcript      string    `json:"transcript,omitempty"`
+	PendingInput    []string  `json:"pending_input,omitempty"` // queued turn ids
+	OpenTurns       []string  `json:"open_turns,omitempty"`
+	Handoff         string    `json:"handoff,omitempty"`
+	Held            bool      `json:"held"`
+	WorkspaceIntact *bool     `json:"workspace_intact,omitempty"`
+	Captured        []string  `json:"captured"`
+	Missing         []string  `json:"missing,omitempty"`
+}
+
+const maxCheckpoints = 32
+
+// seatFor is the seat a session runs as: its spec when it was launched without a seat, else the
+// rendered seat. The boolean is false when neither is available.
+func (h *Host) seatFor(rec Record) (seats.Seat, bool) {
+	if rec.Spec != nil {
+		dir := ""
+		if rec.Workspace != nil {
+			dir = rec.Workspace.Work
+		}
+		return rec.Spec.seatOf(rec.Seat, dir), true
+	}
+	return h.seat(rec.Seat)
+}
+
+// workDir is the effective working directory of a session: its private work dir, else the seat's
+// boot dir (legacy shared mode). The shim, the process and the adapter all use it.
+func workDir(rec Record, seat seats.Seat) string {
+	if rec.Workspace != nil && rec.Workspace.Work != "" {
+		return rec.Workspace.Work
+	}
+	return seat.Dir
+}
+
+// isolatedEnv applies a session's private workspace to env: HOME, TMPDIR, XDG dirs and the
+// adapter's native runtime state dir override whatever the seat or the host set.
+func isolatedEnv(rec Record, adapter string, env []string) []string {
+	if rec.Workspace == nil {
+		return env
+	}
+	env = rec.Workspace.Env(env)
+	rt := workspace.RuntimeEnv(adapter, rec.Workspace.Layout)
+	keys := make([]string, 0, len(rt))
+	for k := range rt {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = withEnv(env, k, rt[k])
+	}
+	return env
+}
+
+// withEnv sets name=value, replacing any existing entry.
+func withEnv(env []string, name, value string) []string {
+	out := env[:0:0]
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, name+"=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, name+"="+value)
+}
+
+// inheritedPrefixes are environment names the host's own process may carry when it was itself
+// started inside a managed session (a Tether host run by an agent). They describe that outer
+// session, never the one being launched, so they are removed from the base environment.
+var inheritedPrefixes = []string{"TETHER_", "OPS_TOKEN_FILE=", "OPS_TOKEN_STATUS_FILE="}
+
+func baseEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+next:
+	for _, kv := range env {
+		for _, p := range inheritedPrefixes {
+			if strings.HasPrefix(kv, p) {
+				continue next
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// configRevision identifies the effective runtime configuration of a session: the spec, or the
+// seat's launch.json and lock as rendered, plus the adapter command.
+func (h *Host) configRevision(rec Record, seat seats.Seat) string {
+	sum := sha256.New()
+	if rec.Spec != nil {
+		b, _ := json.Marshal(rec.Spec)
+		sum.Write(b)
+	} else {
+		b, _ := os.ReadFile(seat.Dir + "/launch.json")
+		sum.Write(b)
+		sum.Write(seat.LockJSON)
+	}
+	b, _ := json.Marshal(h.cfg.Adapters[seat.ACP.Adapter])
+	sum.Write(b)
+	return "sha256:" + hex.EncodeToString(sum.Sum(nil))[:32]
+}
+
+// Admission is an operator-configured infrastructure limit. It is never implied: with zero values
+// nothing is refused. Idle sessions alone never refuse a launch; MaxLiveProcesses counts agent
+// processes that are actually running and MinFreeMemoryMB reads the machine.
+type Admission struct {
+	MaxLiveProcesses int `json:"max_live_processes,omitempty"`
+	MinFreeMemoryMB  int `json:"min_free_memory_mb,omitempty"`
+}
+
+// ErrAdmission is a configured infrastructure refusal (429 admission_refused).
+type ErrAdmission struct{ Reason string }
+
+func (e *ErrAdmission) Error() string { return "admission refused by configured limit: " + e.Reason }
+
+// admit checks the configured infrastructure limits before a new agent process starts. self, when
+// set, is the session being started (not counted against itself).
+func (h *Host) admit(self ...*session) error {
+	a := h.cfg.Admission
+	if a.MaxLiveProcesses > 0 {
+		live := 0
+		h.mu.Lock()
+		for _, s := range h.sessions {
+			if len(self) > 0 && s == self[0] {
+				continue
+			}
+			s.mu.Lock()
+			if s.conn != nil || s.starting {
+				live++
+			}
+			s.mu.Unlock()
+		}
+		h.mu.Unlock()
+		if live >= a.MaxLiveProcesses {
+			return &ErrAdmission{Reason: fmt.Sprintf("max_live_processes %d reached (%d running)", a.MaxLiveProcesses, live)}
+		}
+	}
+	if a.MinFreeMemoryMB > 0 {
+		if free, ok := availableMemoryMB(); ok && free < a.MinFreeMemoryMB {
+			return &ErrAdmission{Reason: fmt.Sprintf("min_free_memory_mb %d not met (%d available)", a.MinFreeMemoryMB, free)}
+		}
+	}
+	return nil
+}
+
+// availableMemoryMB reads MemAvailable from /proc/meminfo (Linux); false elsewhere.
+func availableMemoryMB() (int, bool) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if rest, ok := strings.CutPrefix(line, "MemAvailable:"); ok {
+			var kb int
+			if _, err := fmt.Sscanf(strings.TrimSpace(rest), "%d", &kb); err == nil {
+				return kb / 1024, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// processAlive reports whether pid exists and, when match is not empty, whether its command line
+// contains match (so a recycled pid is never mistaken for the shim). The second result is false
+// when the check could not be made (no /proc): the caller treats that as unknown, not dead.
+func processAlive(pid int, match string) (alive, checked bool) {
+	if pid <= 0 {
+		return false, true
+	}
+	if err := syscall.Kill(pid, 0); err != nil && err != syscall.EPERM {
+		return false, true
+	}
+	if match == "" {
+		return true, true
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		if os.IsNotExist(err) {
+			if _, serr := os.Stat("/proc/self/cmdline"); serr == nil {
+				return false, true // /proc works and the pid is gone
+			}
+		}
+		return true, false
+	}
+	return strings.Contains(strings.ReplaceAll(string(b), "\x00", " "), match), true
+}
+
+// Capabilities per transport: what a consumer may ask of a session here. An operation not listed
+// "supported" is refused with an explicit unsupported code rather than approximated.
+func Capabilities(transport string, steering bool) map[string]string {
+	steer := "supported"
+	if !steering {
+		steer = "unsupported: the agent did not advertise ACP steering; send queues behind the active turn"
+	}
+	return map[string]string{
+		"inspect": "supported", "attach": "supported: /chat/v1 with a session key", "replay": "supported: lifecycle events by cursor; chat events by conversation cursor",
+		"wake": "supported", "nudge": "supported", "send": "supported", "queue": "supported", "steer": steer,
+		"interrupt": "supported: cancels only the targeted run", "hold": "supported", "checkpoint": "supported",
+		"stop": "supported", "resume": "supported", "restart": "supported", "reboot": "supported",
+		"recover": "supported", "takeover": "supported", "shutdown": "supported", "terminate": "supported", "archive": "supported",
+		"turn_reconcile": "supported", "handoff": "supported",
+		"resize": "unsupported: ACP sessions have no terminal", "input_raw": "unsupported: ACP sessions take turns, not bytes",
+	}
+}
+
+// ErrPrepared: the session was prepared without starting; it starts only on an explicit start.
+var ErrPrepared = errors.New("the session is prepared and not started; start it first")

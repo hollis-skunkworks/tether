@@ -199,6 +199,10 @@ func fakeAgent() {
 						chunk(sid, " no steer")
 					}
 					reply(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+				case strings.HasPrefix(text, "die-midturn"): // the agent process dies while the turn runs
+					chunk(sid, "half done")
+					time.Sleep(100 * time.Millisecond)
+					os.Exit(3)
 				case strings.HasPrefix(text, "deaf"):
 					chunk(sid, "working without cancellation support")
 					select {}

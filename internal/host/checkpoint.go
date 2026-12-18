@@ -213,6 +213,8 @@ func (s *session) ackHandoff(text string) {
 		return
 	}
 	s.rec.PendingHandoff = ""
+	now := time.Now().UTC()
+	s.rec.HandoffAckAt = &now
 	s.mu.Unlock()
 	if err := s.h.persistDurable(); err != nil {
 		s.mu.Lock()

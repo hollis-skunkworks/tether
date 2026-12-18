@@ -518,3 +518,24 @@ func Verify(r Result) (Report, error) {
 	rep.Changed = diffManifests(old, cur)
 	return rep, nil
 }
+
+// Remove deletes a session's workspace: the explicit end of its retention (an owner purge). It
+// restores owner write permission on directories it walks (Root is 0500 by design) and never
+// follows a link out of the tree.
+func Remove(base, session string) error {
+	root := LayoutFor(base, session).Root
+	cleanBase := filepath.Clean(base)
+	if rel, err := filepath.Rel(cleanBase, root); err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		return fmt.Errorf("%w: workspace %q is not directly under %q", ErrInvalid, root, cleanBase)
+	}
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
+}

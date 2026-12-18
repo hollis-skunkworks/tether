@@ -150,7 +150,9 @@ func TestLaunchCloseOwnOnly(t *testing.T) {
 	if view["closed"] != true {
 		t.Fatalf("not closed: %v", view)
 	}
-	if code, body, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA); code != 409 || body["code"] != "launch_closed" {
+	// A retry of a closed launch returns that session and its outcome (design: "Matching retries
+	// return that session and its current outcome, including failures and closure"), never a new one.
+	if code, body, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA); code != 200 || body["id"] != id || body["closed"] != true || body["replayed"] != true {
 		t.Fatalf("re-open of a closed launch: %d %v", code, body)
 	}
 }

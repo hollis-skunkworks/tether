@@ -21,8 +21,10 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 
+	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
 // Version is the seat host's version, set at build time.
@@ -79,7 +81,31 @@ type Config struct {
 	StallAfter        time.Duration
 	StallCancelAfter  time.Duration
 	StallRestartAfter time.Duration
+
+	// Session engine. Admission is the operator's infrastructure limit (none by default).
+	Admission Admission
+	// WorkspaceRoot holds private session workspaces (default Root/workspaces); StagingRoot the
+	// immutable staged file sets (default Root/staging).
+	WorkspaceRoot string
+	StagingRoot   string
+	// SeatWorkspaces is how a seat session runs: "shared" (default, legacy: in the seat's boot dir)
+	// or "private" (a private copy of the boot dir, minus SeatWorkspaceExclude, with private HOME and
+	// runtime state). Seat-less launches are always private.
+	SeatWorkspaces       string
+	SeatWorkspaceExclude []string
+	// RuntimeSeeds are host-local files planted in a private session's native runtime dir, per
+	// adapter (for example a Codex auth.json, linked so token refresh stays shared).
+	RuntimeSeeds map[string][]workspace.SeedFile
+	// JournalDir, when set, keeps the lifecycle journal and the launch and turn ledgers durable
+	// there (default Root/data).
+	JournalDir string
 }
+
+// Seat workspace modes.
+const (
+	SeatWorkspacesShared  = "shared"
+	SeatWorkspacesPrivate = "private"
+)
 
 // Host owns the sessions.
 type Host struct {
@@ -105,6 +131,10 @@ type Host struct {
 
 	answersStop chan struct{}
 	answersOnce sync.Once
+
+	turns   *ledger.Turns    // turn delivery states (turns.go); nil: not tracked
+	journal JournalReader    // lifecycle journal position for checkpoints; nil: none
+	staging *workspace.Store // staged file sets for remote launches
 
 	detaching atomic.Bool // shutting down with agents left running under their shims
 	closing   atomic.Bool // Shutdown began: no agent starts any more
@@ -143,7 +173,37 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Host{floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{}}
+	switch cfg.SeatWorkspaces {
+	case "":
+		cfg.SeatWorkspaces = SeatWorkspacesShared
+	case SeatWorkspacesShared, SeatWorkspacesPrivate:
+	default:
+		return nil, fmt.Errorf("seat_workspaces must be %q or %q", SeatWorkspacesShared, SeatWorkspacesPrivate)
+	}
+	if cfg.WorkspaceRoot == "" {
+		cfg.WorkspaceRoot = filepath.Join(cfg.Root, "workspaces")
+	}
+	if cfg.StagingRoot == "" {
+		cfg.StagingRoot = filepath.Join(cfg.Root, "staging")
+	}
+	if cfg.JournalDir == "" {
+		cfg.JournalDir = filepath.Join(cfg.Root, "data")
+	}
+	for _, d := range []string{cfg.WorkspaceRoot, cfg.JournalDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	turns, err := ledger.OpenTurns(filepath.Join(cfg.JournalDir, "turns.jsonl"), 0)
+	if err != nil {
+		return nil, fmt.Errorf("turn ledger: %w", err)
+	}
+	staging, err := workspace.OpenStore(cfg.StagingRoot)
+	if err != nil {
+		return nil, fmt.Errorf("staging store: %w", err)
+	}
+	h := &Host{floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{},
+		turns: turns, staging: staging}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
 	b, err := os.ReadFile(h.storePath())
@@ -160,7 +220,29 @@ func New(cfg Config) (*Host, error) {
 			h.sessions[r.ID] = newSession(h, r)
 		}
 	}
+	h.settleTurnsAfterRestart(len(cfg.Shim) > 0)
 	return h, nil
+}
+
+// settleTurnsAfterRestart records what a host restart did to turns: a turn accepted but never
+// dispatched did not run (refused, so a retry re-admits it); a turn in flight in an agent that was
+// this host's child (no shim) is uncertain, since the agent died with the host. Turns of agents
+// under a shim are decided at reattach (recordLoss) instead.
+func (h *Host) settleTurnsAfterRestart(shims bool) {
+	for id, s := range h.sessions {
+		rec := s.record()
+		for _, t := range h.turns.Open(id) {
+			if t.State == ledger.TurnAccepted {
+				h.turnMark(id, t.TurnID, ledger.TurnRefused, func(x *ledger.Turn) { x.Error = "refused: the host restarted before the turn was dispatched" })
+			}
+		}
+		if !shims || rec.Shim == nil {
+			h.turnsUncertain(id, "the host restarted and the agent was its child process")
+			if rec.ActivePrompt != 0 {
+				s.update(func(r *Record) { r.ActivePrompt, r.ActiveRun, r.ActiveTurn = 0, "", "" })
+			}
+		}
+	}
 }
 
 // SetService wires the chat Service (it needs Agents from the host first).
@@ -254,7 +336,7 @@ func (h *Host) Agents(_ context.Context, name string) (chat.Agent, error) {
 	}
 	rec := s.record()
 	kind := seats.Concurrent
-	if seat, ok := h.seat(rec.Seat); ok {
+	if seat, ok := h.seatFor(rec); ok && rec.Spec == nil {
 		kind = seat.Shape
 	}
 	return chat.Agent{Owner: h.cfg.Owner, Scope: rec.Seat, Kind: kind, Runner: s}, nil
@@ -374,10 +456,12 @@ func (h *Host) Seats() ([]SeatView, error) {
 	return out, nil
 }
 
-// ErrLimit is returned when a seat is at its session limit.
+// ErrLimit is returned when a session's input queue is full or (Restore) a continuity seat already
+// has its session. Idle sessions never refuse a launch: launch.json max_sessions is advisory.
 var ErrLimit = errors.New("seat is at its session limit")
 
-// OpenSession returns the continuity seat's session or creates a new one.
+// OpenSession returns the continuity seat's session or creates a new one (the owner's "Resume";
+// a launch always creates a new instance).
 func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 	return h.OpenSessionWith(ctx, seatID, LaunchOpts{})
 }
@@ -389,61 +473,151 @@ type LaunchOpts struct {
 	// Context is small string facts about the launch (workstream_id, correlation_id). They are
 	// stored on the session record and given to the agent as TETHER_<NAME> environment variables.
 	Context map[string]string
+
+	// Instance: always a new session, even of a continuity seat (every launch is one).
+	Instance bool
+	// SessionID is the id the launch ledger reserved before anything was created ("" : new).
+	SessionID string
+	// Spec launches without a seat (seatID is then ignored; the label names the session).
+	Spec *RuntimeSpec
+	// Workspace selects the session's private workspace. Nil: a spec session gets a new empty one;
+	// a seat session gets a private copy of its boot dir when the host's seat_workspaces is
+	// "private", else runs in the shared boot dir (legacy).
+	Workspace *workspace.Request
+	// Predecessor and Handoff make this a successor launch: the handoff is given on the first turn
+	// and its acknowledgement recorded. The predecessor's native reference is never resumed here.
+	Predecessor *Predecessor
+	Handoff     string
+	// HoldStart prepares the session without starting its agent (prepare/start separation).
+	HoldStart bool
 }
 
-// OpenSessionWith is OpenSession for a launch: the launch id and context are recorded on the
-// session and announced as a lifecycle Opened event.
+// ErrWorkspace wraps a workspace preparation failure (nothing was started).
+var ErrWorkspace = errors.New("workspace")
+
+// OpenSessionWith opens a session: the launch id and context are recorded on the session and
+// announced as a lifecycle Opened event.
 func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts) (Status, error) {
 	h.installMu.RLock()
 	defer h.installMu.RUnlock()
-	seat, ok := h.seat(seatID)
-	if !ok {
-		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
+	var seat seats.Seat
+	if lo.Spec != nil {
+		label := lo.Spec.Label
+		if label == "" {
+			label = lo.Spec.Adapter
+		}
+		if !labelRE.MatchString(label) {
+			return Status{}, fmt.Errorf("%w: label must match [a-z0-9][a-z0-9-]{0,62}", ErrInvalid)
+		}
+		if lo.Spec.Transport != "" && lo.Spec.Transport != "acp" {
+			return Status{}, fmt.Errorf("%w: transport %q is served by the terminal host", ErrInvalid, lo.Spec.Transport)
+		}
+		if cmd := h.cfg.Adapters[lo.Spec.Adapter]; len(cmd) == 0 {
+			return Status{}, fmt.Errorf("%w: adapter %q is not configured on this host", ErrInvalid, lo.Spec.Adapter)
+		}
+		seatID, lo.Instance = label, true
+		seat = lo.Spec.seatOf(label, "")
+	} else {
+		var ok bool
+		if seat, ok = h.seat(seatID); !ok {
+			return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, seatID)
+		}
+		if seat.Err != "" {
+			return Status{}, fmt.Errorf("seat %s: %s", seatID, seat.Err)
+		}
+		if seat.Terminal != nil {
+			return Status{}, fmt.Errorf("%w: seat %s uses the terminal API", ErrConflict, seatID)
+		}
 	}
-	if seat.Err != "" {
-		return Status{}, fmt.Errorf("seat %s: %s", seatID, seat.Err)
+	if lo.Predecessor != nil && !lo.Predecessor.valid() {
+		return Status{}, fmt.Errorf("%w: predecessor fields are one line of at most 512 characters", ErrInvalid)
 	}
-	if seat.Terminal != nil {
-		return Status{}, fmt.Errorf("%w: seat %s uses the terminal API", ErrConflict, seatID)
+	if len(lo.Handoff) > 64<<10 {
+		return Status{}, fmt.Errorf("%w: handoff is larger than 64 KiB", ErrInvalid)
 	}
-	h.mu.Lock()
-	live := 0
-	var existing *session
-	for _, s := range h.sessions {
-		if r := s.record(); r.Seat == seatID && !r.Archived {
-			live++
-			if existing == nil || r.CreatedAt.Before(existing.record().CreatedAt) {
+	if lo.Spec == nil && !lo.Instance && seat.Shape == seats.Continuity {
+		// The owner's open of a continuity seat resumes its preferred continuing session. This is
+		// operator configuration (the seat's shape); it never limits a launch.
+		h.mu.Lock()
+		var existing *session
+		for _, s := range h.sessions {
+			if r := s.record(); r.Seat == seatID && !r.Archived && (existing == nil || r.CreatedAt.Before(existing.record().CreatedAt)) {
 				existing = s
 			}
 		}
-	}
-	if seat.Shape == seats.Continuity && existing != nil {
 		h.mu.Unlock()
-		go func() { _ = existing.ensureRunning() }()
-		return existing.status(), nil
+		if existing != nil {
+			go func() { _ = existing.ensureRunning() }()
+			return existing.status(), nil
+		}
 	}
-	if live >= seat.MaxSessions {
-		h.mu.Unlock()
-		return Status{}, ErrLimit
+	id := lo.SessionID
+	if id == "" {
+		id = newID(seatID)
+	}
+	h.mu.Lock()
+	_, taken := h.sessions[id]
+	h.mu.Unlock()
+	if taken {
+		return Status{}, fmt.Errorf("%w: session %s exists", ErrConflict, id)
+	}
+	if !lo.HoldStart {
+		// A configured infrastructure limit refuses before anything is created (start re-checks).
+		if err := h.admit(); err != nil {
+			return Status{}, err
+		}
+	}
+	var ws *workspace.Result
+	if req := h.workspaceRequest(seat, lo); req != nil {
+		res, err := h.prepareWorkspace(id, seat.ACP.Adapter, *req)
+		if err != nil {
+			return Status{}, fmt.Errorf("%w: %w", ErrWorkspace, err)
+		}
+		ws = &res
 	}
 	now := time.Now().UTC()
-	s := newSession(h, Record{ID: newID(seatID), Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume,
+	rec := Record{ID: id, Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume && lo.Spec == nil,
 		LaunchID: lo.LaunchID, LaunchContext: cloneContext(lo.Context),
-		Unassigned: &Assignment{At: now, By: UnassignedByCreated}})
-	h.sessions[s.rec.ID] = s
+		Unassigned: &Assignment{At: now, By: UnassignedByCreated},
+		Spec:       lo.Spec, Workspace: ws, Predecessor: lo.Predecessor, PendingHandoff: lo.Handoff, HoldStart: lo.HoldStart}
+	s := newSession(h, rec)
+	h.mu.Lock()
+	h.sessions[id] = s
 	h.mu.Unlock()
 
-	v, err := h.svc.EnsureConversation(ctx, s.rec.ID)
+	v, err := h.svc.EnsureConversation(ctx, id)
 	if err != nil {
 		h.mu.Lock()
-		delete(h.sessions, s.rec.ID)
+		delete(h.sessions, id)
 		h.mu.Unlock()
 		return Status{}, err
 	}
 	s.update(func(r *Record) { r.ConversationID = v.ConversationID })
+	if err := h.persistDurable(); err != nil {
+		return s.status(), err
+	}
 	h.cfg.Lifecycle.Emit(s.event(lifecycle.Opened, "", nil))
-	go func() { _ = s.ensureRunning() }()
+	if !lo.HoldStart {
+		go func() { _ = s.ensureRunning() }()
+	}
 	return s.status(), nil
+}
+
+// ErrInvalid is a request the engine cannot run as given (400 invalid_request).
+var ErrInvalid = errors.New("invalid launch")
+
+// workspaceRequest decides a new session's workspace (nil: the shared seat dir, legacy).
+func (h *Host) workspaceRequest(seat seats.Seat, lo LaunchOpts) *workspace.Request {
+	if lo.Workspace != nil {
+		return lo.Workspace
+	}
+	if lo.Spec != nil {
+		return &workspace.Request{Mode: workspace.ModeNew}
+	}
+	if h.cfg.SeatWorkspaces == SeatWorkspacesPrivate {
+		return &workspace.Request{Mode: workspace.ModePrepared, Source: seat.Dir, Exclude: h.cfg.SeatWorkspaceExclude}
+	}
+	return nil
 }
 
 func cloneContext(m map[string]string) map[string]string {
@@ -620,7 +794,7 @@ func (h *Host) Restore(id string) (Status, error) {
 	if !rec.Archived {
 		return s.status(), nil
 	}
-	seat, ok := h.seat(rec.Seat)
+	seat, ok := h.seatFor(rec)
 	if !ok {
 		return Status{}, fmt.Errorf("%w: seat %s", chat.ErrNotFound, rec.Seat)
 	}
@@ -632,11 +806,8 @@ func (h *Host) Restore(id string) (Status, error) {
 		}
 	}
 	h.mu.Unlock()
-	if seat.Shape == seats.Continuity && live > 0 {
+	if seat.Shape == seats.Continuity && live > 0 && rec.LaunchID == "" {
 		return Status{}, fmt.Errorf("%w: a continuity seat has one session; archive the live one first", ErrConflict)
-	}
-	if live >= seat.MaxSessions {
-		return Status{}, ErrLimit
 	}
 	s.update(func(r *Record) { r.Archived = false })
 	return s.status(), nil
@@ -663,6 +834,12 @@ func (h *Host) Purge(id string) error {
 	delete(h.sessions, id)
 	h.mu.Unlock()
 	_ = h.persist()
+	if s.record().Workspace != nil {
+		// A purge is the explicit end of the session's retention, its private workspace included.
+		if err := workspace.Remove(h.cfg.WorkspaceRoot, id); err != nil {
+			h.log.Warn("purge: workspace not removed", "session", id, "err", err)
+		}
+	}
 	return nil
 }
 
@@ -738,6 +915,9 @@ func (h *Host) Shutdown() {
 	}
 	wg.Wait()
 	h.background.Wait()
+	if h.turns != nil {
+		_ = h.turns.Close()
+	}
 
 }
 

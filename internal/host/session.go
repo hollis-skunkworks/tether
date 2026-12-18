@@ -16,9 +16,11 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 
 	"github.com/hollis-skunkworks/tether/internal/acp"
+	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/rolling"
 	"github.com/hollis-skunkworks/tether/internal/seats"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
 // Session states (design §5.4).
@@ -77,6 +79,7 @@ type Record struct {
 	// host that restarts mid-turn picks the rest of it up.
 	ActivePrompt int64  `json:"active_prompt,omitempty"`
 	ActiveRun    string `json:"active_run,omitempty"`
+	ActiveTurn   string `json:"active_turn,omitempty"` // the turn ledger id of the turn in flight
 	// Ask runs the agent in its asking mode (ACP mode "default": it asks before tools, through
 	// the approvals queue) instead of the seat's permission mode.
 	Ask bool `json:"ask,omitempty"`
@@ -93,6 +96,24 @@ type Record struct {
 	// history is never scanned again); the first owner turn replaces it with Assigned. A record
 	// with neither is from before session routing: migrateAssignments decides it once.
 	Unassigned *Assignment `json:"unassigned,omitempty"`
+
+	// Session engine (engine.go). Spec is set for a seat-less launch (Seat is then its label).
+	Spec *RuntimeSpec `json:"spec,omitempty"`
+	// Workspace is the session's private workspace; nil: the seat's shared boot dir (legacy).
+	Workspace *workspace.Result `json:"workspace,omitempty"`
+	// ConfigRevision identifies the runtime configuration of the current incarnation.
+	ConfigRevision string `json:"config_revision,omitempty"`
+	// HoldStart: prepared, not to be started until an explicit start (prepare/start separation).
+	HoldStart bool `json:"hold_start,omitempty"`
+	// Recovery is the evidence kept after a failed reattach; it blocks automatic starts while
+	// execution is unknown.
+	Recovery    *Recovery       `json:"recovery,omitempty"`
+	Predecessor *Predecessor    `json:"predecessor,omitempty"`
+	Checkpoints []CheckpointRef `json:"checkpoints,omitempty"`
+	// HandoffAckAt is when the agent's first turn carrying PendingHandoff was accepted.
+	HandoffAckAt *time.Time `json:"handoff_ack_at,omitempty"`
+	// ShutdownBy is set by a graceful shutdown or terminate so the exit is attributed.
+	ShutdownBy string `json:"shutdown_by,omitempty"`
 }
 
 // session is one chat session of a seat: one agent process, one ACP session,
@@ -272,6 +293,7 @@ func (s *session) handle(c *acp.Conn) acp.Handler {
 				t.observeUpdate(m.Params)
 				t.feedLine(raw)
 				t.afterUpdate(u)
+				s.ackTurn(t)
 			}
 			s.trackBackground(u)
 		case "session/request_permission":
@@ -324,6 +346,10 @@ func (s *session) ensureRunningFor(operator, forTurn bool) error {
 		s.mu.Unlock()
 		return errors.New("session is archived")
 	}
+	if s.rec.HoldStart && !operator {
+		s.mu.Unlock()
+		return ErrPrepared
+	}
 	if s.h.closing.Load() {
 		s.mu.Unlock()
 		return errors.New("the seat host is shutting down")
@@ -346,9 +372,15 @@ func (s *session) ensureRunningFor(operator, forTurn bool) error {
 }
 
 func (s *session) start(rec Record, forTurn bool) error {
-	seat, ok := s.h.seat(rec.Seat)
+	seat, ok := s.h.seatFor(rec)
 	if !ok {
 		return fmt.Errorf("seat %s not found under %s", rec.Seat, s.h.cfg.BootRoot)
+	}
+	if rec.Recovery != nil && rec.Recovery.State == "unreachable" && rec.Recovery.ResolvedAt.IsZero() {
+		return fmt.Errorf("%w: the previous agent process may still be running (recovery unreachable); inspect, then recover with takeover or restore", ErrRecovery)
+	}
+	if err := s.h.admit(s); err != nil {
+		return err
 	}
 	if seat.Err != "" {
 		return fmt.Errorf("seat %s: %s", seat.Seat, seat.Err)
@@ -357,10 +389,12 @@ func (s *session) start(rec Record, forTurn bool) error {
 	if !ok || len(cmd) == 0 {
 		return fmt.Errorf("no adapter configured for %q", seat.ACP.Adapter)
 	}
-	env, err := seat.Environ(os.Environ())
+	env, err := seat.Environ(baseEnv(os.Environ()))
 	if err != nil {
 		return err
 	}
+	env = isolatedEnv(rec, seat.ACP.Adapter, env)
+	dir := workDir(rec, seat)
 	prof := profileFor(seat.ACP.Adapter)
 	env = withProfileEnv(env, prof)
 	if seat.ACP.Adapter == "codex" && s.h.cfg.CodexPath != "" {
@@ -399,9 +433,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 
 	var c *acp.Conn
 	if len(s.h.cfg.Shim) > 0 {
-		c, err = s.spawnShim(rec, seat, cmd, env, logf, logPath)
+		c, err = s.spawnShim(rec, dir, cmd, env, logf, logPath)
 	} else {
-		c, err = acp.Start(acp.Spec{Command: cmd, Dir: seat.Dir, Env: env, Stderr: &rolling.Writer{Path: logPath, MaxBytes: s.h.cfg.LogMaxBytes, Backups: s.h.cfg.LogBackups}}, nil)
+		c, err = acp.Start(acp.Spec{Command: cmd, Dir: dir, Env: env, Stderr: &rolling.Writer{Path: logPath, MaxBytes: s.h.cfg.LogMaxBytes, Backups: s.h.cfg.LogBackups}}, nil)
 	}
 	if err != nil {
 		_ = logf.Close()
@@ -446,7 +480,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 		s.mcpToken, s.mcpTools, s.seat = token, tools, seat
 		s.mu.Unlock()
 	}
-	params := map[string]any{"cwd": seat.Dir, "mcpServers": servers}
+	params := map[string]any{"cwd": dir, "mcpServers": servers}
 	if token != "" {
 		text := guidanceText(tools)
 		if line := nameLine(s.h.seatName(rec.Seat)); line != "" {
@@ -553,6 +587,8 @@ func (s *session) start(rec Record, forTurn bool) error {
 	s.conn, s.seat, s.agentInfo = c, seat, init.AgentInfo
 	s.startedAt, s.lastEvent = time.Now(), time.Now()
 	s.rec.Incarnation = s.startedAt
+	s.rec.ConfigRevision = s.h.configRevision(rec, seat)
+	s.rec.HoldStart = false
 	if replaced {
 		s.rec.PreviousNative = agentName(rec.AgentInfo) + ":" + rec.NativeRef
 	}
@@ -619,6 +655,9 @@ func (s *session) exited(c *acp.Conn) {
 	}
 	s.mu.Unlock()
 	if agentTurn != nil {
+		agentTurn.mu.Lock()
+		agentTurn.lost = true
+		agentTurn.mu.Unlock()
 		agentTurn.fail(fmt.Errorf("agent exited during the turn: %v", c.Err()))
 		s.turnDone(agentTurn, c, seat)
 	}
@@ -664,7 +703,10 @@ func (s *session) restartBackoff() time.Duration {
 }
 
 // stop ends the agent process. The ACP session stays resumable.
-func (s *session) stop() {
+func (s *session) stop() { s.stopWithin(5 * time.Second) }
+
+// stopWithin ends the agent process, escalating from SIGTERM to SIGKILL after grace.
+func (s *session) stopWithin(grace time.Duration) {
 	done, _ := s.beginLifecycle(true)
 	defer done()
 	s.startMu.Lock()
@@ -674,7 +716,7 @@ func (s *session) stop() {
 	s.stopping = true
 	s.mu.Unlock()
 	if c != nil {
-		c.Close(5 * time.Second)
+		c.Close(grace)
 	}
 	s.mu.Lock()
 	s.stopping, s.crashed = false, false
@@ -723,6 +765,11 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		return nil, errors.New("agent is not running")
 	}
 	t := newTurn(s, c, sid, tn.RunID, profileFor(seat.ACP.Adapter).Provider, seat.Model)
+	t.turnID = turnIDOf(tn.Meta)
+	if t.turnID == "" && tn.RunID != "" {
+		t.turnID = "run:" + tn.RunID // a turn from an attached chat client
+	}
+	incarnation := s.rec.Incarnation
 	var stamp struct {
 		Revision uint64 `json:"surface_rev"`
 	}
@@ -766,14 +813,18 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 		}
 		prompt = append([]any{map[string]any{"type": "text", "text": "[seat-host] " + line}}, prompt...)
 	}
+	// The turn is persisted as dispatched before the prompt leaves: a crash after this point makes
+	// it uncertain, never silently lost or replayed.
+	s.h.turnDispatched(s.record().ID, t.turnID, incarnation, tn.RunID)
 	id, ch, err := c.Send("session/prompt", map[string]any{"sessionId": sid, "prompt": prompt})
 	if err != nil {
 		s.mu.Lock()
 		s.cur = nil
 		s.mu.Unlock()
+		s.h.turnMark(s.record().ID, t.turnID, ledger.TurnFailed, func(x *ledger.Turn) { x.Error = "not sent: " + err.Error() })
 		return nil, err
 	}
-	s.update(func(r *Record) { r.ActivePrompt, r.ActiveRun = id, tn.RunID })
+	s.update(func(r *Record) { r.ActivePrompt, r.ActiveRun, r.ActiveTurn = id, tn.RunID, t.turnID })
 	go func() {
 		r, ok := <-ch
 		if ok {
@@ -784,6 +835,9 @@ func (s *session) Start(_ context.Context, tn chat.Turn) (chat.Run, error) {
 			}
 			t.finishWith(r)
 		} else if !errors.Is(c.Err(), acp.ErrDetached) {
+			t.mu.Lock()
+			t.lost = true
+			t.mu.Unlock()
 			t.fail(fmt.Errorf("agent exited during the turn: %v", c.Err()))
 		}
 		s.turnDone(t, c, seat)
@@ -843,7 +897,7 @@ func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
 	}
 	detached := errors.Is(c.Err(), acp.ErrDetached)
 	if !detached {
-		s.rec.ActivePrompt, s.rec.ActiveRun = 0, ""
+		s.rec.ActivePrompt, s.rec.ActiveRun, s.rec.ActiveTurn = 0, "", ""
 		if s.rec.Shim != nil && c.Shimmed() {
 			s.rec.Shim.Offset = c.Offset()
 		}
@@ -853,6 +907,7 @@ func (s *session) turnDone(t *turn, c *acp.Conn, seat seats.Seat) {
 	if detached {
 		return // the turn goes on in the agent; the next host picks it up
 	}
+	s.h.turnFinished(rec.ID, t)
 	_ = s.h.persist()
 	if c.Shimmed() && rec.Shim != nil {
 		c.Ack(rec.Shim.Offset)
@@ -871,11 +926,11 @@ func (s *session) agentInfoCopy() json.RawMessage {
 // turn should it not).
 func (s *session) Info(context.Context, string) (chat.Info, error) {
 	s.mu.Lock()
-	steer, started, seatID := s.rec.Steering, s.conn != nil || len(s.rec.AgentInfo) > 0, s.rec.Seat
+	steer, started := s.rec.Steering, s.conn != nil || len(s.rec.AgentInfo) > 0
 	ref := s.rec.NativeRef
 	s.mu.Unlock()
 	if !started {
-		if seat, ok := s.h.seat(seatID); ok {
+		if seat, ok := s.h.seatFor(s.record()); ok {
 			steer = profileFor(seat.ACP.Adapter).Steering
 		}
 	}

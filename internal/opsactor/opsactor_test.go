@@ -46,6 +46,9 @@ func calls(dir string) string {
 func TestPreStartIssuesEnvAndTokenJTI(t *testing.T) {
 	on := false
 	h, c, dir := newHolder(t, &on)
+	// Stop the fake holder when the test ends: it loops until TERM, and leaked copies of it were
+	// found running on a shared host days later.
+	t.Cleanup(func() { h.stop(c, "s1") })
 	facts := map[string]string{}
 	p := lifecycle.PreStart{Session: "s1", Seat: "worker", Facts: func(k, v string) { facts[k] = v }}
 	if env, err := h.PreStart(context.Background(), p); err != nil || env != nil {
