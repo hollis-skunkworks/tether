@@ -72,7 +72,8 @@ const SessionMCPConfig = "session"
 // files and launch identity, never the host's.
 func sessionMCPVar(name string) bool {
 	switch name {
-	case "MCP_GATEWAY_TOKEN_FILE", "OPS_TOKEN_FILE", "OPS_URL", "HOME", "TMPDIR":
+	case "MCP_GATEWAY_TOKEN_FILE", "OPS_TOKEN_FILE", "OPS_URL", "HOME", "TMPDIR",
+		"MESSAGING_TOKEN_FILE", "MESSAGING_URL", "MESSAGING_SESSION":
 		return true
 	}
 	return strings.HasPrefix(name, "TETHER_")

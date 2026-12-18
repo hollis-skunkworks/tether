@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Mailbox: runtime-owned Messaging pickup and wake (CW-20261218-0056/0057).** A launched session can
+  hold its own Messaging token (`ops_actor.messaging`, a third holder on the session's parent:
+  `MESSAGING_TOKEN_FILE`, `MESSAGING_SESSION`, `MESSAGING_URL`). With the `mailbox` block, the runtime
+  watches the session's alerts, dedupes them, rechecks mail is still unread immediately before
+  spending a turn, and wakes exactly that session with a pointer (never message text); busy, paused
+  and stopped sessions hold the wake, own sends and other sessions' mail never wake it, and cursor
+  and pending mail survive a restart. `GET /launch/v1/sessions/{id}/readiness` returns the capability
+  matrix from real probes. See `docs/mailbox.md`. Off unless configured.
+
 - **Reattach records the shim pid.** Sessions whose agents outlived a host from before shim pids were
   kept had none in their record; on reattach the pid is now looked up from the socket (the lookup
   recovery already used) and persisted, so records describe themselves.

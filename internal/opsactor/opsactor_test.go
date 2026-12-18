@@ -326,3 +326,76 @@ func TestCloseMarksGatewayStatusRevoked(t *testing.T) {
 		t.Fatalf("repeat close: %v", g)
 	}
 }
+
+// CW-20261218-0056/0057: the messaging audience is a third holder on the same parent. The session gets
+// MESSAGING_TOKEN_FILE, MESSAGING_SESSION and MESSAGING_URL (paths and identifiers only), stop ends all
+// three holders, and close marks its status revoked with the ops family.
+func TestMessagingHolderBesideGateway(t *testing.T) {
+	on := true
+	h, c, dir := newHolder(t, &on)
+	c.Gateway = &Gateway{Scopes: "mcp-gateway.use"}
+	c.Messaging = &Gateway{Scopes: "messaging.agent,messaging.read", URL: "https://messaging.test"}
+	h.Source = func() (Config, bool) { return c, on }
+	t.Cleanup(func() { h.stop(c, "s1") })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env, err := h.PreStart(ctx, lifecycle.PreStart{Session: "s1", Seat: "ops-lead", Facts: func(string, string) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["MESSAGING_TOKEN_FILE"] != c.MessagingTokenFile("s1") || env["MESSAGING_SESSION"] != "s1" ||
+		env["MESSAGING_URL"] != "https://messaging.test" || env["MCP_GATEWAY_TOKEN_FILE"] != c.gatewayTokenFile("s1") {
+		t.Fatalf("env = %v", env)
+	}
+	parent := filepath.Join(c.dir("s1"), "state", "session.parent")
+	want := "request --url https://warden.test --credential " + parent + " --audience messaging --scope messaging.agent,messaging.read --ttl 24h"
+	if !strings.Contains(calls(dir), want) {
+		t.Fatalf("no messaging self grant %q in\n%s", want, calls(dir))
+	}
+	waitFile(t, c.MessagingTokenFile("s1"))
+	if n, m := strings.Count(calls(dir), "request "), strings.Count(calls(dir), "actor hold"); n != 2 || m != 3 {
+		t.Fatalf("requests %d, holders %d\n%s", n, m, calls(dir))
+	}
+	if !strings.Contains(calls(dir), "--sub session:tether/ops-lead/s1") {
+		t.Fatalf("holder sub\n%s", calls(dir))
+	}
+	h.stop(c, "s1")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.running)
+		h.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.mu.Lock()
+	left := len(h.running)
+	h.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d holders still running", left)
+	}
+	if _, err := os.Stat(c.MessagingTokenFile("s1")); err == nil {
+		t.Fatal("messaging token left after stop")
+	}
+	// Close: ops status revoked; the same-family messaging status is marked revoked without a call.
+	for _, f := range []struct{ name, body string }{
+		{"status.json", `{"family":"fam_1","state":"active"}`},
+		{"messaging-status.json", `{"family":"fam_1","state":"active"}`},
+	} {
+		if err := os.WriteFile(filepath.Join(c.dir("s1"), "out", f.name), []byte(f.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.Handle(ctx, lifecycle.Event{Kind: lifecycle.Closed, Session: "s1", Seat: "ops-lead"}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := readStatus(c.extraStatusFile("messaging", "s1"))
+	if err != nil || m["state"] != "revoked" || m["revoked_at"] == nil {
+		t.Fatalf("messaging status after close: %v %v", m, err)
+	}
+	if (Config{WardenCmd: "w", WardenURL: "u", AgentCredential: "a", AgentSub: "s", StateRoot: "r", Messaging: &Gateway{}}).Valid() == nil {
+		t.Fatal("messaging without scopes must be invalid")
+	}
+}

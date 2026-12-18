@@ -15,6 +15,9 @@ config:
       scopes: mcp-gateway.use,mcp-gateway.ops.read,mcp-gateway.registry.read,mcp-gateway.shared-services.read
       audience: mcp-gateway                      # default
       ttl: 24h                                   # grant lifetime, default 24h
+    messaging:                                   # optional: the session's own Messaging token (docs/mailbox.md)
+      scopes: messaging.agent,messaging.read
+      url: https://messaging.nanite.cloud        # exported as MESSAGING_URL; the mailbox pump uses it
 ```
 
 - **Pre-start hook** (bounded 20 s by the bus, never fatal): starts `warden actor hold` for the session (warden#18), waits for the first token, adds `OPS_TOKEN_FILE`, `OPS_TOKEN_STATUS_FILE` and `OPS_URL` (paths only) to the agent environment, and records the fact `token_jti` (the holder's first token id, an identifier) for the launch API to return, so Ops writes it on the Registry correlation.
@@ -27,4 +30,7 @@ config:
   when the grant failed, so the MCP bridge names the missing file). Only the ops holder revokes; the
   family revocation at close ends both tokens, and `gateway-status.json` is then marked `revoked` (with
   `revoked_at`), or revoked through Warden itself should its family ever differ. List only scopes for upstreams the gateway serves.
+- **Messaging (optional):** the same grant path and a third holder: `out/messaging.token`, exported as
+  `MESSAGING_TOKEN_FILE` with `MESSAGING_SESSION` (the session id) and `MESSAGING_URL`. Closed like the
+  gateway (`messaging-status.json`). The runtime's mailbox pump (`docs/mailbox.md`) reads it by path.
 - **Switch:** use `config_file` to turn the holder on or off without a restart (a missing file is off).

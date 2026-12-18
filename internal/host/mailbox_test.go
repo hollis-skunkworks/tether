@@ -1,0 +1,179 @@
+package host
+
+import (
+	"context"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hollis-skunkworks/tether/internal/ledger"
+	"github.com/hollis-skunkworks/tether/internal/mailbox"
+)
+
+// mailFake is a minimal Messaging for one address: Get answers the current message state and Alerts
+// streams whatever push sends.
+type mailFake struct {
+	addr   string
+	mu     sync.Mutex
+	msgs   map[string]mailbox.Message
+	alerts chan mailbox.Alert
+	seq    int
+}
+
+func newMailFake(addr string) *mailFake {
+	return &mailFake{addr: addr, msgs: map[string]mailbox.Message{}, alerts: make(chan mailbox.Alert, 16)}
+}
+
+func (f *mailFake) push(id, kind, toSession string) {
+	f.mu.Lock()
+	f.msgs[id] = mailbox.Message{ID: id, From: "pm@agent-system", To: f.addr, ToSession: toSession, Status: "queued", Kind: kind}
+	f.seq++
+	seq := f.seq
+	f.mu.Unlock()
+	f.alerts <- mailbox.Alert{Seq: itoa(seq), ID: id, From: "pm@agent-system", To: f.addr}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func (f *mailFake) Whoami(context.Context) (string, error) { return f.addr, nil }
+func (f *mailFake) Get(_ context.Context, id string) (mailbox.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.msgs[id]
+	if !ok {
+		return m, mailbox.ErrNotFound
+	}
+	return m, nil
+}
+func (f *mailFake) Unread(context.Context) ([]mailbox.Message, error) { return nil, nil }
+func (f *mailFake) Alerts(ctx context.Context, _ string, fn func(mailbox.Alert) error) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case a := <-f.alerts:
+			if err := fn(a); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// The pump against a real engine (CW-20261218-0057): the wake is a turn on exactly the addressed
+// session, held while that session is busy or stopped, never delivered to its sibling, and never a
+// restart of a stopped session.
+func TestMailboxWakesTheExactSessionThroughTheEngine(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	_, ra := e.do("POST", "/sessions", `{`+workerRuntime+`,"context":{"capabilities":"inbox,wake","instance_handle":"a1"}}`)
+	a := ra["id"].(string)
+	_, rb := e.do("POST", "/sessions", `{`+workerRuntime+`}`)
+	b := rb["id"].(string)
+	e.pid(a)
+	e.pid(b)
+	turn := func(id, tid string) ledger.TurnState { tr, _ := e.h.TurnStatus(id, tid); return tr.State }
+
+	f := newMailFake("worker.a1@agent-system")
+	store, err := mailbox.OpenStore(filepath.Join(t.TempDir(), a+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := mailbox.New(mailbox.Config{Session: a, Scope: a, AcceptUnscoped: true, Batch: 50 * time.Millisecond,
+		Tick: 20 * time.Millisecond, Store: store}, f, e.h.MailTarget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	// Busy: a slow turn runs on a; the request waits for it, then wakes a once.
+	if code, v := e.do("POST", "/sessions/"+a+"/send", `{"text":"#slow#","client_request_id":"busy1","mode":"queue"}`); code != 202 {
+		t.Fatalf("send: %d %v", code, v)
+	}
+	engineWait(t, func() bool { st, _ := e.h.Status(a); return st.ActiveRun != "" })
+	f.push("msg_1", "request", "")
+	engineWait(t, func() bool { return p.Status().Held == "busy" })
+	if st := turn(a, "mbx-msg_1-0"); st != "" {
+		t.Fatalf("woken while busy: %s", st)
+	}
+	engineWait(t, func() bool { return turn(a, "mbx-msg_1-0") == ledger.TurnCompleted })
+	if st := turn(b, "mbx-msg_1-0"); st != "" {
+		t.Fatalf("the sibling session got the wake: %s", st)
+	}
+	if st := turn(a, "busy1"); st != ledger.TurnCompleted {
+		t.Fatalf("busy turn %s", st)
+	}
+
+	// Stopped: mail holds (no restart); a wake by the operator delivers it.
+	if code, v := e.do("POST", "/sessions/"+a+"/stop", `{}`); code != 200 {
+		t.Fatalf("stop: %d %v", code, v)
+	}
+	engineWait(t, func() bool { st, _ := e.h.Status(a); return st.PID == 0 })
+	f.push("msg_2", "request", "")
+	engineWait(t, func() bool { return p.Status().Held == "paused" })
+	time.Sleep(200 * time.Millisecond)
+	if st, _ := e.h.Status(a); st.PID != 0 || turn(a, "mbx-msg_2-0") != "" {
+		t.Fatalf("mail restarted a stopped session: pid %d turn %s", st.PID, turn(a, "mbx-msg_2-0"))
+	}
+	if code, v := e.do("POST", "/sessions/"+a+"/wake", `{}`); code != 200 {
+		t.Fatalf("wake: %d %v", code, v)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && turn(a, "mbx-msg_2-0") != ledger.TurnCompleted {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if turn(a, "mbx-msg_2-0") != ledger.TurnCompleted {
+		st, _ := e.h.Status(a)
+		t.Fatalf("after wake: pump %+v; session %s pid %d paused %v maint %v hold %v run %q turn %q", p.Status(), st.State, st.PID, st.QueuePaused, st.MaintenanceQueuePaused, st.HoldStart, st.ActiveRun, turn(a, "mbx-msg_2-0"))
+	}
+
+	// Closing: the pump stops for a session that is closing.
+	if code, v := e.do("POST", "/sessions/"+a+"/close", `{"when":"idle"}`); code != 202 && code != 200 {
+		t.Fatalf("close: %d %v", code, v)
+	}
+	engineWait(t, func() bool { return e.h.MailTarget().State(a) == mailbox.Gone })
+}
+
+type stubReadiness map[string]Capability
+
+func (s stubReadiness) Readiness(string) map[string]Capability { return s }
+
+// The readiness matrix (CW-20261218-0056): rows from runtime probes, read and post left to Ops with the
+// session's token id as evidence, runtime_ready over the requested capabilities only.
+func TestReadinessMatrix(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	_, r := e.do("POST", "/sessions", `{`+workerRuntime+`,"context":{"capabilities":"inbox,wake,read","instance_handle":"a1"}}`)
+	id := r["id"].(string)
+	code, v := e.do("GET", "/sessions/"+id+"/readiness", "")
+	if code != 200 || v["runtime_ready"] != false || v["instance_handle"] != "a1" {
+		t.Fatalf("unconfigured: %d %v", code, v)
+	}
+	caps := v["capabilities"].(map[string]any)
+	if caps["inbox"].(map[string]any)["reason"] != "messaging_not_configured" || caps["read"].(map[string]any)["owner"] != "ops" || caps["read"].(map[string]any)["ok"] != nil {
+		t.Fatalf("rows %v", caps)
+	}
+	yes, no := true, false
+	e.h.SetReadinessSource(stubReadiness{
+		"inbox":   {OK: &yes, Owner: "tether", Evidence: "whoami"},
+		"wake":    {OK: &yes, Owner: "tether", Evidence: "alerts"},
+		"receipt": {OK: &no, Owner: "tether", Reason: "agent_tool_missing"},
+		"reply":   {OK: &no, Owner: "tether", Reason: "agent_tool_missing"},
+	})
+	// Requested inbox, wake (proven) and read (Ops's): runtime ready; receipt was not asked for.
+	if _, v := e.do("GET", "/sessions/"+id+"/readiness", ""); v["runtime_ready"] != true || len(v["missing"].([]any)) != 0 {
+		t.Fatalf("ready: %v", v)
+	}
+	// All six requested (no capabilities context): receipt and reply are missing, with reasons.
+	_, r2 := e.do("POST", "/sessions", `{`+workerRuntime+`}`)
+	_, v2 := e.do("GET", "/sessions/"+r2["id"].(string)+"/readiness", "")
+	if v2["runtime_ready"] != false || len(v2["missing"].([]any)) != 2 || !strings.Contains(v2["missing"].([]any)[0].(string), "agent_tool_missing") {
+		t.Fatalf("partial: %v", v2)
+	}
+	if code, _ := e.do("GET", "/sessions/nope/readiness", ""); code != 404 {
+		t.Fatalf("unknown session: %d", code)
+	}
+}

@@ -24,6 +24,10 @@ type opsActorSettings struct {
 	ConfigFile string `json:"config_file,omitempty"`
 }
 
+// opsActorSource is the holder's settings source once configured (the mailbox reads the session's
+// messaging token path from it); nil when ops_actor is off.
+var opsActorSource func() (opsactor.Config, bool)
+
 func startOpsActor(app *module.App, bus *lifecycle.Bus) error {
 	raw, ok := app.Config["ops_actor"]
 	if !ok || raw == nil {
@@ -57,6 +61,7 @@ func startOpsActor(app *module.App, bus *lifecycle.Bus) error {
 	} else if err := s.Config.Valid(); err != nil {
 		return err
 	}
+	opsActorSource = source
 	h := &opsactor.Holder{Source: source}
 	bus.AddPreStart("ops-actor", h)
 	bus.Subscribe("ops-actor", h, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Reattached)
