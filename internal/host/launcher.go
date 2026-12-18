@@ -322,13 +322,24 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
 }
 
+// sessionGet is inspection: the full receipt (launcher view plus engine facts), never a wake.
 func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request) {
-	st, err := l.h.Status(r.PathValue("id"))
+	id := r.PathValue("id")
+	st, err := l.h.Status(id)
 	if err != nil {
+		if l.term != nil {
+			if ts, terr := l.term.TerminalStatus(r.Context(), id); terr == nil {
+				en, _ := l.owner(id)
+				writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State,
+					"terminal": ts, "controls": l.term.TerminalCapabilities(), "observed_at": time.Now().UTC()})
+				return
+			}
+		}
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, viewOf(st))
+	en, _ := l.owner(id)
+	writeJSON(w, 200, l.receipt(st, en, false))
 }
 
 // eventsList serves lifecycle events: of this principal's launches, or of every launch (all) for a

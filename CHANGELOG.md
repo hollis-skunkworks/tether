@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Session engine (CW-20261218-0011, design 2026-12-18).** `POST /launch/v1/sessions` launches a
+  runtime without a seat in a private workspace (new, prepared copy or staged file set; private HOME,
+  scratch and native runtime state; read-only resources with an honest protection report), with
+  prepare/start separation and a credential-free receipt. Launches are recorded in a write-ahead
+  ledger before anything is created: retries return the session and its current outcome
+  (including failure and closure), changed input conflicts. Idle sessions never refuse a launch;
+  only `tether.admission` limits do (429). Turns are persisted before dispatch with explicit states
+  (accepted, queued, dispatched, acknowledged, completed, failed, cancelled, refused, uncertain)
+  and reconciliation; nothing is blindly replayed. Controls per session with incarnation targeting
+  and explicit capabilities: wake, nudge, send/queue/steer, interrupt, hold, checkpoint, stop,
+  restart, reboot, shutdown, terminate, recover (reattach, takeover, restore). A failed shim dial
+  keeps recovery evidence instead of clearing it. Successor launches carry a predecessor reference
+  and a handoff acknowledged on the first turn. Lifecycle journal is durable; an optional relay
+  publishes to Shared Events. Terminal sessions launch seat-less too. Agents no longer inherit the
+  host's `TETHER_*`, `OPS_TOKEN_*` or `SUBSTRATE_CONFIG`. See docs/engine.md.
+
 - Port of seat-host d6fbad7, the part not already in v2 (the approvals hard floor landed in #675):
   a strict resume that fails while a handoff is pending starts a fresh native session, keeps the
   handoff for the first turn and clears strict (CW-20261204-0014). Strict with no handoff still
