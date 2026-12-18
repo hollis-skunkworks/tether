@@ -21,6 +21,11 @@ import (
 type opsLeaseSettings struct {
 	URL             string `json:"url"`                        // the Ops MCP endpoint the session's tools use
 	IntervalSeconds int    `json:"interval_seconds,omitempty"` // default 120 (Ops leases last 300 s)
+	// AlwaysSeats are duty seats (ops-lead, ops-dispatch, ops-landing) whose lease is renewed for the
+	// whole life of a running session, idle or not: a duty seat waits for work between turns and must
+	// not lose its lease while it waits (CW-20261218-0053 #32478). Other sessions are renewed only
+	// while a run is in progress.
+	AlwaysSeats []string `json:"always_seats,omitempty"`
 }
 
 func startOpsLease(ctx context.Context, app *module.App, h *host.Host) error {
@@ -45,10 +50,14 @@ func startOpsLease(ctx context.Context, app *module.App, h *host.Host) error {
 		return fmt.Errorf("ops_lease needs ops_actor (the session's own ops token)")
 	}
 	src := opsActorSource
+	always := map[string]bool{}
+	for _, seat := range s.AlwaysSeats {
+		always[seat] = true
+	}
 	hb, err := opslease.New(opslease.Config{
 		URL:      s.URL,
 		Interval: time.Duration(s.IntervalSeconds) * time.Second,
-		Active:   func() []string { return activeRuns(h) },
+		Active:   func() []string { return leaseTargets(liveStatuses(h), always) },
 		TokenFile: func(id string) string {
 			c, _ := src()
 			return c.TokenFile(id)
@@ -62,14 +71,23 @@ func startOpsLease(ctx context.Context, app *module.App, h *host.Host) error {
 	return nil
 }
 
-// activeRuns are the sessions with a run in progress (the only ones whose lease is renewed).
-func activeRuns(h *host.Host) []string {
+func liveStatuses(h *host.Host) []host.Status {
 	if h == nil {
 		return nil
 	}
+	return h.LiveSessions()
+}
+
+// leaseTargets are the sessions whose Ops lease is renewed now: every session with a run in progress,
+// and every running session (agent process alive) of an always-on duty seat.
+func leaseTargets(sts []host.Status, always map[string]bool) []string {
 	var out []string
-	for _, st := range h.LiveSessions() {
-		if st.ActiveRun != "" {
+	for _, st := range sts {
+		switch {
+		case st.Archived:
+		case st.ActiveRun != "":
+			out = append(out, st.ID)
+		case always[st.Seat] && st.PID != 0:
 			out = append(out, st.ID)
 		}
 	}
