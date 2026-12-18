@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Session grants are renewed while the session lives (`ops_actor.grant_renew`, default 12h).** `warden
+  actor hold` enrolls once with a 24h grant and never renews it, so a session living past 24h lost Ops,
+  gateway and messaging tokens (the PM's session, 18 December). The host now renews each grant with the
+  session's own self-request before it ends, and at once for a reattached session with an old grant.
+
 - **`ops_lease.always_seats`.** Duty seats (ops-lead, ops-dispatch, ops-landing) wait for work between turns;
   their Ops lease is now renewed for the whole life of a running session, idle or not, when listed.
   Other sessions are still renewed only while a run is active; stopped or archived sessions never.

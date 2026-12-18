@@ -60,6 +60,9 @@ type Config struct {
 	// MESSAGING_SESSION (the session id) and MESSAGING_URL (Messaging.URL). The runtime's mailbox pump
 	// and the agent's messaging MCP use it (CW-20261218-0056/0057). Same grant path as the gateway.
 	Messaging *Gateway `json:"messaging,omitempty"`
+	// GrantRenew is how often each of a running session's grants (ops, gateway, messaging) is renewed
+	// by its own self-request (renew.go). Grants last GrantTTL (default 24h); default 12h.
+	GrantRenew string `json:"grant_renew,omitempty"`
 }
 
 // Gateway is the session's second audience. The session requests the grant itself, once, with its own
@@ -111,6 +114,11 @@ func (c Config) Valid() error {
 	if c.WardenCmd == "" || c.WardenURL == "" || c.AgentCredential == "" || c.AgentSub == "" || c.StateRoot == "" {
 		return errors.New("ops_actor needs warden_cmd, warden_url, agent_credential, agent_sub and state_root")
 	}
+	if c.GrantRenew != "" {
+		if d, err := time.ParseDuration(c.GrantRenew); err != nil || d <= 0 {
+			return fmt.Errorf("ops_actor.grant_renew must be a positive duration, got %q", c.GrantRenew)
+		}
+	}
 	for _, e := range c.extras() {
 		if strings.TrimSpace(e.g.Scopes) == "" {
 			return fmt.Errorf("ops_actor.%s needs scopes", e.name)
@@ -138,6 +146,10 @@ type Holder struct {
 
 	mu      sync.Mutex
 	running map[string]*exec.Cmd
+	// renewers are the sessions' grant renewal loops (renew.go).
+	renewers map[string]chan struct{}
+	// RenewCheck is how often due grants are checked (default 10m; tests shorten it).
+	RenewCheck time.Duration
 }
 
 func (h *Holder) log() *slog.Logger {
@@ -279,7 +291,13 @@ func (h *Holder) start(c Config, seat, id string) error {
 	if c.GrantTTL != "" {
 		args = append(args, "--grant-ttl", c.GrantTTL)
 	}
-	return h.spawn(c, id, id, "holder.log", args)
+	_, perr := os.Stat(filepath.Join(dir, "state", sessionParent))
+	fresh := perr != nil // no parent yet: this start enrolls the session with a new grant
+	if err := h.spawn(c, id, id, "holder.log", args); err != nil {
+		return err
+	}
+	h.startRenewer(c, seat, id, fresh)
+	return nil
 }
 
 // startExtra runs the session's holder for an extra audience (gateway, messaging) unless one already
@@ -306,24 +324,15 @@ func (h *Holder) ensureGrant(ctx context.Context, c Config, e extra, seat, id st
 	if _, err := os.Stat(marker); err == nil {
 		return nil
 	}
-	parent := filepath.Join(c.dir(id), "state", sessionParent)
-	if _, err := os.Stat(parent); err != nil {
-		return fmt.Errorf("the session is not enrolled yet (%s): %w", sessionParent, err)
-	}
 	ttl := e.g.TTL
 	if ttl == "" {
 		ttl = "24h"
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, c.WardenCmd, "request", "--url", c.WardenURL, "--credential", parent, //nolint:gosec // G204: the operator-configured warden CLI
-		"--audience", e.audience(), "--scope", e.g.Scopes, "--ttl", ttl,
-		"--purpose", "launched seat session "+seat+"/"+id+" ("+e.purpose+")")
-	out, err := cmd.CombinedOutput()
+	out, err := requestGrant(ctx, c, seat, id, grantSpec{name: e.name, audience: e.audience(), scopes: e.g.Scopes, ttl: ttl, purpose: e.purpose})
 	if err != nil {
-		return fmt.Errorf("warden request: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
+		return err
 	}
-	return os.WriteFile(marker, []byte(clip(strings.TrimSpace(string(out)), 2000)+"\n"), 0o600)
+	return os.WriteFile(marker, []byte(out+"\n"), 0o600)
 }
 
 // spawn starts a holder process under key unless one runs; its output goes to <dir>/<logName>.
@@ -372,6 +381,7 @@ func (h *Holder) spawn(c Config, key, id, logName string, args []string) error {
 
 // stop ends the session's holders: no more renewals. Tokens already issued expire on their own.
 func (h *Holder) stop(c Config, id string) {
+	h.stopRenewer(id)
 	for _, key := range []string{id, extraKey("gateway", id), extraKey("messaging", id)} {
 		h.mu.Lock()
 		cmd := h.running[key]
