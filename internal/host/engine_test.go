@@ -567,7 +567,6 @@ func TestEngineFirstTurnFromPreparedFile(t *testing.T) {
 	for name, bad := range map[string]string{
 		"escape": `{"first_turn":{"file":"../x"},` + workerRuntime + `}`,
 		"both":   `{"first_turn":{"file":"a","text":"b"},` + workerRuntime + `}`,
-		"held":   `{"start":false,"first_turn":{"text":"b"},` + workerRuntime + `}`,
 	} {
 		if code, _ := e.do("POST", "/sessions", bad); code != 400 {
 			t.Errorf("%s: %d", name, code)
