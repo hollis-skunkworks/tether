@@ -928,15 +928,23 @@ func (s *session) agentInfoCopy() json.RawMessage {
 // turn should it not).
 func (s *session) Info(context.Context, string) (chat.Info, error) {
 	s.mu.Lock()
-	steer, started := s.rec.Steering, s.conn != nil || len(s.rec.AgentInfo) > 0
 	ref := s.rec.NativeRef
+	s.mu.Unlock()
+	return chat.Info{Deltas: true, Approvals: true, Steer: s.steerOffered(), RunnerRef: ref}, nil
+}
+
+// steerOffered is whether send now / steer is offered for the session: what the agent advertised at
+// its last initialize, or before it has ever started, what its adapter is known to do.
+func (s *session) steerOffered() bool {
+	s.mu.Lock()
+	steer, started := s.rec.Steering, s.conn != nil || len(s.rec.AgentInfo) > 0
 	s.mu.Unlock()
 	if !started {
 		if seat, ok := s.h.seatFor(s.record()); ok {
 			steer = profileFor(seat.ACP.Adapter).Steering
 		}
 	}
-	return chat.Info{Deltas: true, Approvals: true, Steer: steer, RunnerRef: ref}, nil
+	return steer
 }
 
 // Record implements chat.Runner; the host never answers turns itself.

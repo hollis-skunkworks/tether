@@ -91,7 +91,7 @@ func fakeAgent() {
 			air = strings.Join(ip.ClientCapabilities.Meta.JetBrains.Air.Capabilities, ",")
 			reply(m.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "fake-acp", "version": "0"},
 				"agentCapabilities": map[string]any{"loadSession": true},
-				"_meta":             map[string]any{"steering": map[string]any{"supported": strings.Contains(air, "asyncTasks")}}})
+				"_meta":             map[string]any{"steering": map[string]any{"supported": strings.Contains(air, "asyncTasks") && os.Getenv("SEATHOST_FAKE_NO_STEER") == ""}}})
 		case "_session/steering":
 			var sp struct {
 				Prompt []map[string]any `json:"prompt"`

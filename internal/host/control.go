@@ -69,6 +69,9 @@ func (h *Host) Wake(id string) (string, Status, error) {
 	if st := s.status(); st.PID != 0 || st.State == StateStarting {
 		return "already_running", st, nil
 	}
+	// Like start: input queued while the session was stopped is delivered once it runs (a stop
+	// pauses the queue so that queued sends do not restart a stopped session on their own).
+	s.pauseQueue(false)
 	err := s.ensureRunningMode(true)
 	return "started", s.status(), err
 }

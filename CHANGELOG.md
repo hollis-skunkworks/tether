@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Wake and steering parity (CW-20261218-0011).** Wake resumes a stopped session's paused queue like
+  start, so Ops and monitor messages queued while it was stopped are delivered (they stayed queued
+  until an owner start). `/chat/v1` send now to an agent that cannot steer answers
+  `409 steer_unsupported` instead of falling back to `run_active`. codex-acp is known to steer, so a
+  codex session offers steer before its first start; receipts, capabilities and chat give one answer.
+  A shim socket path over the unix limit fails at once with the reason instead of after 15 s with
+  "the shim did not come up: <nil>".
+
 - **Session engine (CW-20261218-0011, design 2026-12-18).** `POST /launch/v1/sessions` launches a
   runtime without a seat in a private workspace (new, prepared copy or staged file set; private HOME,
   scratch and native runtime state; read-only resources with an honest protection report), with

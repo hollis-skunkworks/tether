@@ -126,7 +126,7 @@ func (l *Launcher) receipt(st Status, en ledger.Launch, replayed bool) Receipt {
 			rc.FirstTurn.State = string(t.State)
 		}
 	}
-	rc.Controls = Capabilities("acp", st.Steering)
+	rc.Controls = Capabilities("acp", l.h.steerOffered(st.ID, st.Steering))
 	return rc
 }
 
@@ -234,7 +234,7 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"session": id, "transport": "acp", "controls": Capabilities("acp", st.Steering)})
+		writeJSON(w, 200, map[string]any{"session": id, "transport": "acp", "controls": Capabilities("acp", l.h.steerOffered(st.ID, st.Steering))})
 	})
 	mux.HandleFunc("GET /sessions/{id}/checkpoints", func(w http.ResponseWriter, r *http.Request) {
 		st, err := l.h.Status(r.PathValue("id"))

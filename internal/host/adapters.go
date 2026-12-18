@@ -28,8 +28,9 @@ var adapterProfiles = map[string]adapterProfile{
 	// codex-acp (agentclientprotocol/codex-acp): modes read-only, workspace-write, agent,
 	// agent-full-access; options model, reasoning_effort. NO_BROWSER keeps it from offering a
 	// browser login on a headless host (it uses the account in CODEX_HOME).
+	// It serves _session/steering with idleBehavior promptRequired (v2.12.1 advertises it).
 	"codex": {Provider: "codex-acp", ModelOption: "model", EffortOption: "reasoning_effort", AskMode: "read-only",
-		Env: []string{"NO_BROWSER=1"}},
+		Env: []string{"NO_BROWSER=1"}, Steering: true},
 }
 
 // profileFor is the profile of a seat's adapter; an unknown adapter is driven as plain ACP.

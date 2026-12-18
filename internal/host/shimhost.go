@@ -3,10 +3,12 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +20,9 @@ import (
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/seats"
 )
+
+// maxSocketPath is the longest unix socket path bind accepts (sun_path less its NUL).
+var maxSocketPath = map[bool]int{true: 103, false: 107}[runtime.GOOS == "darwin"]
 
 // Agents that outlive the host. With Config.Shim set, each agent runs under a shim (package
 // shim): the host speaks ACP to it over a unix socket, and on shutdown it lets go instead of
@@ -49,6 +54,9 @@ func (s *session) spawnShim(rec Record, workdir string, cmd, env []string, logf 
 		return nil, err
 	}
 	sock := filepath.Join(dir, rec.ID+".sock")
+	if len(sock) > maxSocketPath {
+		return nil, fmt.Errorf("%w: the shim socket path is %d bytes and unix sockets allow %d; use a shorter shim_dir or label", ErrInvalid, len(sock), maxSocketPath)
+	}
 	journal := filepath.Join(dir, rec.ID+".journal")
 	args := append([]string{}, s.h.cfg.ShimLauncher...)
 	args = append(args, s.h.cfg.Shim...)
@@ -74,7 +82,10 @@ func (s *session) spawnShim(rec Record, workdir string, cmd, env []string, logf 
 	}
 	if c == nil {
 		_ = x.Process.Kill()
-		return nil, fmt.Errorf("the shim did not come up: %v", err)
+		if err == nil {
+			err = errors.New("no socket within 15s; see the session log")
+		}
+		return nil, fmt.Errorf("the shim did not come up: %w", err)
 	}
 	pid := 0
 	if len(s.h.cfg.ShimLauncher) == 0 {

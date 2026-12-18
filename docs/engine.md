@@ -131,8 +131,8 @@ must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
 |---|---|
 | `GET` (the session), `GET /capabilities`, `GET /checkpoints`, `GET /turns`, `GET /turns/{turn}` | Observation never wakes or launches. |
 | `POST /start` | Starts a prepared or stopped session. |
-| `POST /wake` | Makes an existing resumable session ready: `already_running` or `started`. It never creates a session, and refuses while prepared or while recovery is open. |
-| `POST /send {text, client_request_id?, mode?: now\|queue\|steer, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP steering) and is `unsupported` if the agent did not advertise it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
+| `POST /wake` | Makes an existing resumable session ready: `already_running` or `started`. It never creates a session, and refuses while prepared or while recovery is open. Like `start`, it resumes the queue: input queued while the session was stopped (a stop pauses the queue, so a queued send never restarts a stopped session on its own) is delivered once it runs. |
+| `POST /send {text, client_request_id?, mode?: now\|queue\|steer, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP `_session/steering`, promptRequired) and never opens a turn: `409 no_active_run` with nothing running, `409 unsupported` if the agent did not advertise steering (claude-agent-acp and codex-acp do). `/chat/v1` send now (`delivery: "now"`) is the same steer, and `409 steer_unsupported` for an agent that cannot take it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
 | `POST /nudge {text, client_request_id?}` | Explicit queued input with a receipt. |
 | `POST /interrupt {run_id?, expected_incarnation?}` | Cancels only the targeted run. Pending input stays queued and the queue is paused (reported). `POST /start` resumes draining. |
 | `PUT /hold {hold}` | Pauses or resumes admission at an idle point. |
