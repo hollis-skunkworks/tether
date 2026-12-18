@@ -114,10 +114,13 @@ const (
 
 // Host owns the sessions.
 type Host struct {
-	installMu  sync.RWMutex // serialize workspace edits with session creation and explicit lifecycle operations
-	surfaceKey *surfaceKey
-	namesMu    sync.Mutex
-	names      map[string]string // the owner's names for seats (names.go)
+	installMu sync.RWMutex // serialize workspace edits with session creation and explicit lifecycle operations
+	// readiness adds runtime probes (the mailbox) to GET /launch/v1/sessions/{id}/readiness.
+	readinessMu sync.Mutex
+	readiness   ReadinessSource
+	surfaceKey  *surfaceKey
+	namesMu     sync.Mutex
+	names       map[string]string // the owner's names for seats (names.go)
 
 	cfg     Config
 	log     *slog.Logger

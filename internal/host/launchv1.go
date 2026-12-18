@@ -237,6 +237,16 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, map[string]any{"session": id, "transport": "acp", "controls": Capabilities("acp", l.h.steerOffered(st.ID, st.Steering))})
 	})
+	// The capability matrix (CW-20261218-0056): what the session can prove it can do (inbox, receipt,
+	// reply, wake from runtime probes; read and post are Ops's to prove with the session's own token).
+	mux.HandleFunc("GET /sessions/{id}/readiness", func(w http.ResponseWriter, r *http.Request) {
+		v, err := l.h.Readiness(r.PathValue("id"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, v)
+	})
 	mux.HandleFunc("GET /sessions/{id}/checkpoints", func(w http.ResponseWriter, r *http.Request) {
 		st, err := l.h.Status(r.PathValue("id"))
 		if err != nil {

@@ -262,6 +262,9 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	h.SetService(svc)
+	if err := startMailbox(ctx, app, bus, h); err != nil {
+		return err
+	}
 	registerTools(app, h)
 
 	routes := h.SessionHandler(stopChatStreams(ch))

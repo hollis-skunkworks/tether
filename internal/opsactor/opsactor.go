@@ -55,6 +55,11 @@ type Config struct {
 	// Gateway, when set, also keeps a token for the MCP gateway in <StateRoot>/actors/<id>/out/
 	// gateway.token (path exported as MCP_GATEWAY_TOKEN_FILE), for the session's own MCP connections.
 	Gateway *Gateway `json:"gateway,omitempty"`
+	// Messaging, when set, keeps the session's own Messaging token (default audience messaging; scopes
+	// e.g. messaging.agent,messaging.read) in out/messaging.token, exported as MESSAGING_TOKEN_FILE with
+	// MESSAGING_SESSION (the session id) and MESSAGING_URL (Messaging.URL). The runtime's mailbox pump
+	// and the agent's messaging MCP use it (CW-20261218-0056/0057). Same grant path as the gateway.
+	Messaging *Gateway `json:"messaging,omitempty"`
 }
 
 // Gateway is the session's second audience. The session requests the grant itself, once, with its own
@@ -62,16 +67,40 @@ type Config struct {
 // `actor hold` on the same state dir keeps the token. Only the ops holder revokes: revoking the
 // session's credential family ends both tokens.
 type Gateway struct {
-	Audience string `json:"audience,omitempty"` // default mcp-gateway
+	Audience string `json:"audience,omitempty"` // default mcp-gateway (messaging for Config.Messaging)
 	Scopes   string `json:"scopes"`             // e.g. mcp-gateway.use,mcp-gateway.ops.read
 	TTL      string `json:"ttl,omitempty"`      // grant lifetime, default 24h (the launch lease)
+	// URL is exported to the agent (MESSAGING_URL) for the messaging audience; unused for the gateway.
+	URL string `json:"url,omitempty"`
 }
 
-func (g *Gateway) audience() string {
-	if g.Audience == "" {
-		return "mcp-gateway"
+// extra is one audience the session holds beside ops, with its own grant marker, token, status and
+// holder key; all share the session's parent and credential family.
+type extra struct {
+	name       string // gateway | messaging: file and key names
+	defaultAud string
+	tokenEnv   string
+	purpose    string
+	g          *Gateway
+}
+
+func (e extra) audience() string {
+	if e.g.Audience == "" {
+		return e.defaultAud
 	}
-	return g.Audience
+	return e.g.Audience
+}
+
+// extras are the configured audiences beside ops, in a fixed order.
+func (c Config) extras() []extra {
+	var out []extra
+	if c.Gateway != nil {
+		out = append(out, extra{name: "gateway", defaultAud: "mcp-gateway", tokenEnv: "MCP_GATEWAY_TOKEN_FILE", purpose: "mcp gateway", g: c.Gateway})
+	}
+	if c.Messaging != nil {
+		out = append(out, extra{name: "messaging", defaultAud: "messaging", tokenEnv: "MESSAGING_TOKEN_FILE", purpose: "messaging", g: c.Messaging})
+	}
+	return out
 }
 
 // sessionParent is where `actor hold` keeps the session's rotating parent credential in its state dir.
@@ -82,8 +111,10 @@ func (c Config) Valid() error {
 	if c.WardenCmd == "" || c.WardenURL == "" || c.AgentCredential == "" || c.AgentSub == "" || c.StateRoot == "" {
 		return errors.New("ops_actor needs warden_cmd, warden_url, agent_credential, agent_sub and state_root")
 	}
-	if c.Gateway != nil && strings.TrimSpace(c.Gateway.Scopes) == "" {
-		return errors.New("ops_actor.gateway needs scopes")
+	for _, e := range c.extras() {
+		if strings.TrimSpace(e.g.Scopes) == "" {
+			return fmt.Errorf("ops_actor.%s needs scopes", e.name)
+		}
 	}
 	return nil
 }
@@ -118,15 +149,23 @@ func (c Config) tokenFile(id string) string { return filepath.Join(c.dir(id), "o
 func (c Config) statusFile(id string) string {
 	return filepath.Join(c.dir(id), "out", "status.json")
 }
-func (c Config) gatewayTokenFile(id string) string {
-	return filepath.Join(c.dir(id), "out", "gateway.token")
+func (c Config) gatewayTokenFile(id string) string { return c.extraTokenFile("gateway", id) }
+
+// MessagingTokenFile is where the session's Messaging token is kept (the runtime's mailbox reads it).
+func (c Config) MessagingTokenFile(id string) string { return c.extraTokenFile("messaging", id) }
+
+func (c Config) extraTokenFile(name, id string) string {
+	return filepath.Join(c.dir(id), "out", name+".token")
 }
-func (c Config) gatewayGranted(id string) string {
-	return filepath.Join(c.dir(id), "state", "gateway.granted")
+func (c Config) extraGranted(name, id string) string {
+	return filepath.Join(c.dir(id), "state", name+".granted")
+}
+func (c Config) extraStatusFile(name, id string) string {
+	return filepath.Join(c.dir(id), "out", name+"-status.json")
 }
 
-// gatewayKey names the gateway holder in Holder.running.
-func gatewayKey(id string) string { return id + "#gateway" }
+// extraKey names an extra audience's holder in Holder.running.
+func extraKey(name, id string) string { return id + "#" + name }
 
 // PreStart implements lifecycle.PreStartHook.
 func (h *Holder) PreStart(ctx context.Context, p lifecycle.PreStart) (map[string]string, error) {
@@ -157,14 +196,20 @@ done:
 	if c.OpsURL != "" {
 		env["OPS_URL"] = c.OpsURL
 	}
-	if c.Gateway != nil {
+	for _, e := range c.extras() {
 		// The path is exported even when the grant failed: the MCP bridge names a missing token file
 		// in its 401, which is the clearest place for the agent to see it.
-		env["MCP_GATEWAY_TOKEN_FILE"] = c.gatewayTokenFile(p.Session)
-		if err := h.ensureGatewayGrant(ctx, c, p.Seat, p.Session); err != nil {
-			h.log().Warn("no mcp-gateway grant; the session's gateway MCP servers will be refused", "session", p.Session, "err", err)
-		} else if err := h.startGateway(c, p.Seat, p.Session); err != nil {
-			h.log().Warn("mcp-gateway token holder did not start", "session", p.Session, "err", err)
+		env[e.tokenEnv] = c.extraTokenFile(e.name, p.Session)
+		if e.name == "messaging" {
+			env["MESSAGING_SESSION"] = p.Session
+			if e.g.URL != "" {
+				env["MESSAGING_URL"] = e.g.URL
+			}
+		}
+		if err := h.ensureGrant(ctx, c, e, p.Seat, p.Session); err != nil {
+			h.log().Warn("no "+e.audience()+" grant; the session's "+e.name+" access will be refused", "session", p.Session, "err", err)
+		} else if err := h.startExtra(c, e, p.Seat, p.Session); err != nil {
+			h.log().Warn(e.audience()+" token holder did not start", "session", p.Session, "err", err)
 		}
 	}
 	return env, nil
@@ -186,8 +231,10 @@ func (h *Holder) Handle(ctx context.Context, e lifecycle.Event) error {
 		if err := h.start(c, e.Seat, e.Session); err != nil {
 			return err
 		}
-		if c.Gateway != nil {
-			return h.startGateway(c, e.Seat, e.Session)
+		for _, x := range c.extras() {
+			if err := h.startExtra(c, x, e.Seat, e.Session); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -229,29 +276,27 @@ func (h *Holder) start(c Config, seat, id string) error {
 	return h.spawn(c, id, id, "holder.log", args)
 }
 
-// startGateway runs the session's mcp-gateway holder unless one already runs. It needs the grant
-// (ensureGatewayGrant) and the session's parent from the ops holder's enrollment, on the same state dir.
-func (h *Holder) startGateway(c Config, seat, id string) error {
-	if c.Gateway == nil {
-		return nil
-	}
-	if _, err := os.Stat(c.gatewayGranted(id)); err != nil {
+// startExtra runs the session's holder for an extra audience (gateway, messaging) unless one already
+// runs. It needs the grant (ensureGrant) and the session's parent from the ops holder's enrollment, on
+// the same state dir.
+func (h *Holder) startExtra(c Config, e extra, seat, id string) error {
+	if _, err := os.Stat(c.extraGranted(e.name, id)); err != nil {
 		return nil // never granted: nothing to hold
 	}
 	dir := c.dir(id)
 	args := []string{"actor", "hold", "--url", c.WardenURL, "--credential", c.AgentCredential,
-		"--sub", c.sub(seat, id), "--parent", c.AgentSub, "--display", seat + " session " + id + " (gateway)",
-		"--state-dir", filepath.Join(dir, "state"), "--token-out", c.gatewayTokenFile(id),
-		"--status-file", c.gatewayStatusFile(id),
-		"--audience", c.Gateway.audience(), "--scope", c.Gateway.Scopes,
-		"--purpose", "launched seat session " + seat + "/" + id + " (mcp gateway)"}
-	return h.spawn(c, gatewayKey(id), id, "gateway-holder.log", args)
+		"--sub", c.sub(seat, id), "--parent", c.AgentSub, "--display", seat + " session " + id + " (" + e.name + ")",
+		"--state-dir", filepath.Join(dir, "state"), "--token-out", c.extraTokenFile(e.name, id),
+		"--status-file", c.extraStatusFile(e.name, id),
+		"--audience", e.audience(), "--scope", e.g.Scopes,
+		"--purpose", "launched seat session " + seat + "/" + id + " (" + e.purpose + ")"}
+	return h.spawn(c, extraKey(e.name, id), id, e.name+"-holder.log", args)
 }
 
-// ensureGatewayGrant files the session's own grant request for the gateway audience, once (a marker
-// in its state dir records it), with the session's parent credential that the ops holder enrolled.
-func (h *Holder) ensureGatewayGrant(ctx context.Context, c Config, seat, id string) error {
-	marker := c.gatewayGranted(id)
+// ensureGrant files the session's own grant request for an extra audience, once (a marker in its
+// state dir records it), with the session's parent credential that the ops holder enrolled.
+func (h *Holder) ensureGrant(ctx context.Context, c Config, e extra, seat, id string) error {
+	marker := c.extraGranted(e.name, id)
 	if _, err := os.Stat(marker); err == nil {
 		return nil
 	}
@@ -259,15 +304,15 @@ func (h *Holder) ensureGatewayGrant(ctx context.Context, c Config, seat, id stri
 	if _, err := os.Stat(parent); err != nil {
 		return fmt.Errorf("the session is not enrolled yet (%s): %w", sessionParent, err)
 	}
-	ttl := c.Gateway.TTL
+	ttl := e.g.TTL
 	if ttl == "" {
 		ttl = "24h"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.WardenCmd, "request", "--url", c.WardenURL, "--credential", parent, //nolint:gosec // G204: the operator-configured warden CLI
-		"--audience", c.Gateway.audience(), "--scope", c.Gateway.Scopes, "--ttl", ttl,
-		"--purpose", "launched seat session "+seat+"/"+id+" (mcp gateway)")
+		"--audience", e.audience(), "--scope", e.g.Scopes, "--ttl", ttl,
+		"--purpose", "launched seat session "+seat+"/"+id+" ("+e.purpose+")")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("warden request: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
@@ -321,7 +366,7 @@ func (h *Holder) spawn(c Config, key, id, logName string, args []string) error {
 
 // stop ends the session's holders: no more renewals. Tokens already issued expire on their own.
 func (h *Holder) stop(c Config, id string) {
-	for _, key := range []string{id, gatewayKey(id)} {
+	for _, key := range []string{id, extraKey("gateway", id), extraKey("messaging", id)} {
 		h.mu.Lock()
 		cmd := h.running[key]
 		h.mu.Unlock()
@@ -330,7 +375,9 @@ func (h *Holder) stop(c Config, id string) {
 		}
 	}
 	_ = os.Remove(c.tokenFile(id))
-	_ = os.Remove(c.gatewayTokenFile(id))
+	for _, name := range []string{"gateway", "messaging"} {
+		_ = os.Remove(c.extraTokenFile(name, id))
+	}
 }
 
 // revoke ends a closed session's credentials for good. Nothing to do when no token was ever issued.
@@ -346,23 +393,23 @@ func (h *Holder) revoke(ctx context.Context, c Config, seat, id string) error {
 		return fmt.Errorf("revoke session ops credentials: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
 	}
 	h.log().Info("session ops credentials revoked", "session", id)
-	if c.Gateway != nil {
-		return h.revokeGateway(ctx, c, seat, id)
+	for _, e := range c.extras() {
+		if err := h.revokeExtra(ctx, c, e, seat, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // gatewayStatusFile is the gateway holder's status (identifiers only, like status.json).
-func (c Config) gatewayStatusFile(id string) string {
-	return filepath.Join(c.dir(id), "out", "gateway-status.json")
-}
+func (c Config) gatewayStatusFile(id string) string { return c.extraStatusFile("gateway", id) }
 
-// revokeGateway closes the gateway holder's record after the ops revoke (CW-20261218-0045). Both
-// holders share the session's parent, so normally one credential family: the ops revoke already denied
-// the gateway token, and its status is marked revoked (with the time) without another Warden call. A
-// gateway token in a different family is revoked through Warden like the ops one.
-func (h *Holder) revokeGateway(ctx context.Context, c Config, seat, id string) error {
-	gwPath := c.gatewayStatusFile(id)
+// revokeExtra closes an extra holder's record after the ops revoke (CW-20261218-0045). The holders
+// share the session's parent, so normally one credential family: the ops revoke already denied the
+// token, and its status is marked revoked (with the time) without another Warden call. A token in a
+// different family is revoked through Warden like the ops one.
+func (h *Holder) revokeExtra(ctx context.Context, c Config, e extra, seat, id string) error {
+	gwPath := c.extraStatusFile(e.name, id)
 	gw, err := readStatus(gwPath)
 	if err != nil || gw["state"] == "revoked" || gw["family"] == nil || gw["family"] == "" {
 		return nil // no gateway token was ever issued, or it is already closed
@@ -383,9 +430,9 @@ func (h *Holder) revokeGateway(ctx context.Context, c Config, seat, id string) e
 	cmd := exec.CommandContext(ctx, c.WardenCmd, "actor", "revoke", "--url", c.WardenURL, "--sub", c.sub(seat, id), //nolint:gosec // G204: the operator-configured warden CLI
 		"--state-dir", filepath.Join(c.dir(id), "state"), "--status-file", gwPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("revoke session gateway credentials: %w: %s", err, clip(strings.TrimSpace(string(out)), 300))
+		return fmt.Errorf("revoke session %s credentials: %w: %s", e.name, err, clip(strings.TrimSpace(string(out)), 300))
 	}
-	h.log().Info("session gateway credentials revoked", "session", id)
+	h.log().Info("session "+e.name+" credentials revoked", "session", id)
 	return nil
 }
 
