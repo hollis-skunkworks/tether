@@ -21,7 +21,7 @@ POST /launch/v1/sessions
 | Field | Meaning |
 |---|---|
 | `launch_id` | Optional retry key, see below. Without one, every call starts a fresh instance. |
-| `runtime` | `{adapter, transport?: acp\|terminal, label?, model?, effort?, permission_mode?, require_mode?, env?, env_files?, mcp_config?, strict_mcp?}`. `adapter` names a `tether.adapters` entry. `env` is non-secret. `env_files` maps a variable to a host-local file, so a credential reaches the agent without being in the request. `label` (default: the adapter) prefixes the session id. |
+| `runtime` | `{adapter, transport?: acp\|terminal, label?, model?, effort?, permission_mode?, require_mode?, env?, env_files?, mcp_config?, strict_mcp?}`. `adapter` names a `tether.adapters` entry. `env` is non-secret. `env_files` maps a variable to a host-local file, so a credential reaches the agent without being in the request. `label` (default: the adapter) prefixes the session id. `mcp_config: "session"` gives the agent the host's trusted `session_mcp` set, strict (see Session MCP). |
 | `seat` | Instead of `runtime`: launch a rendered seat (legacy configuration). |
 | `workspace` | `{mode: new\|prepared\|staged, source?, staging?, resources?, exclude?, require_enforced?}`, see Workspaces. |
 | `context` | Up to 8 one-line caller references (`workstream_id`, `correlation_id`, `job`, ...). The agent gets them as `TETHER_<NAME>`. They have no meaning to Tether. |
@@ -229,7 +229,24 @@ tether:
   staging_root: ""                     # default <root>/staging
   journal: {max_entries: 50000, max_bytes: 67108864}
   events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
+  session_mcp: /path/to/session-mcp.json   # for runtime.mcp_config "session"
 ```
+
+**Session MCP.** A launched session gets MCP servers with `runtime.mcp_config: "session"`: the host's
+`session_mcp` file (`.mcp.json` shape), strict, so the agent sees only that set. A launch that asks for it
+on a host without the setting is `400`. The file is trusted host configuration, and its servers must
+authenticate as the session, never as a seat: do not reuse `default_mcp`, whose servers use the seat's
+identity and rotating parent. `${VAR}` in a server's command, args, env values, url and headers is
+expanded from the session's own environment, for `MCP_GATEWAY_TOKEN_FILE`, `OPS_TOKEN_FILE`, `OPS_URL`,
+`HOME`, `TMPDIR` and `TETHER_*` only; any other or unset name fails the start, naming it. With the
+ops_actor `gateway` setting (docs/ops-actor-tokens.md), for example:
+
+```json
+{"mcpServers": {"ops": {"command": "/srv/data/agent-system/bin/mcp-http-stdio",
+  "args": ["<the gateway MCP URL>", "--token-file", "${MCP_GATEWAY_TOKEN_FILE}"]}}}
+```
+
+`mcp-http-stdio --token-file` (agent-system 8cf385f) re-reads the rotating token before expiry and on a 401.
 
 `max_concurrent` is accepted but refuses nothing; the host logs a warning.
 

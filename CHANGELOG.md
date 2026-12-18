@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **MCP for launched sessions (CW-20261218-0011, pilot 0014 gap 3).** `runtime.mcp_config: "session"`
+  gives a seat-less session the host's trusted `session_mcp` set (strict), with `${VAR}` expanded from
+  the session's own environment (allow-listed names; anything else fails the start). The ops_actor
+  holder can keep a per-session MCP gateway token (`gateway` setting): one self-grant request, a second
+  holder on the same state dir, `MCP_GATEWAY_TOKEN_FILE` exported. Pairs with `mcp-http-stdio
+  --token-file` (agent-system 8cf385f).
+
 - **Wake and steering parity (CW-20261218-0011).** Wake resumes a stopped session's paused queue like
   start, so Ops and monitor messages queued while it was stopped are delivered (they stayed queued
   until an owner start). `/chat/v1` send now to an agent that cannot steer answers

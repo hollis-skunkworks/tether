@@ -50,6 +50,11 @@ type Config struct {
 	// Adapters maps launch.json acp.adapter to the command that runs it.
 	Adapters map[string][]string
 	Logger   *slog.Logger
+	// SessionMCP is a trusted host-local .mcp.json for launched (seat-less) sessions that ask for
+	// runtime.mcp_config "session". Its servers must authenticate as the session itself, with the
+	// token files the session's environment names (for example ${MCP_GATEWAY_TOKEN_FILE}); never put
+	// a seat's own identity or credentials in it.
+	SessionMCP string
 	// SurfaceMCP is the Surface app's MCP endpoint (e.g. http://127.0.0.1:8190/mcp). When set,
 	// every session gets the Surface tools its seat is granted, through this host's proxy.
 	SurfaceMCP string
@@ -514,6 +519,9 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 		}
 		if cmd := h.cfg.Adapters[lo.Spec.Adapter]; len(cmd) == 0 {
 			return Status{}, fmt.Errorf("%w: adapter %q is not configured on this host", ErrInvalid, lo.Spec.Adapter)
+		}
+		if lo.Spec.MCPConfig == SessionMCPConfig && h.cfg.SessionMCP == "" {
+			return Status{}, fmt.Errorf("%w: runtime.mcp_config %q needs the host setting session_mcp", ErrInvalid, SessionMCPConfig)
 		}
 		seatID, lo.Instance = label, true
 		seat = lo.Spec.seatOf(label, "")
