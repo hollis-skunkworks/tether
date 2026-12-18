@@ -292,6 +292,18 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 		})
 	}
 	ctl("POST /sessions/{id}/start", func(w http.ResponseWriter, r *http.Request, id string, b controlBody) {
+		if len(b.Context) > 0 {
+			if err := l.h.SetLaunchContext(id, b.Context); err != nil {
+				code, status := "invalid_request", http.StatusBadRequest
+				if errors.Is(err, ErrContextConflict) {
+					code, status = "context_conflict", http.StatusConflict
+				} else if errors.Is(err, chat.ErrNotFound) {
+					code, status = "not_found", http.StatusNotFound
+				}
+				writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
+				return
+			}
+		}
 		st, err := l.h.Start(id)
 		if err != nil {
 			if en, ok := l.owner(id); ok {
@@ -458,6 +470,9 @@ type controlBody struct {
 	Sender          string     `json:"sender"`
 	Outcome         string     `json:"outcome"`
 	GraceSeconds    int        `json:"grace_seconds"`
+	// Context (start only) adds launch context before the session's first start, for example the
+	// launch's own correlation_id once the launcher has registered it.
+	Context map[string]string `json:"context"`
 }
 
 func (l *Launcher) receiptOf(id string) Receipt {

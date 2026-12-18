@@ -82,7 +82,10 @@ type settings struct {
 	// approvals: "allow" (default) answers permission requests with allow and logs them, refusing the
 	// hard floor; "ask" sends every request the floor does not refuse to the approvals queue.
 	// DefaultMCP is this machine's tool set for created agents, in .mcp.json shape.
-	DefaultMCP string           `json:"default_mcp"`
+	DefaultMCP string `json:"default_mcp"`
+	// SessionMCP is the trusted .mcp.json for launched sessions that ask for runtime.mcp_config
+	// "session" (docs/engine.md): servers that authenticate as the session, never as a seat.
+	SessionMCP string           `json:"session_mcp"`
 	Approvals  string           `json:"approvals"`
 	AskSeats   []string         `json:"ask_seats"`
 	Floor      host.FloorConfig `json:"floor"`
@@ -189,6 +192,7 @@ func serve(ctx context.Context, app *module.App) error {
 		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
+		SessionMCP: cfg.SessionMCP,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()

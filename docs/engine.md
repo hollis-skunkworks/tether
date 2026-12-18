@@ -21,13 +21,13 @@ POST /launch/v1/sessions
 | Field | Meaning |
 |---|---|
 | `launch_id` | Optional retry key, see below. Without one, every call starts a fresh instance. |
-| `runtime` | `{adapter, transport?: acp\|terminal, label?, model?, effort?, permission_mode?, require_mode?, env?, env_files?, mcp_config?, strict_mcp?}`. `adapter` names a `tether.adapters` entry. `env` is non-secret. `env_files` maps a variable to a host-local file, so a credential reaches the agent without being in the request. `label` (default: the adapter) prefixes the session id. |
+| `runtime` | `{adapter, transport?: acp\|terminal, label?, model?, effort?, permission_mode?, require_mode?, env?, env_files?, mcp_config?, strict_mcp?}`. `adapter` names a `tether.adapters` entry. `env` is non-secret. `env_files` maps a variable to a host-local file, so a credential reaches the agent without being in the request. `label` (default: the adapter) prefixes the session id. `mcp_config: "session"` gives the agent the host's trusted `session_mcp` set, strict (see Session MCP). |
 | `seat` | Instead of `runtime`: launch a rendered seat (legacy configuration). |
 | `workspace` | `{mode: new\|prepared\|staged, source?, staging?, resources?, exclude?, require_enforced?}`, see Workspaces. |
 | `context` | Up to 8 one-line caller references (`workstream_id`, `correlation_id`, `job`, ...). The agent gets them as `TETHER_<NAME>`. They have no meaning to Tether. |
 | `start` | Default `true`. `false` prepares the session without starting it: the receipt carries the session id, and `POST /sessions/{id}/start` starts it after the caller has supplied credentials or bindings. |
 | `predecessor`, `handoff` | A successor launch, see Changing model, provider or machine. |
-| `first_turn` | `{text \| file, client_request_id?}` is delivered once the session starts. The turn is persisted in the turn ledger under `client_request_id` (default: the `launch_id`) before it is submitted. `file` is read from the session's own work tree, so a private assignment planted in a prepared or staged workspace reaches the agent verbatim and never passes through the caller. A retried launch never delivers it twice. The receipt shows `first_turn {turn_id, state}`. The text is resolved before the agent starts: a missing, empty or oversized file fails the launch with `422 first_turn_unavailable` (launch `failed`, session archived) and no process runs. |
+| `first_turn` | `{text \| file, client_request_id?}` is delivered once the session starts. The turn is persisted in the turn ledger under `client_request_id` (default: the `launch_id`) before it is submitted. `file` is read from the session's own work tree, so a private assignment planted in a prepared or staged workspace reaches the agent verbatim and never passes through the caller. A retried launch never delivers it twice. The receipt shows `first_turn {turn_id, state}`. With `start: false` the first turn is accepted and `queued` at launch and runs only after `POST /start`. The text is resolved before the agent starts: a missing, empty or oversized file fails the launch with `422 first_turn_unavailable` (launch `failed`, session archived) and no process runs. |
 | `wait_seconds` | How long the call waits for the first start (default 25, at most 60). It is not part of the request's identity. |
 
 The seat route `POST /launch/v1/seats/{seat}/sessions` (Ops today) takes the same optional
@@ -130,7 +130,7 @@ must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
 | Route (`/launch/v1/sessions/{id}/...`) | Behavior |
 |---|---|
 | `GET` (the session), `GET /capabilities`, `GET /checkpoints`, `GET /turns`, `GET /turns/{turn}` | Observation never wakes or launches. |
-| `POST /start` | Starts a prepared or stopped session. |
+| `POST /start {context?}` | Starts a prepared or stopped session. `context` adds launch context before the session's first start: a retried start may repeat a value; a different value, or any new key after the session has started, is `409 context_conflict`. Entries reach the agent as `TETHER_<KEY>`. |
 | `POST /wake` | Makes an existing resumable session ready: `already_running` or `started`. It never creates a session, and refuses while prepared or while recovery is open. Like `start`, it resumes the queue: input queued while the session was stopped (a stop pauses the queue, so a queued send never restarts a stopped session on its own) is delivered once it runs. |
 | `POST /send {text, client_request_id?, mode?: now\|queue\|steer, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP `_session/steering`, promptRequired) and never opens a turn: `409 no_active_run` with nothing running, `409 unsupported` if the agent did not advertise steering (claude-agent-acp and codex-acp do). `/chat/v1` send now (`delivery: "now"`) is the same steer, and `409 steer_unsupported` for an agent that cannot take it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
 | `POST /nudge {text, client_request_id?}` | Explicit queued input with a receipt. |
@@ -142,6 +142,16 @@ must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
 | `POST /reboot {checkpoint?, expected_incarnation?}` | Rebuilds the runtime from configuration with a fresh native context. Keeps the workspace, queue and conversation. The checkpoint's handoff is given on the first turn. |
 | `POST /recover {action: reattach\|takeover\|restore}` | See Recovery. |
 | `DELETE` | Archive (close). |
+
+**Binding a launch before it runs (two-phase launch).** A launcher that registers its own record of the
+launch (for example a Registry correlation, which needs the session id) does:
+1. `POST /sessions {launch_id, start: false, context: {parent_correlation_id, ...}, first_turn}`;
+2. register, with the returned `id`;
+3. `POST /sessions/{id}/start {context: {correlation_id: <own>}}`.
+The agent then starts with `TETHER_CORRELATION_ID` (the launch's own) and `TETHER_PARENT_CORRELATION_ID`, and
+the first turn runs after the registration. A failure between 1 and 3 closes the unstarted session
+(`DELETE`); every step is retried with the same `launch_id`.
+
 
 **Capabilities.** `controls` maps every operation to `supported` or `unsupported: <reason>` per
 transport. ACP sessions have no `resize` or raw input. Terminal sessions have no turns, queue,
@@ -229,7 +239,24 @@ tether:
   staging_root: ""                     # default <root>/staging
   journal: {max_entries: 50000, max_bytes: 67108864}
   events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
+  session_mcp: /path/to/session-mcp.json   # for runtime.mcp_config "session"
 ```
+
+**Session MCP.** A launched session gets MCP servers with `runtime.mcp_config: "session"`: the host's
+`session_mcp` file (`.mcp.json` shape), strict, so the agent sees only that set. A launch that asks for it
+on a host without the setting is `400`. The file is trusted host configuration, and its servers must
+authenticate as the session, never as a seat: do not reuse `default_mcp`, whose servers use the seat's
+identity and rotating parent. `${VAR}` in a server's command, args, env values, url and headers is
+expanded from the session's own environment, for `MCP_GATEWAY_TOKEN_FILE`, `OPS_TOKEN_FILE`, `OPS_URL`,
+`HOME`, `TMPDIR` and `TETHER_*` only; any other or unset name fails the start, naming it. With the
+ops_actor `gateway` setting (docs/ops-actor-tokens.md), for example:
+
+```json
+{"mcpServers": {"ops": {"command": "/srv/data/agent-system/bin/mcp-http-stdio",
+  "args": ["<the gateway MCP URL>", "--token-file", "${MCP_GATEWAY_TOKEN_FILE}"]}}}
+```
+
+`mcp-http-stdio --token-file` (agent-system 8cf385f) re-reads the rotating token before expiry and on a 401.
 
 `max_concurrent` is accepted but refuses nothing; the host logs a warning.
 
