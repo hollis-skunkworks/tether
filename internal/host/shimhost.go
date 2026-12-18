@@ -199,11 +199,15 @@ func (s *session) reattachGrant(rec Record, seat seats.Seat) seatsTools {
 // can be restored from durable state on request (a start, a turn or recover {action: restore}).
 func (s *session) recordLoss(rec Record, dialErr error) {
 	pid := rec.Shim.PID
+	if pid == 0 {
+		// A shim from before pids were recorded: find it by the socket it was started with.
+		pid = shimPIDFor(rec.Shim.Socket)
+	}
 	alive, checked := processAlive(pid, rec.Shim.Socket)
 	if pid == 0 {
-		// No pid was recorded (a shim from before this version): the socket file is the only evidence.
-		_, serr := os.Stat(rec.Shim.Socket)
-		alive, checked = serr == nil, serr == nil || os.IsNotExist(serr)
+		// No process names this socket. That is a confirmed loss only where /proc can be read.
+		_, perr := os.Stat("/proc/self/cmdline")
+		alive, checked = false, perr == nil
 	}
 	state := "lost"
 	if alive || !checked {

@@ -212,10 +212,14 @@ func (l *Launcher) Handler() http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]any{"result": "held", "code": "maintenance_hold", "message": "the session is held for maintenance; the turn was not accepted", "session": result.Session})
 		case errors.Is(err, ErrConflict):
 			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "session_closed", "message": "the session is closed", "session": result.Session})
+		case errors.Is(err, ErrQueueFull):
+			// Same code as before the turn ledger (ErrLimit, 409 session_limit) so callers keep working.
+			writeJSON(w, http.StatusConflict, map[string]any{"result": "refused", "code": "session_limit", "message": err.Error(), "session": result.Session, "turn_id": result.TurnID})
 		case err != nil:
-			writeErr(w, err)
+			code, status, res := sendErr(err)
+			writeJSON(w, status, map[string]any{"result": res, "code": code, "message": err.Error(), "session": result.Session, "turn_id": result.TurnID})
 		default:
-			out := map[string]any{"result": "delivered", "session": result.Session, "queued": result.Queued, "message_id": result.RunID}
+			out := map[string]any{"result": "delivered", "session": result.Session, "queued": result.Queued, "message_id": result.RunID, "turn_id": result.TurnID}
 			if result.Queued {
 				out["result"], out["message_id"] = "queued", result.QueueID
 			}
@@ -538,8 +542,10 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 		l.launchTerminal(w, r, b, en, label, wsReq)
 		return
 	}
+	// With a first turn the session is created held, the turn's text is resolved (a file from the
+	// planted work tree), and only then is the agent started: incomplete input fails before any process.
 	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Context: b.Context, Instance: true, SessionID: en.Session,
-		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start})
+		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
 	if err != nil {
 		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
 		en, _ = l.launches.Get(me, launchID)
@@ -549,7 +555,18 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	}
 	en, _ = l.launches.Transition(me, launchID, ledger.LaunchPrepared, "")
 	if b.FirstTurn != nil {
-		if err := l.deliverFirstTurn(r.Context(), st, launchID, *b.FirstTurn); err != nil {
+		text, err := l.firstTurnText(st, *b.FirstTurn)
+		if err != nil {
+			_ = l.h.ArchiveBy(st.ID, "system")
+			_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, "first_turn: "+err.Error())
+			en, _ = l.launches.Get(me, launchID)
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": "first_turn_unavailable", "message": err.Error(), "launch_id": launchID, "session": st.ID, "launch_state": en.State})
+			return
+		}
+		if s := l.h.session(st.ID); s != nil {
+			s.update(func(r *Record) { r.HoldStart = false })
+		}
+		if err := l.deliverFirstTurn(r.Context(), st, launchID, *b.FirstTurn, text); err != nil {
 			l.h.log.Warn("first turn not delivered", "session", st.ID, "err", err)
 		}
 	}
@@ -662,7 +679,7 @@ func (h *Host) seatSessions(seat string) []string {
 // deliverFirstTurn hands a launch's first turn to its session: accepted in the turn ledger (under
 // client_request_id, default the launch id) before submission, queued behind the start. A file is
 // read from the session's own work tree, never from a caller path.
-func (l *Launcher) deliverFirstTurn(ctx context.Context, st Status, launchID string, ft firstTurnBody) error {
+func (l *Launcher) deliverFirstTurn(ctx context.Context, st Status, launchID string, ft firstTurnBody, text string) error {
 	id := ft.ClientRequestID
 	if id == "" {
 		id = launchID
@@ -670,27 +687,32 @@ func (l *Launcher) deliverFirstTurn(ctx context.Context, st Status, launchID str
 	if s := l.h.session(st.ID); s != nil {
 		s.update(func(r *Record) { r.FirstTurn = id })
 	}
-	text := ft.Text
-	if ft.File != "" {
-		if st.Workspace == nil {
-			return fmt.Errorf("%w: first_turn.file needs a private workspace", ErrInvalid)
-		}
-		root, err := os.OpenRoot(st.Workspace.Work)
-		if err != nil {
-			return err
-		}
-		defer root.Close()
-		f, err := root.Open(ft.File)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
-		if err != nil || len(b) > 1<<20 {
-			return fmt.Errorf("%w: first_turn.file unreadable or larger than 1 MiB", ErrInvalid)
-		}
-		text = string(b)
-	}
 	_, err := l.h.SendToSeatOpts(ctx, st.Seat, SendOpts{Text: text, Session: st.ID, Queue: true, RequestID: id})
 	return err
+}
+
+// firstTurnText resolves a launch's first turn: its text, or a file read from the session's own
+// work tree (never a caller path), at most 1 MiB and not empty.
+func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
+	if ft.File == "" {
+		return ft.Text, nil
+	}
+	if st.Workspace == nil {
+		return "", fmt.Errorf("%w: first_turn.file needs a private workspace", ErrInvalid)
+	}
+	root, err := os.OpenRoot(st.Workspace.Work)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	f, err := root.Open(ft.File)
+	if err != nil {
+		return "", fmt.Errorf("first_turn.file %s: %w", ft.File, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+	if err != nil || len(b) > 1<<20 || strings.TrimSpace(string(b)) == "" {
+		return "", fmt.Errorf("first_turn.file %s is unreadable, empty or larger than 1 MiB", ft.File)
+	}
+	return string(b), nil
 }

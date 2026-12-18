@@ -186,6 +186,15 @@ func (l *Launcher) launchTerminal(w http.ResponseWriter, r *http.Request, b open
 // prepareWorkspace creates a session's private workspace and plants the adapter's runtime seeds.
 func (h *Host) prepareWorkspace(id, adapter string, req workspace.Request) (workspace.Result, error) {
 	res, err := workspace.Prepare(h.cfg.WorkspaceRoot, id, req, h.staging)
+	if errors.Is(err, workspace.ErrExists) && h.session(id) == nil {
+		// A crash between preparing the workspace and persisting the session record (which precedes
+		// any start): no agent ever ran in it. Rebuild it under the reserved id.
+		h.log.Warn("rebuilding a workspace left by an interrupted launch", "session", id)
+		if rerr := workspace.Remove(h.cfg.WorkspaceRoot, id); rerr != nil {
+			return res, rerr
+		}
+		res, err = workspace.Prepare(h.cfg.WorkspaceRoot, id, req, h.staging)
+	}
 	if err != nil {
 		return res, err
 	}

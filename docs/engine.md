@@ -27,7 +27,7 @@ POST /launch/v1/sessions
 | `context` | Up to 8 one-line caller references (`workstream_id`, `correlation_id`, `job`, ...). The agent gets them as `TETHER_<NAME>`. They have no meaning to Tether. |
 | `start` | Default `true`. `false` prepares the session without starting it: the receipt carries the session id, and `POST /sessions/{id}/start` starts it after the caller has supplied credentials or bindings. |
 | `predecessor`, `handoff` | A successor launch, see Changing model, provider or machine. |
-| `first_turn` | `{text \| file, client_request_id?}` is delivered once the session starts. The turn is persisted in the turn ledger under `client_request_id` (default: the `launch_id`) before it is submitted. `file` is read from the session's own work tree, so a private assignment planted in a prepared or staged workspace reaches the agent verbatim and never passes through the caller. A retried launch never delivers it twice. The receipt shows `first_turn {turn_id, state}`. |
+| `first_turn` | `{text \| file, client_request_id?}` is delivered once the session starts. The turn is persisted in the turn ledger under `client_request_id` (default: the `launch_id`) before it is submitted. `file` is read from the session's own work tree, so a private assignment planted in a prepared or staged workspace reaches the agent verbatim and never passes through the caller. A retried launch never delivers it twice. The receipt shows `first_turn {turn_id, state}`. The text is resolved before the agent starts: a missing, empty or oversized file fails the launch with `422 first_turn_unavailable` (launch `failed`, session archived) and no process runs. |
 | `wait_seconds` | How long the call waits for the first start (default 25, at most 60). It is not part of the request's identity. |
 
 The seat route `POST /launch/v1/seats/{seat}/sessions` (Ops today) takes the same optional
@@ -204,6 +204,15 @@ a hold) remains for consumers that want in-place native replacement.
   `POST /v1/events`. Event ids are deterministic per (host, epoch, seq), so a retry is `duplicate`.
   The cursor is in `<root>/data/events-relay.json`. A relay outage never blocks local control.
   Kind mapping: `internal/eventsrelay` package doc.
+
+## Known limits
+
+- **Launch key scope.** `tether.launch` can run any configured adapter with caller-chosen `env`, `env_files`, `mcp_config`, `permission_mode` and host-local `workspace.source`/`resources[].source` paths, as the host user. Under the homelab posture that is the intended trust for a launcher such as Ops. Give the key only to trusted launchers; allowlisted roots are a follow-up.
+- **Shared uid.** Workspaces are private by mode, not by user: one agent can read another's files. `protection.enforced` stays `false`.
+- **Reads by other launchers.** `GET .../checkpoints` (handoff text included) and `.../turns` are readable by any `tether.launch` principal, like `GET /sessions/{id}`.
+- **Run id after reattach.** A turn in flight across a host restart is published under a new run with an empty `active_run`. Interrupt it without `run_id`.
+- **Journal back-pressure.** If the journal subscriber's queue (256) overflows, events are dropped with a log line and no `missed` gap.
+- **Separate counts.** Admission counts ACP and terminal processes separately. `auto-` launch-ledger entries (launches without a `launch_id`) and staged file sets are not pruned yet.
 
 ## Configuration (`tether:` block)
 

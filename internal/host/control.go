@@ -356,7 +356,13 @@ func (h *Host) Recover(id, action string) (Status, error) {
 		if ev.Shim != nil {
 			socket = ev.Shim.Socket
 		}
-		if pid > 0 {
+		if pid == 0 {
+			pid = shimPIDFor(socket)
+		}
+		if pid == 0 {
+			return s.status(), fmt.Errorf("%w: no process could be verified as this session's shim; it may still be running elsewhere: stop it by hand, then recover with restore after a restart", ErrRecovery)
+		}
+		{
 			alive, checked := processAlive(pid, socket)
 			if !checked {
 				return s.status(), fmt.Errorf("%w: cannot verify pid %d is this session's shim", ErrRecovery, pid)

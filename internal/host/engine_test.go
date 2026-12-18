@@ -27,6 +27,7 @@ import (
 
 	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
+	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
 // engineEnv is a host with the launch API behind a stand-in guard (X-Test-Principal).
@@ -416,9 +417,12 @@ func TestEngineRecoveryEvidenceAndTakeover(t *testing.T) {
 	if err := os.Remove(shim.Socket); err != nil {
 		t.Fatal(err)
 	}
+	// A record from before pids were recorded: the host must find the live shim by its socket
+	// argument, never declare it lost.
+	dropShimPID(t, filepath.Join(root, "data", "sessions.json"))
 	second := startHost(t, boot, root, shims)
 	rec := second.h.session(st.ID).record()
-	if rec.Recovery == nil || rec.Recovery.State != "unreachable" || !rec.Recovery.ProcessAlive || rec.Shim == nil {
+	if rec.Recovery == nil || rec.Recovery.State != "unreachable" || !rec.Recovery.ProcessAlive || rec.Shim == nil || rec.Recovery.PID != shim.PID {
 		t.Fatalf("recovery: %+v", rec.Recovery)
 	}
 	if _, err := second.h.Start(st.ID); err == nil || !strings.Contains(err.Error(), "recovery") {
@@ -568,5 +572,78 @@ func TestEngineFirstTurnFromPreparedFile(t *testing.T) {
 		if code, _ := e.do("POST", "/sessions", bad); code != 400 {
 			t.Errorf("%s: %d", name, code)
 		}
+	}
+}
+
+func dropShimPID(t *testing.T, path string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []map[string]any
+	if err := json.Unmarshal(b, &recs); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if sh, ok := r["shim"].(map[string]any); ok {
+			delete(sh, "pid")
+		}
+	}
+	b, _ = json.Marshal(recs)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// F2: a first turn that cannot be resolved fails the launch before any agent process starts.
+func TestEngineMissingFirstTurnFileFailsBeforeStart(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	src := t.TempDir()
+	code, v := e.do("POST", "/sessions", `{"launch_id":"launch-ft-missing",`+workerRuntime+`,"workspace":{"mode":"prepared","source":"`+src+`"},"first_turn":{"file":"docs/task.md"}}`)
+	if code != 422 || v["code"] != "first_turn_unavailable" || v["launch_state"] != "failed" {
+		t.Fatalf("missing file: %d %v", code, v)
+	}
+	st, err := e.h.Status(v["session"].(string))
+	if err != nil || st.StartedAt != nil || st.Incarnation.IsZero() == false || !st.Archived {
+		t.Fatalf("the agent ran or the session stayed open: %+v %v", st, err)
+	}
+}
+
+// F3: a crash after the workspace was prepared but before the session record was persisted
+// completes on the retry under the reserved id.
+func TestEngineInterruptedLaunchRebuildsItsWorkspace(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	body := `{"launch_id":"launch-crash2",` + workerRuntime + `}`
+	var b openBody
+	_ = json.Unmarshal([]byte(body), &b)
+	fp, _ := requestFingerprint(b)
+	en, _, err := e.l.launches.Reserve("agent:ops/a", "launch-crash2", fp, "worker", func() string { return "worker.reserved2" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.prepareWorkspace(en.Session, "claude", workspace.Request{Mode: workspace.ModeNew}); err != nil {
+		t.Fatal(err)
+	}
+	code, rc := e.do("POST", "/sessions", body)
+	if code != 200 || rc["id"] != en.Session || rc["launch_state"] == "failed" {
+		t.Fatalf("retry after a crash mid-preparation: %d %v", code, rc)
+	}
+}
+
+// F1: refusals on the Ops send route are explicit 409s with the turn id, never a 500.
+func TestEngineSeatSendRefusalsAreExplicit(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	_, rc := e.do("POST", "/seats/skills/sessions", `{"launch_id":"launch-sr1"}`)
+	id := rc["id"].(string)
+	e.pid(id)
+	s := e.h.session(id)
+	s.update(func(r *Record) { r.Recovery = &Recovery{State: "unreachable", CheckedAt: time.Now()} })
+	if _, err := e.h.Stop(id); err != nil {
+		t.Fatal(err)
+	}
+	code, v := e.do("POST", "/seats/skills/send", `{"session":"`+id+`","text":"hi","queue":false,"client_request_id":"sr-1"}`)
+	if code != 409 || v["code"] != "recovery_required" || v["turn_id"] != "sr-1" {
+		t.Fatalf("send to an unreachable session: %d %v", code, v)
 	}
 }
