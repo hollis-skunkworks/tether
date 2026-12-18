@@ -1,7 +1,11 @@
 package host
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -489,4 +493,43 @@ func unlockWorkspaces(root string) {
 		}
 		return nil
 	})
+}
+
+// Remote staging: a tar file set uploaded to the target host, digest-verified, immutable, then
+// planted read-only in a launch.
+func TestEngineStagedResourcesReachTheWorkspace(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	body := []byte("do the thing")
+	_ = tw.WriteHeader(&tar.Header{Name: "task.md", Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	sum := sha256.Sum256(buf.Bytes())
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	req, _ := http.NewRequest("POST", e.srv.URL+"/staging?digest="+digest, bytes.NewReader(buf.Bytes()))
+	req.Header.Set("X-Test-Principal", "agent:ops/a")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 || st["ref"] == nil {
+		t.Fatalf("staging: %d %v", resp.StatusCode, st)
+	}
+	code, rc := e.do("POST", "/sessions", `{`+workerRuntime+`,"workspace":{"mode":"new","resources":[{"name":"assignment","staging":"`+st["ref"].(string)+`"}]}}`)
+	if code != 200 {
+		t.Fatalf("launch: %d %v", code, rc)
+	}
+	ws := rc["workspace"].(map[string]any)
+	got, err := os.ReadFile(filepath.Join(ws["resources"].(string), "assignment", "task.md"))
+	if err != nil || string(got) != "do the thing" || ws["resources_digest"] == "" {
+		t.Fatalf("planted resource: %q %v %v", got, err, ws)
+	}
+	bad, _ := http.NewRequest("POST", e.srv.URL+"/staging?digest=sha256:"+strings.Repeat("0", 64), bytes.NewReader(buf.Bytes()))
+	if r, _ := http.DefaultClient.Do(bad); r == nil || r.StatusCode != 422 {
+		t.Fatalf("digest mismatch accepted")
+	}
 }

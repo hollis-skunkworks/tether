@@ -183,8 +183,13 @@ func (h *Host) prepareWorkspace(id, adapter string, req workspace.Request) (work
 func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /sessions", l.create)
 	if l.h.staging != nil {
-		mux.Handle("/staging/", http.StripPrefix("/staging", l.h.staging.Handler()))
-		mux.Handle("POST /staging", http.StripPrefix("/staging", l.h.staging.Handler()))
+		st := l.h.staging.Handler()
+		mux.Handle("/staging/", http.StripPrefix("/staging", st))
+		mux.HandleFunc("POST /staging", func(w http.ResponseWriter, r *http.Request) {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path, r2.URL.RawPath = "/", ""
+			st.ServeHTTP(w, r2)
+		})
 	}
 	mux.HandleFunc("GET /sessions/{id}/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

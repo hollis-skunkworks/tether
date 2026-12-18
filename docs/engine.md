@@ -1,0 +1,309 @@
+# Session engine
+
+Tether runs sessions on this machine. The consumer decides what a session means. This page
+covers the engine contract, its configuration, how to start and use it, migration, smoke checks,
+deployment and rollback. The design is "Tether v2 as a session engine" (2026-12-18):
+https://artifacts.nanite.cloud/a/project/agent-system/2026-12-18-tether-v2-session-engine/latest/tether-v2-design.md
+
+Tether's core needs no seat, account, workstream, policy service or external callback. Ops, the
+Registry, Fleet, Shared Events and identity providers are optional consumers. With `auth.mode: off`
+and no other configuration, the host is a complete standalone engine (`scripts/engine_proof.py`).
+
+## Host contract: `POST /launch/v1/sessions`
+
+The minimal launch uses an adapter configured on the host and a new empty private workspace:
+
+```http
+POST /launch/v1/sessions
+{"launch_id": "launch-71", "runtime": {"adapter": "codex"}, "workspace": {"mode": "new"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `launch_id` | Optional retry key, see below. Without one, every call starts a fresh instance. |
+| `runtime` | `{adapter, transport?: acp\|terminal, label?, model?, effort?, permission_mode?, require_mode?, env?, env_files?, mcp_config?, strict_mcp?}`. `adapter` names a `tether.adapters` entry. `env` is non-secret. `env_files` maps a variable to a host-local file, so a credential reaches the agent without being in the request. `label` (default: the adapter) prefixes the session id. |
+| `seat` | Instead of `runtime`: launch a rendered seat (legacy configuration). |
+| `workspace` | `{mode: new\|prepared\|staged, source?, staging?, resources?, exclude?, require_enforced?}`, see Workspaces. |
+| `context` | Up to 8 one-line caller references (`workstream_id`, `correlation_id`, `job`, ...). The agent gets them as `TETHER_<NAME>`. They have no meaning to Tether. |
+| `start` | Default `true`. `false` prepares the session without starting it: the receipt carries the session id, and `POST /sessions/{id}/start` starts it after the caller has supplied credentials or bindings. |
+| `predecessor`, `handoff` | A successor launch, see Changing model, provider or machine. |
+| `wait_seconds` | How long the call waits for the first start (default 25, at most 60). It is not part of the request's identity. |
+
+The seat route `POST /launch/v1/seats/{seat}/sessions` (Ops today) takes the same optional
+`start`, `workspace`, `predecessor` and `handoff`, and behaves the same way.
+
+**Receipt.** Both routes return the launcher view plus:
+- `host`, `transport`, `adapter`, `model`;
+- `cwd` (the effective working directory used by the shim, the process and the adapter);
+- `config_revision`, and `snapshot_digest` (the planted tree's digest);
+- `workspace {mode, isolated, source_digest, resources_digest, revision, protection, resources}`;
+- `launch_state` (`reserved`, `prepared`, `started`, `failed`, `closed`) and `launch_error`;
+- `incarnation`, `prepared`, `recovery`, `predecessor`, `handoff` (`pending` or `acknowledged`);
+- `controls`, the capability map below.
+
+A receipt never carries a credential, shim path, native reference, retry key or token.
+
+### Retries and independent instances
+
+A launch is recorded in the write-ahead ledger (`<root>/data/launches.jsonl`) **before anything is
+created**: caller namespace, `launch_id`, request fingerprint, session id and preparation state.
+- A retry with the same `launch_id` and the same input returns that session and its current
+  outcome, including `failed` and `closed` (`replayed: true`).
+- The same `launch_id` with changed input is `409 launch_conflict`.
+- A crash between the reservation and the creation completes on the next retry, under the reserved
+  session id.
+- The key is scoped to this host and the caller namespace: the authenticated principal, or
+  `anonymous` with auth off. The namespace is not an access decision.
+- Two intentional launches of the same definition are independent instances. Another host never
+  deduplicates a request it has not seen, so the consumer records placement.
+
+Idle sessions never refuse a launch. `launch.json` `max_sessions` and `tether.max_concurrent` are
+advisory and refuse nothing. The only refusal is an operator-configured infrastructure limit,
+`tether.admission {max_live_processes, min_free_memory_mb}`. It counts running agent processes or
+reads available memory, and refuses with `429 admission_refused` naming the limit.
+
+The owner's `POST /seats/{seat}/sessions` (Chat Agent "Resume") on a continuity seat still
+returns that seat's preferred continuing session. That is operator configuration, and it never
+limits launches.
+
+## Workspaces
+
+Every seat-less launch gets a private workspace under `tether.workspace_root` (default
+`<root>/workspaces/<session>`) with these directories:
+
+| Directory | Purpose |
+|---|---|
+| `work/` | The agent's cwd |
+| `scratch/` | `TMPDIR` |
+| `home/` | `HOME` and the XDG dirs |
+| `runtime/<adapter>/` | Native runtime state: `CLAUDE_CONFIG_DIR`, `CODEX_HOME` |
+| `config/` | Writable configuration |
+| `ro/` | Designated read-only resources, `TETHER_RESOURCES` |
+
+The root is 0500 after setup, so `work`, `ro` and `home` cannot be renamed or replaced.
+
+| Mode | Work tree |
+|---|---|
+| `new` | Empty. Resources may still be planted in `ro/`. |
+| `prepared` | A copy of a host-local `source` directory. Links that escape it, absolute links and special files are refused. `exclude` globs skip entries. A git checkout records its `revision`. |
+| `staged` | The tree of a staging ref (below). |
+
+`resources: [{name, source | staging}]` plants read-only material (boot files, the assignment,
+guides) in `ro/<name>`, with a digest checked at each checkpoint (`workspace_intact`).
+
+**Protection is reported honestly.** File modes are advisory against a process with the same uid,
+so `protection` is `{mechanism: "file-mode", enforced: false}`. `require_enforced: true` fails
+the launch with `422 protection_unsupported` before anything is created. It never claims an
+isolated launch it cannot provide.
+
+**Staging (remote launch inputs).** `POST /launch/v1/staging?digest=sha256:<hex>` takes a tar file
+set. The host verifies the digest while streaming, extracts it safely (no absolute paths, no `..`,
+no escaping links, size caps) and publishes an immutable `{ref, digest}`. The same digest gives the
+same ref. A consumer uploads after it has chosen the target host, then launches with
+`workspace.staging` or a `resources[].staging`. It never assumes a path on the caller exists on the
+target. Missing or invalid inputs fail before any process starts.
+
+**Seat sessions.** `tether.seat_workspaces: "private"` gives seat sessions (Ops and owner opens) a
+private copy of the seat's boot dir minus `tether.seat_workspace_exclude` (default `.homes`,
+`.nanite`, `*.token`, `.git`), with a private HOME and runtime state. The default `"shared"` keeps
+the legacy behavior (cwd = boot dir) so a deploy changes nothing until you opt in (Migration).
+
+**Runtime seeds.** `tether.runtime_seeds.<adapter>: [{source, target, link}]` places host files in
+the private runtime dir. A copy is the default. Use `link: true` for state that is deliberately
+shared, such as a Codex `auth.json` whose refresh must reach the host file. Seeds are reported by
+name only.
+
+**Environment hygiene.** A launched agent never inherits the host's own `TETHER_*`,
+`OPS_TOKEN_FILE`, `OPS_TOKEN_STATUS_FILE` or `SUBSTRATE_CONFIG`. These describe an outer session
+or the host itself.
+
+`DELETE /sessions/{id}` archives a session and keeps its workspace. An owner purge
+(`DELETE /sessions/{id}?purge`, owner routes only) removes the record and the workspace.
+
+## Control and recovery
+
+All launch-API control routes act only on sessions the caller launched (`403` otherwise). A
+control that could hit the wrong execution if it arrives late takes `expected_incarnation`, which
+must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
+
+| Route (`/launch/v1/sessions/{id}/...`) | Behavior |
+|---|---|
+| `GET` (the session), `GET /capabilities`, `GET /checkpoints`, `GET /turns`, `GET /turns/{turn}` | Observation never wakes or launches. |
+| `POST /start` | Starts a prepared or stopped session. |
+| `POST /wake` | Makes an existing resumable session ready: `already_running` or `started`. It never creates a session, and refuses while prepared or while recovery is open. |
+| `POST /send {text, client_request_id?, mode?: now\|queue\|steer, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP steering) and is `unsupported` if the agent did not advertise it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
+| `POST /nudge {text, client_request_id?}` | Explicit queued input with a receipt. |
+| `POST /interrupt {run_id?, expected_incarnation?}` | Cancels only the targeted run. Pending input stays queued and the queue is paused (reported). `POST /start` resumes draining. |
+| `PUT /hold {hold}` | Pauses or resumes admission at an idle point. |
+| `POST /checkpoint {handoff?, hold?}` | Persists a checkpoint: config revision, journal position, native reference, transcript locator, pending input, open turns, handoff, workspace check. Reports `captured` and `missing`. It never closes work. |
+| `POST /stop`, `/shutdown {grace_seconds?}`, `/terminate` | Stop the process with bounded SIGTERM to SIGKILL escalation. Session state is kept. |
+| `POST /restart {expected_incarnation?}` | Replaces the process (native resume where supported) as a new incarnation. |
+| `POST /reboot {checkpoint?, expected_incarnation?}` | Rebuilds the runtime from configuration with a fresh native context. Keeps the workspace, queue and conversation. The checkpoint's handoff is given on the first turn. |
+| `POST /recover {action: reattach\|takeover\|restore}` | See Recovery. |
+| `DELETE` | Archive (close). |
+
+**Capabilities.** `controls` maps every operation to `supported` or `unsupported: <reason>` per
+transport. ACP sessions have no `resize` or raw input. Terminal sessions have no turns, queue,
+steer, checkpoint, native resume, restart or reboot. An unsupported operation answers
+`409 {code: "unsupported"}` and is never approximated.
+
+**Turn delivery states** (`<root>/data/turns.jsonl`). Every turn is persisted before dispatch. It
+moves through `accepted`, `queued`, `dispatched`, `acknowledged` (the first agent update), then
+`completed`, `failed` or `cancelled`. A `refused` turn was not admitted (busy, held, closed); the
+same `client_request_id` may be retried.
+- A retried `client_request_id` with the same text is a duplicate and returns its recorded state.
+  With different text it is `409 turn_conflict`.
+- If the agent process dies with a turn in flight, or is lost while the host is down, the turn
+  becomes `uncertain`. Nothing replays it. The caller settles it with
+  `POST /turns/{turn}/reconcile {outcome: completed | not_run | retry}`; `retry` means resubmit
+  under a new id.
+
+**Recovery after a host restart or machine reboot.** With `agents_outlive_host`, agents run under
+a shim that outlives the host.
+- The new host reattaches to survivors and emits `session.reattached`; a turn in flight completes.
+- If the shim cannot be reached, the host inspects evidence before deciding:
+  - If the recorded shim PID is alive, or can't be checked, the session is `recovery.state:
+    "unreachable"`. Execution is unknown, so nothing restarts it and no exit is reported.
+    `recover {action: "takeover"}` re-verifies that the PID's command line names this session's
+    socket, ends that process group and marks the session `taken_over`. Turns in flight become
+    `uncertain`.
+  - If the PID is confirmed gone, the session is `"lost"`. Its turn in flight becomes
+    `uncertain`, a `session.exited` (`supervisor`) is reported, and the evidence (the shim
+    reference and the run in flight) is kept. `recover {action: "restore"}`, an explicit start or
+    a turn restores it from durable state.
+- `recover {action: "reattach"}` retries the dial.
+
+### Changing model, provider or machine
+
+The recommended default for Ops: keep the same session when the runtime supports compatible
+native continuation on the same host (`restart`). For an incompatible provider, or a move to
+another machine:
+1. `POST /checkpoint {handoff}` on the source.
+2. Persist or transfer any local-only work from the source workspace.
+3. Launch a linked successor on the chosen host with
+   `predecessor {session, host, harness, native_ref, transcript, checkpoint, position}` and
+   `handoff`.
+
+The successor gets a fresh session id. The handoff is delivered on its first turn and
+acknowledged (`handoff: "acknowledged"`). The predecessor's native reference is kept as a reference
+only and never resumed by a different runtime. `PATCH /sessions/{id}/native` (owner routes, under
+a hold) remains for consumers that want in-place native replacement.
+
+## Durable evidence
+
+- **Session records:** `<root>/data/sessions.json` (fsynced on lifecycle transitions).
+- **Launch ledger:** `<root>/data/launches.jsonl`.
+- **Turn ledger:** `<root>/data/turns.jsonl`.
+- **Lifecycle journal:** `<root>/data/events/`, segmented JSONL fsynced per event. Sequence
+  numbers and the `epoch` survive restarts. `GET /launch/v1/events?after=N` (own launches) and
+  `GET /presence/v1/events?after=N` (all launches) return `{events, next, epoch, missed}`;
+  `missed` reports a gap when compaction dropped events behind the cursor.
+- **Shared Events relay (optional):** `tether.events_relay {url, token_file, app?,
+  interval_seconds?}`. It reads the journal by cursor and publishes `runtimeevents` v1.1 to
+  `POST /v1/events`. Event ids are deterministic per (host, epoch, seq), so a retry is `duplicate`.
+  The cursor is in `<root>/data/events-relay.json`. A relay outage never blocks local control.
+  Kind mapping: `internal/eventsrelay` package doc.
+
+## Configuration (`tether:` block)
+
+New keys; everything else is in docs/architecture.md.
+
+```yaml
+tether:
+  admission: {max_live_processes: 0, min_free_memory_mb: 0}   # 0: no limit
+  seat_workspaces: shared              # or private
+  seat_workspace_exclude: [.homes, .nanite, "*.token", .git]
+  runtime_seeds:
+    codex: [{source: /home/u/.codex/auth.json, target: auth.json, link: true}]
+  workspace_root: ""                   # default <root>/workspaces
+  staging_root: ""                     # default <root>/staging
+  journal: {max_entries: 50000, max_bytes: 67108864}
+  events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
+```
+
+`max_concurrent` is accepted but refuses nothing; the host logs a warning.
+
+## Start and use (standalone)
+
+```sh
+cat > tether.json <<'EOF'
+{"httphost": {"addr": "127.0.0.1:8790"}, "auth": {"mode": "off"},
+ "identity": {"key_file": "data/identity.key"},
+ "database": {"sqlite": {"path": "data/identity.db"},
+              "stores": {"chat": {"driver": "sqlite", "sqlite": {"path": "data/data/chat.db"}}}},
+ "tether": {"boot_root": "boot", "root": "data", "owner": "operator", "agents_outlive_host": true,
+            "adapters": {"claude": ["/path/to/claude-agent-acp"]}}}
+EOF
+mkdir -p boot && SUBSTRATE_CONFIG=$PWD/tether.json ./tether serve
+curl -s localhost:8790/launch/v1/sessions -d '{"runtime":{"adapter":"claude","env_files":{"CLAUDE_CODE_OAUTH_TOKEN":"/path/token"}}}'
+curl -s localhost:8790/launch/v1/sessions/<id>/send -d '{"text":"hello","client_request_id":"t1"}'
+curl -s localhost:8790/launch/v1/sessions/<id>/turns/t1
+```
+
+Always set `SUBSTRATE_CONFIG` explicitly when you run the binary. A shell inside a managed session
+may carry the host's variable; the host no longer passes it to agents, but older hosts did.
+
+## Migration from the running v2 host
+
+The engine is additive on disk.
+- `sessions.json` gains optional fields.
+- `launches.jsonl` keeps its file name: the ledger reads the old after-the-fact lines as `started`
+  launches, so retries of launches from before the upgrade still replay.
+- `turns.jsonl`, `events/`, `workspaces/` and `staging/` are new.
+- Existing seat sessions keep running in their boot dirs (`seat_workspaces: shared`) and reattach
+  through their shims as before.
+
+Opt in to private seat workspaces with `seat_workspaces: private` once Ops-launched agents no
+longer need files written to the shared boot dir. New sessions get the private copy; existing
+sessions keep their cwd.
+
+Behavior changes for consumers (Ops, Chat Agent, router):
+- A launch is never refused because of idle sessions or `max_sessions`. The launch API no longer
+  returns `continuity_seat` (a continuity seat launch is a new instance). Ops keeps its own
+  per-host cap.
+- A retry of a closed `launch_id` returns `200 {closed: true, launch_state: "closed",
+  replayed: true}` instead of `409 launch_closed`. Ops already treats `replayed` as "do not close",
+  and the first turn's `client_request_id` dedupes.
+- Send results add `turn_id`, and duplicates add `turn_state`.
+- Receipts and views add fields. All are additive and credential-free.
+- The terminal API reports a stopped session as `exited` (was `stopped`), with `evidence`.
+- The owner continuity open (Chat Agent "Resume") is unchanged.
+
+## Deploy (Cerberus)
+
+1. Merge to `v2`. The `build` workflow publishes `tether-v2-<sha12>` (`tether` and
+   `substrate.yaml`).
+2. Back up the live data root (`VACUUM INTO` for `data/chat.db` and `identity.db`, and copy
+   `data/sessions.json`, `data/launches.jsonl` and `secrets/`), plus the binary and config:
+   `/srv/data/backups/pre-change/<UTC>-tether-v2-engine/`.
+3. Post `restarting tether-v2-pilot now` and restart the service on the new binary with the same
+   config.
+4. Agents outlive the restart through their shims: check `session.reattached` in
+   `GET /presence/v1/events` and `process_alive` for each session that was running.
+5. Smoke on the live host:
+   - `python3 scripts/launch_contract.py --url https://<host>/launch/v1 --token-file <launch key>`;
+   - one `POST /launch/v1/sessions` with `start:false`, then `DELETE` (no agent runs).
+6. Opt-in settings (`seat_workspaces`, `admission`, `events_relay`) are separate, later config
+   changes.
+
+## Smoke and proof
+
+| Check | Command |
+|---|---|
+| Unit and integration | `go vet ./... && go test -race ./...` |
+| Standalone engine (compiled binary, fixture ACP and terminal, host restart, recovery, explicit unsupported) | `python3 scripts/engine_proof.py` |
+| Launch contract (Ops surface) | `python3 scripts/launch_contract_local.py` |
+| Substrate identity and scopes | `python3 scripts/smoke_substrate.py` |
+
+## Rollback
+
+Stop the host. Restore the previous binary and config. Start it again. Shims keep agents running
+across the swap.
+- The old binary ignores the new record fields and files.
+- Seat-less sessions (`spec`) can't be started by the old binary because their label is not a
+  seat. Archive them before the rollback, or leave them stopped.
+- Launch-ledger lines written by the engine use `namespace` where the old reader expects
+  `principal`, so the old binary does not dedupe a retry of a launch made after the upgrade.
+  Avoid launches during the rollback window, or have Ops use a fresh `launch_id`.
+- If application data must be rolled back, keep a copy of the engine's writes and restore the
+  pre-change backup, as in docs/cutover.md.
