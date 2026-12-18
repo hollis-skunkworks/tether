@@ -166,12 +166,21 @@ func (s *Store) put(r io.Reader, wantDigest string) (Staged, bool, error) {
 	if err := writeNew(filepath.Join(tmp, stagedFile), append(js, '\n'), 0o444); err != nil {
 		return Staged{}, false, err
 	}
-	if err := os.Chmod(tmp, 0o555); err != nil {
-		return Staged{}, false, fmt.Errorf("workspace: store: %w", err)
-	}
-
+	// Publish, then seal: macOS (and BSD) refuse to rename a directory without write permission on
+	// it, so the entry is renamed while still owner-writable and sealed (0555) right after, under the
+	// store lock. An entry that cannot be sealed is withdrawn, never left writable (CW-20261218-0032).
+	dst := filepath.Join(s.dir, ref)
 	s.mu.Lock()
-	err = os.Rename(tmp, filepath.Join(s.dir, ref))
+	err = renameDir(tmp, dst)
+	if err == nil {
+		published = true
+		if cerr := os.Chmod(dst, 0o555); cerr != nil {
+			makeWritable(dst)
+			_ = os.RemoveAll(dst)
+			s.mu.Unlock()
+			return Staged{}, false, fmt.Errorf("workspace: store: seal %s: %w", ref, cerr)
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		// Another Put of the same digest won the race: return what it published.
@@ -183,9 +192,11 @@ func (s *Store) put(r io.Reader, wantDigest string) (Staged, bool, error) {
 		}
 		return Staged{}, false, fmt.Errorf("workspace: store: publish %s: %w", ref, err)
 	}
-	published = true
 	return st, false, nil
 }
+
+// renameDir publishes a staged entry (a variable so tests can hold it to macOS rename semantics).
+var renameDir = os.Rename
 
 // stripRoot keeps host paths out of errors a remote client sees.
 func stripRoot(err error, root string) error {
