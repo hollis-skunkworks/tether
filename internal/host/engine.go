@@ -314,5 +314,14 @@ func Capabilities(transport string, steering bool) map[string]string {
 	}
 }
 
+// steerOffered is the session's steer capability (see session.steerOffered); fallback when it is
+// not loaded.
+func (h *Host) steerOffered(id string, fallback bool) bool {
+	if s := h.session(id); s != nil {
+		return s.steerOffered()
+	}
+	return fallback
+}
+
 // ErrPrepared: the session was prepared without starting; it starts only on an explicit start.
 var ErrPrepared = errors.New("the session is prepared and not started; start it first")

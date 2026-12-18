@@ -285,10 +285,11 @@ func (s *session) publishBackground() {
 // Steer implements chat.Steerer: the owner's message goes into the running turn through ACP
 // _session/steering, without stopping it. With promptRequired the adapter never starts a turn
 // itself: "no running turn" is false, and the chat Service submits the text as a new turn (which
-// waits like any other). An agent that did not advertise steering answers false the same way.
+// waits like any other). An agent that did not advertise steering is chat.ErrSteerUnsupported
+// (/chat/v1 409 steer_unsupported), never a silent new turn.
 func (t *turn) Steer(ctx context.Context, text string) (bool, error) {
 	if !t.s.canSteer() {
-		return false, nil
+		return false, fmt.Errorf("%w: the agent did not advertise ACP steering", chat.ErrSteerUnsupported)
 	}
 	var res struct {
 		Outcome string `json:"outcome"`
