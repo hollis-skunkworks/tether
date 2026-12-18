@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Gateway status closed with the session (CW-20261218-0045).** On close, after the ops revoke, the
+  gateway holder's `gateway-status.json` is marked `revoked` with `revoked_at` (same credential family,
+  already denied by the ops revoke; no second Warden call), or revoked through Warden if its family
+  differs. It used to read "active" after the family was revoked.
+
 - **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
   (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
   (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and
