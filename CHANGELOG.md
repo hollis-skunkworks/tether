@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Ops lease heartbeat (`ops_lease`).** While a launched session has a run in progress, the runtime renews
+  its Ops lease with the session's own ops token (`session_heartbeat` is per credential family) every
+  two minutes, so a long turn no longer outlives the 300 s lease (the 0063 worker's status_post and
+  session_close were refused after a six-minute first turn). Never opens or closes a lease. Off unless
+  configured.
+
 - **Mailbox rechecks woken mail every minute.** Mail the agent picked up after a wake left the pending set
   only at the next rewake (15 min), so readiness `mailbox.pending_ids` over-reported (seen live on the
   0063 run). Woken mail is now reread at most every minute (`Config.Recheck`), spending no turn and
