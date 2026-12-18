@@ -17,9 +17,15 @@ func fakeWarden(t *testing.T, dir string) string {
 	script := filepath.Join(dir, "warden")
 	body := `#!/bin/sh
 echo "$*" >> ` + filepath.Join(dir, "calls") + `
+case "$1" in
+request)
+  [ -n "$WARDEN_FAKE_REFUSE" ] && { echo "refused"; exit 1; }
+  echo "req_fake granted"; exit 0;;
+esac
 case "$2" in
 hold)
-  while [ $# -gt 0 ]; do case "$1" in --token-out) T="$2";; --status-file) S="$2";; esac; shift; done
+  while [ $# -gt 0 ]; do case "$1" in --token-out) T="$2";; --status-file) S="$2";; --state-dir) D="$2";; esac; shift; done
+  [ -f "$D/session.parent" ] || echo "parent" > "$D/session.parent"
   echo "tok-1" > "$T"; echo '{"first_jti":"jti-first"}' > "$S"
   trap 'exit 0' TERM; while :; do sleep 0.1; done;;
 esac
@@ -159,4 +165,94 @@ func waitFor(t *testing.T, fn func() bool) {
 		}
 	}
 	t.Fatal("condition did not become true")
+}
+
+// The gateway audience: the session requests its own grant once with its parent, a second holder on the
+// same state dir keeps the token, MCP_GATEWAY_TOKEN_FILE is exported, and stop ends both holders.
+func TestGatewayGrantAndSecondHolder(t *testing.T) {
+	on := true
+	h, c, dir := newHolder(t, &on)
+	c.Gateway = &Gateway{Scopes: "mcp-gateway.use,mcp-gateway.ops.read"}
+	h.Source = func() (Config, bool) { return c, on }
+	t.Cleanup(func() { h.stop(c, "s1") })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := lifecycle.PreStart{Session: "s1", Seat: "worker", Facts: func(string, string) {}}
+	env, err := h.PreStart(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["MCP_GATEWAY_TOKEN_FILE"] != c.gatewayTokenFile("s1") {
+		t.Fatalf("env = %v", env)
+	}
+	parent := filepath.Join(c.dir("s1"), "state", "session.parent")
+	want := "request --url https://warden.test --credential " + parent + " --audience mcp-gateway --scope mcp-gateway.use,mcp-gateway.ops.read --ttl 24h"
+	if !strings.Contains(calls(dir), want) {
+		t.Fatalf("no self grant request %q in\n%s", want, calls(dir))
+	}
+	waitFile(t, c.gatewayTokenFile("s1"))
+	if !strings.Contains(calls(dir), "--audience mcp-gateway --scope mcp-gateway.use,mcp-gateway.ops.read --purpose") {
+		t.Fatalf("no gateway holder in\n%s", calls(dir))
+	}
+	// A resume neither requests again nor starts more holders.
+	if _, err := h.PreStart(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if n, m := strings.Count(calls(dir), "request "), strings.Count(calls(dir), "actor hold"); n != 1 || m != 2 {
+		t.Fatalf("requests %d, holders %d\n%s", n, m, calls(dir))
+	}
+	h.stop(c, "s1")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.running)
+		h.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(h.running) != 0 {
+		t.Fatalf("holders still running: %v", h.running)
+	}
+	for _, f := range []string{c.tokenFile("s1"), c.gatewayTokenFile("s1")} {
+		if _, err := os.Stat(f); err == nil {
+			t.Fatalf("%s left after stop", f)
+		}
+	}
+}
+
+// A refused grant never fails the start: the path is exported (the MCP bridge then names the missing
+// file) and no gateway holder runs.
+func TestGatewayGrantRefusedIsNotFatal(t *testing.T) {
+	t.Setenv("WARDEN_FAKE_REFUSE", "1")
+	on := true
+	h, c, dir := newHolder(t, &on)
+	c.Gateway = &Gateway{Scopes: "mcp-gateway.use"}
+	h.Source = func() (Config, bool) { return c, on }
+	t.Cleanup(func() { h.stop(c, "s2") })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env, err := h.PreStart(ctx, lifecycle.PreStart{Session: "s2", Seat: "worker", Facts: func(string, string) {}})
+	if err != nil || env["MCP_GATEWAY_TOKEN_FILE"] == "" {
+		t.Fatalf("env %v err %v", env, err)
+	}
+	if n := strings.Count(calls(dir), "actor hold"); n != 1 {
+		t.Fatalf("holders %d, want only the ops holder\n%s", n, calls(dir))
+	}
+	if (Config{WardenCmd: "w", WardenURL: "u", AgentCredential: "a", AgentSub: "s", StateRoot: "r", Gateway: &Gateway{}}).Valid() == nil {
+		t.Fatal("a gateway without scopes must be invalid")
+	}
+}
+
+func waitFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s never appeared", path)
 }

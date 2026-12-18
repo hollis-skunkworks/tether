@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **MCP for launched sessions (CW-20261218-0011, pilot 0014 gap 3).** `runtime.mcp_config: "session"`
+  gives a seat-less session the host's trusted `session_mcp` set (strict), with `${VAR}` expanded from
+  the session's own environment (allow-listed names; anything else fails the start). The ops_actor
+  holder can keep a per-session MCP gateway token (`gateway` setting): one self-grant request, a second
+  holder on the same state dir, `MCP_GATEWAY_TOKEN_FILE` exported. Pairs with `mcp-http-stdio
+  --token-file` (agent-system 8cf385f).
+
 - **Two-phase launch: bind the launch before it runs (CW-20261218-0011, pilot 0014 gap 2).** A prepared
   launch (`start: false`) may carry its `first_turn`; it is queued at launch and runs only after
   `POST /sessions/{id}/start`, which takes `context` (once, before the first start; a different value or

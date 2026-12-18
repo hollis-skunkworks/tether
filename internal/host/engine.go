@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -42,7 +43,8 @@ type RuntimeSpec struct {
 	// carrying it).
 	Env      map[string]string `json:"env,omitempty"`
 	EnvFiles map[string]string `json:"env_files,omitempty"`
-	// MCPConfig is a .mcp.json path relative to the workspace's work dir (or absolute).
+	// MCPConfig is a .mcp.json path relative to the workspace's work dir, or SessionMCPConfig
+	// ("session"): the host's trusted session_mcp set, strict (the agent gets only that set).
 	MCPConfig string `json:"mcp_config,omitempty"`
 	StrictMCP bool   `json:"strict_mcp,omitempty"`
 }
@@ -56,8 +58,73 @@ func (sp RuntimeSpec) seatOf(label, dir string) seats.Seat {
 	st.Runtime, st.Model, st.Effort, st.PermissionMode, st.RequireMode = sp.Adapter, sp.Model, sp.Effort, sp.PermissionMode, sp.RequireMode
 	st.ACP.Adapter, st.ACP.Protocol = sp.Adapter, 1
 	st.Env, st.EnvFiles, st.MCPConfig, st.StrictMCP = sp.Env, sp.EnvFiles, sp.MCPConfig, sp.StrictMCP
+	if sp.MCPConfig == SessionMCPConfig {
+		st.MCPConfig, st.StrictMCP = "", true // the host supplies the set at start (session.mcpServers)
+	}
 	st.Dir = dir
 	return st
+}
+
+// SessionMCPConfig in runtime.mcp_config selects the host's session_mcp set.
+const SessionMCPConfig = "session"
+
+// sessionMCPVars are the variables a session_mcp set may name as ${VAR}: the session's own token
+// files and launch identity, never the host's.
+func sessionMCPVar(name string) bool {
+	switch name {
+	case "MCP_GATEWAY_TOKEN_FILE", "OPS_TOKEN_FILE", "OPS_URL", "HOME", "TMPDIR":
+		return true
+	}
+	return strings.HasPrefix(name, "TETHER_")
+}
+
+// sessionMCPServers loads the host's session_mcp set for a session and expands ${VAR} (allowed names
+// only, from the session's environment) in commands, arguments, env values, URLs and headers. An
+// unknown or unset name is an error, so a server never starts with a half-built credential path.
+func (h *Host) sessionMCPServers(env []string) ([]seats.MCPServer, error) {
+	path := h.cfg.SessionMCP
+	if path == "" {
+		return nil, fmt.Errorf("%w: runtime.mcp_config %q needs the host setting session_mcp", ErrInvalid, SessionMCPConfig)
+	}
+	var set seats.Seat
+	set.Dir, set.MCPConfig = filepath.Dir(path), filepath.Base(path)
+	srvs, err := set.MCPServers()
+	if err != nil {
+		return nil, fmt.Errorf("session_mcp: %w", err)
+	}
+	vals := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && sessionMCPVar(k) {
+			vals[k] = v
+		}
+	}
+	var bad error
+	expand := func(s string) string {
+		return os.Expand(s, func(name string) string {
+			v, ok := vals[name]
+			if !ok || v == "" {
+				if bad == nil {
+					bad = fmt.Errorf("session_mcp names ${%s}, which this session does not have", name)
+				}
+				return ""
+			}
+			return v
+		})
+	}
+	for i := range srvs {
+		m := &srvs[i]
+		m.Command, m.URL = expand(m.Command), expand(m.URL)
+		for j := range m.Args {
+			m.Args[j] = expand(m.Args[j])
+		}
+		for j := range m.Env {
+			m.Env[j].Value = expand(m.Env[j].Value)
+		}
+		for j := range m.Headers {
+			m.Headers[j].Value = expand(m.Headers[j].Value)
+		}
+	}
+	return srvs, bad
 }
 
 // Recovery is the evidence kept when the host could not reattach to an agent after its own
