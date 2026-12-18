@@ -242,6 +242,17 @@ func (m *mailboxModule) Readiness(id string) map[string]host.Capability {
 	return map[string]host.Capability{"inbox": inbox, "receipt": agent, "reply": agent, "wake": wake}
 }
 
+// MessagingAddress is the session's address as whoami answered it ("" until it has).
+func (m *mailboxModule) MessagingAddress(id string) string {
+	m.mu.Lock()
+	sp := m.pumps[id]
+	m.mu.Unlock()
+	if sp == nil {
+		return ""
+	}
+	return sp.pump.Status().Address
+}
+
 func clipText(s string, n int) string {
 	if len(s) <= n {
 		return s

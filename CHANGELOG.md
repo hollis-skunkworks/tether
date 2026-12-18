@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Launch context holds 16 entries (was 8).** Ops's onboarding launch sends up to seven keys and the
+  0056/0057 runtime contract adds `discussion`, `instance_handle` and `capabilities`; eight refused that
+  launch with a 400. Readiness also returns `discussion` and the verified `messaging_address`.
+
 - **Manual local attach (CW-20261218-0056).** `tether attach --ops-actor <file> --seat <seat> --handle <h>`
   gives a local agent the same per-instance identity and renewable grants as a launched session (ops,
   gateway and messaging holders under `session:tether/<seat>/local-<h>-<rand>`, each instance its own

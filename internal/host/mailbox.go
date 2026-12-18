@@ -60,6 +60,12 @@ func (h *Host) LiveSessions() []Status {
 	return out
 }
 
+// MaxContextEntries bounds a launch's context. Ops's onboarding launch sends up to seven keys
+// (workstream_id, job, correlation_id at start plus parent_correlation_id, requesting_task, boot_ref,
+// guide_ref) and the runtime contract adds discussion, instance_handle and capabilities
+// (CW-20261218-0053 #32224), so eight was too few.
+const MaxContextEntries = 16
+
 // Capability is one row of the readiness matrix. OK is nil when Tether does not own the probe (Owner
 // names who proves it); otherwise it is the result of a real call, never of presence.
 type Capability struct {
@@ -76,6 +82,11 @@ var readinessCaps = []string{"read", "post", "inbox", "receipt", "reply", "wake"
 // ReadinessSource adds runtime probes for a session (the mailbox module).
 type ReadinessSource interface {
 	Readiness(id string) map[string]Capability
+}
+
+// addressSource is an optional ReadinessSource extension: the session's verified Messaging address.
+type addressSource interface {
+	MessagingAddress(id string) string
 }
 
 // SetReadinessSource installs the runtime probes.
@@ -139,8 +150,14 @@ func (h *Host) Readiness(id string) (map[string]any, error) {
 			missing = append(missing, c+": "+row.Reason)
 		}
 	}
-	return map[string]any{"session": id, "seat": st.Seat, "instance_handle": st.LaunchContext["instance_handle"],
-		"runtime_ready": ready, "missing": missing, "requested": want, "capabilities": rows}, nil
+	out := map[string]any{"session": id, "seat": st.Seat, "instance_handle": st.LaunchContext["instance_handle"],
+		"discussion": st.LaunchContext["discussion"], "runtime_ready": ready, "missing": missing, "requested": want, "capabilities": rows}
+	if as, ok := rs.(addressSource); ok && rs != nil {
+		if a := as.MessagingAddress(id); a != "" {
+			out["messaging_address"] = a
+		}
+	}
+	return out, nil
 }
 
 func boolp(b bool) *bool { return &b }

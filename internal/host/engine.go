@@ -432,8 +432,8 @@ func (h *Host) SetLaunchContext(id string, ctx map[string]string) error {
 				next[k], changed = v, true
 			}
 		}
-		if len(next) > 8 {
-			err = fmt.Errorf("%w: at most 8 context entries", ErrInvalid)
+		if len(next) > MaxContextEntries {
+			err = fmt.Errorf("%w: at most %d context entries", ErrInvalid, MaxContextEntries)
 			return
 		}
 		r.LaunchContext = next
