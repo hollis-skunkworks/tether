@@ -607,6 +607,14 @@ func TestEngineMissingFirstTurnFileFailsBeforeStart(t *testing.T) {
 	if err != nil || st.StartedAt != nil || st.Incarnation.IsZero() == false || !st.Archived {
 		t.Fatalf("the agent ran or the session stayed open: %+v %v", st, err)
 	}
+	// The archive's Closed event (delivered asynchronously) must not turn the failure into "closed".
+	time.Sleep(300 * time.Millisecond)
+	if en, ok := e.l.launches.Get("agent:ops/a", "launch-ft-missing"); !ok || en.State != ledger.LaunchFailed {
+		t.Fatalf("launch outcome after the archive: %+v (found %v), want failed", en, ok)
+	}
+	if code, v := e.do("POST", "/sessions", `{"launch_id":"launch-ft-missing",`+workerRuntime+`,"workspace":{"mode":"prepared","source":"`+src+`"},"first_turn":{"file":"docs/task.md"}}`); v["launch_state"] != "failed" {
+		t.Fatalf("a retried failed launch replays %d %v, want launch_state failed", code, v)
+	}
 }
 
 // F3: a crash after the workspace was prepared but before the session record was persisted

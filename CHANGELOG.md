@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A failed launch stays failed.** A launch refused because its first turn could not be read was
+  archived and then marked failed; the archive's Closed event moved it on to closed (failed -> closed is
+  allowed), so a retry or replay reported "closed" and the 422 itself could race to say so. It is now
+  marked failed before the archive, and a Closed event no longer overwrites a failed outcome.
+
 - **Close when idle (CW-20261218-0049).** `POST /launch/v1/sessions/{id}/close {when: "idle"}` closes a
   launched session once its running turn ends and nothing is queued (202 closing, then archived by the
   host; 200 closed when already idle). Queued input refuses it; new input is refused while closing. Lets
