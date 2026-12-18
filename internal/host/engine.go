@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	chat "github.com/hollis-labs/libs/agent/chat"
+
 	"github.com/hollis-skunkworks/tether/internal/seats"
 	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
@@ -388,6 +390,57 @@ func (h *Host) steerOffered(id string, fallback bool) bool {
 		return s.steerOffered()
 	}
 	return fallback
+}
+
+// ErrContextConflict: launch context that would change a value already set, or any change after the
+// session has started (its agent already has the context in its environment).
+var ErrContextConflict = errors.New("launch context conflict")
+
+// SetLaunchContext adds launch context entries to a session that has never started. A key already
+// set may be repeated with the same value (a retried start); a different value, or a new key once the
+// session has started, is ErrContextConflict. The context reaches the agent as TETHER_<KEY> at start.
+func (h *Host) SetLaunchContext(id string, ctx map[string]string) error {
+	s := h.session(id)
+	if s == nil {
+		return chat.ErrNotFound
+	}
+	for k, v := range ctx {
+		if !ctxKeyRE.MatchString(k) || v == "" || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("%w: context keys are [a-z][a-z0-9_]*, values one non-empty line of at most 200 characters", ErrInvalid)
+		}
+	}
+	var err error
+	changed := false
+	s.update(func(r *Record) {
+		started := !r.Incarnation.IsZero()
+		next := cloneContext(r.LaunchContext)
+		if next == nil {
+			next = map[string]string{}
+		}
+		for k, v := range ctx {
+			cur, ok := next[k]
+			switch {
+			case ok && cur == v:
+			case ok:
+				err = fmt.Errorf("%w: %s is already %q", ErrContextConflict, k, cur)
+				return
+			case started:
+				err = fmt.Errorf("%w: the session has started; its context is fixed", ErrContextConflict)
+				return
+			default:
+				next[k], changed = v, true
+			}
+		}
+		if len(next) > 8 {
+			err = fmt.Errorf("%w: at most 8 context entries", ErrInvalid)
+			return
+		}
+		r.LaunchContext = next
+	})
+	if err != nil || !changed {
+		return err
+	}
+	return h.persistDurable()
 }
 
 // ErrPrepared: the session was prepared without starting; it starts only on an explicit start.

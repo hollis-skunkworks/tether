@@ -9,6 +9,13 @@
   holder on the same state dir, `MCP_GATEWAY_TOKEN_FILE` exported. Pairs with `mcp-http-stdio
   --token-file` (agent-system 8cf385f).
 
+- **Two-phase launch: bind the launch before it runs (CW-20261218-0011, pilot 0014 gap 2).** A prepared
+  launch (`start: false`) may carry its `first_turn`; it is queued at launch and runs only after
+  `POST /sessions/{id}/start`, which takes `context` (once, before the first start; a different value or
+  a change after start is `409 context_conflict`). A launcher registers its correlation with the session
+  id and passes it at start, so the agent gets its own `TETHER_CORRELATION_ID` (and
+  `TETHER_PARENT_CORRELATION_ID`) and its first turn runs after registration.
+
 - **Wake and steering parity (CW-20261218-0011).** Wake resumes a stopped session's paused queue like
   start, so Ops and monitor messages queued while it was stopped are delivered (they stayed queued
   until an owner start). `/chat/v1` send now to an agent that cannot steer answers
