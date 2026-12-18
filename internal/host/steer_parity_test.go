@@ -179,3 +179,36 @@ func TestShimSocketPathTooLong(t *testing.T) {
 		t.Fatalf("got %v, want the socket path limit named", err)
 	}
 }
+
+// SendMode is the one dispatch the launch API and the MCP tool share: now refuses a busy agent and never
+// steers, queue holds, steer goes into the running turn, anything else is invalid.
+func TestSendModeIsOneDispatch(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	_, rc := e.do("POST", "/sessions", `{`+workerRuntime+`}`)
+	id := rc["id"].(string)
+	e.pid(id)
+	ctx := context.Background()
+	if _, err := e.h.SendMode(ctx, id, "x", "", "inject"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown mode: %v", err)
+	}
+	if _, err := e.h.SendMode(ctx, id, "steer me", "s0", "steer"); !errors.Is(err, ErrNoActiveRun) {
+		t.Fatalf("idle steer: %v", err)
+	}
+	if _, err := e.h.SendMode(ctx, id, "hold-steer", "t1", ""); err != nil {
+		t.Fatalf("default mode: %v", err)
+	}
+	engineWait(t, func() bool { st, _ := e.h.Status(id); return st.ActiveRun != "" })
+	if _, err := e.h.SendMode(ctx, id, "now please", "t2", "now"); !errors.Is(err, chat.ErrBusy) {
+		t.Fatalf("now while busy: %v, want ErrBusy", err)
+	}
+	if r, err := e.h.SendMode(ctx, id, "later", "q1", "queue"); err != nil || !r.Queued {
+		t.Fatalf("queue while busy: %+v %v", r, err)
+	}
+	if r, err := e.h.SendMode(ctx, id, "steer me", "s1", "steer"); err != nil || r.TurnID != "s1" {
+		t.Fatalf("steer: %+v %v", r, err)
+	}
+	engineWait(t, func() bool { tr, _ := e.h.TurnStatus(id, "q1"); return tr.State == ledger.TurnCompleted })
+	if _, err := e.h.SendMode(ctx, "no-such-session", "x", "", "now"); !errors.Is(err, chat.ErrNotFound) {
+		t.Fatalf("unknown session: %v", err)
+	}
+}

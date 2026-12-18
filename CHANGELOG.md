@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **MCP wake and steering parity (CW-20261218-0011).** `tether_session_send_turn` takes `mode`
+  (`now`, `queue`, `steer`); its description claimed steering but it only ever sent in `now` mode
+  (refused while busy). New `tether_session_wake` and `tether_session_interrupt`. The launch API and
+  MCP share one send dispatch (`Host.SendMode`).
+
 - **Wake and steering parity (CW-20261218-0011).** Wake resumes a stopped session's paused queue like
   start, so Ops and monitor messages queued while it was stopped are delivered (they stayed queued
   until an owner start). `/chat/v1` send now to an agent that cannot steer answers
