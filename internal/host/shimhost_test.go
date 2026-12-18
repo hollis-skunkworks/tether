@@ -184,3 +184,42 @@ func TestCrashedAgentRestarts(t *testing.T) {
 	}
 	t.Fatalf("not restarted: %+v", s.status())
 }
+
+// A record written before shim pids were kept (no shim.pid) gets it on reattach, from the socket.
+func TestReattachRecordsShimPID(t *testing.T) {
+	boot, root := t.TempDir(), t.TempDir()
+	shims, err := os.MkdirTemp("", "sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(shims) }()
+	writeSeat(t, boot, "designer", "continuity")
+	a := startHost(t, boot, root, shims)
+	st, err := a.h.OpenSession(context.Background(), "designer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := a.h.session(st.ID)
+	if err := s.ensureRunning(); err != nil {
+		t.Fatal(err)
+	}
+	want := s.record().Shim.PID
+	if want == 0 {
+		t.Skip("no shim pid on this platform")
+	}
+	s.update(func(r *Record) { r.Shim.PID = 0 }) // as a pre-pid host left it
+	if err := a.h.persistDurable(); err != nil {
+		t.Fatal(err)
+	}
+	a.restart()
+	b := startHost(t, boot, root, shims)
+	defer b.stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if r := b.h.session(st.ID).record(); r.Shim != nil && r.Shim.PID == want {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("shim pid after reattach = %d, want %d", b.h.session(st.ID).record().Shim.PID, want)
+}
