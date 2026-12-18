@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -235,7 +236,7 @@ func (h *Host) launch(ctx context.Context, seatID string) (Status, error) {
 	if len(command) == 0 {
 		return Status{}, fmt.Errorf("%w: terminal adapter %q is not configured", errConflict, seat.Terminal.Adapter)
 	}
-	env, err := seat.Environ(os.Environ())
+	env, err := seat.Environ(hostEnv())
 	if err != nil {
 		return Status{}, err
 	}
@@ -248,9 +249,20 @@ func (h *Host) launch(ctx context.Context, seatID string) (Status, error) {
 	if h.cfg.MaintenanceHeld != nil && h.cfg.MaintenanceHeld(seatID) {
 		return Status{}, errMaintenance
 	}
-	// Every launch starts a new session: other sessions of the seat, idle or
-	// not, never refuse it. Only a maintenance hold or MaxLive does.
-	if err := h.admit(ctx, seatID); err != nil {
+	// The owner's open of a continuity seat resumes its running session (its
+	// preferred continuing session, operator configuration). This never limits:
+	// a seat-less launch (LaunchSpec) always starts a new session.
+	if seat.Shape == seats.Continuity {
+		if err := h.admit(ctx, seatID, true); err != nil {
+			return Status{}, err // a maintenance hold on the seat's session refuses the open
+		}
+		if st, ok := h.runningOf(ctx, seatID); ok {
+			return st, nil
+		}
+	}
+	// Otherwise every open starts a new session: other sessions of the seat,
+	// idle or not, never refuse it. Only a maintenance hold or MaxLive does.
+	if err := h.admit(ctx, seatID, false); err != nil {
 		return Status{}, err
 	}
 	return h.spawn(ctx, session{Seat: seat.Seat}, seat.Dir, command, env)
@@ -258,8 +270,8 @@ func (h *Host) launch(ctx context.Context, seatID string) (Status, error) {
 
 // admit applies the maintenance holds recorded on a seat's sessions (when
 // seatID is set) and the MaxLive limit, with h.mu held.
-func (h *Host) admit(ctx context.Context, seatID string) error {
-	if seatID == "" && h.cfg.MaxLive < 1 {
+func (h *Host) admit(ctx context.Context, seatID string, holdsOnly bool) error {
+	if seatID == "" && (h.cfg.MaxLive < 1 || holdsOnly) {
 		return nil
 	}
 	entries, err := os.ReadDir(h.cfg.Root)
@@ -278,7 +290,7 @@ func (h *Host) admit(ctx context.Context, seatID string) error {
 		if seatID != "" && rec.Label == "" && rec.Seat == seatID && rec.MaintenanceHold {
 			return errMaintenance
 		}
-		if h.cfg.MaxLive < 1 {
+		if h.cfg.MaxLive < 1 || holdsOnly {
 			continue
 		}
 		status, err := h.status(ctx, rec)
@@ -289,7 +301,7 @@ func (h *Host) admit(ctx context.Context, seatID string) error {
 			live++
 		}
 	}
-	if h.cfg.MaxLive > 0 && live >= h.cfg.MaxLive {
+	if !holdsOnly && h.cfg.MaxLive > 0 && live >= h.cfg.MaxLive {
 		return fmt.Errorf("%w: configured limit of %d running terminal processes reached (%d running)", ErrAdmission, h.cfg.MaxLive, live)
 	}
 	return nil
@@ -462,4 +474,35 @@ func (h *Host) cleanFailedStart(child *exec.Cmd, done <-chan error, rec session)
 	defer stop()
 	status, err := h.status(check, rec)
 	return err == nil && status.State == StateExited
+}
+
+// runningOf finds a running session opened from seatID (not a seat-less launch), with h.mu held.
+func (h *Host) runningOf(ctx context.Context, seatID string) (Status, bool) {
+	entries, err := os.ReadDir(h.cfg.Root)
+	if err != nil {
+		return Status{}, false
+	}
+	for _, e := range entries {
+		rec, err := h.load(e.Name())
+		if err != nil || rec.Label != "" || rec.Seat != seatID {
+			continue
+		}
+		if st, err := h.status(ctx, rec); err == nil && st.State == StateRunning {
+			return st, true
+		}
+	}
+	return Status{}, false
+}
+
+// hostEnv is this process's environment without the variables that describe an outer managed
+// session this host may itself run in (they never describe the session being launched).
+func hostEnv() []string {
+	out := []string{}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "TETHER_") || strings.HasPrefix(kv, "OPS_TOKEN_FILE=") || strings.HasPrefix(kv, "OPS_TOKEN_STATUS_FILE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }

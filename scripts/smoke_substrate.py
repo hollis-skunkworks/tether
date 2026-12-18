@@ -220,7 +220,7 @@ def run_smoke(root):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 state, _ = request("GET", term, key=operator)
-                if state["state"] == "stopped":
+                if state["state"] in ("stopped", "exited"):
                     terminal = None
                     break
                 time.sleep(0.025)

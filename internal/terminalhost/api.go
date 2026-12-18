@@ -76,7 +76,7 @@ func (h *Host) LaunchSpec(ctx context.Context, s Spec) (Status, error) {
 			return Status{}, ErrExists
 		}
 	}
-	if err := h.admit(ctx, ""); err != nil {
+	if err := h.admit(ctx, "", false); err != nil {
 		return Status{}, err
 	}
 	rec := session{

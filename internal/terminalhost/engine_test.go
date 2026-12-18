@@ -18,7 +18,7 @@ import (
 	"github.com/hollis-skunkworks/tether/internal/shim"
 )
 
-const shimFixtureEnv = "TETHER_TERMINALHOST_SHIM_FIXTURE"
+const shimFixtureEnv = "TERMINALHOST_SHIM_FIXTURE"
 
 // TestTerminalhostShimFixture runs the real shim when the host re-executes
 // the test binary as its shim command.
@@ -267,6 +267,13 @@ func TestSeatLaunchIsNeverRefusedForExistingSessions(t *testing.T) {
 		second, err := f.host.launch(context.Background(), seat)
 		if err != nil {
 			t.Fatalf("%s second: %v", seat, err)
+		}
+		if seat == "cont" {
+			// The owner's open of a continuity seat resumes its running session (never a limit).
+			if first.ID != second.ID {
+				t.Fatalf("cont: the owner open did not resume %s", first.ID)
+			}
+			continue
 		}
 		if first.ID == second.ID {
 			t.Fatalf("%s: second launch handed back session %s", seat, first.ID)
