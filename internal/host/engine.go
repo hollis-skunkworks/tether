@@ -43,7 +43,7 @@ type RuntimeSpec struct {
 	// carrying it).
 	Env      map[string]string `json:"env,omitempty"`
 	EnvFiles map[string]string `json:"env_files,omitempty"`
-	// MCPConfig is a .mcp.json path relative to the workspace's work dir, or SessionMCPConfig
+	// MCPConfig is a .mcp.json path inside the workspace's work dir (relative, no ".."), or SessionMCPConfig
 	// ("session"): the host's trusted session_mcp set, strict (the agent gets only that set).
 	MCPConfig string `json:"mcp_config,omitempty"`
 	StrictMCP bool   `json:"strict_mcp,omitempty"`

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`runtime.mcp_config` must be inside the work dir.** An absolute or escaping path was joined onto the
+  workspace work dir (`/etc/x.json` became `<work>/etc/x.json`) and failed only at start; it is now a
+  `400` at launch. Use a relative path inside the work tree, or `"session"` for the host's trusted set.
+
 - **A failed launch stays failed.** A launch refused because its first turn could not be read was
   archived and then marked failed; the archive's Closed event moved it on to closed (failed -> closed is
   allowed), so a retry or replay reported "closed" and the 422 itself could race to say so. It is now
