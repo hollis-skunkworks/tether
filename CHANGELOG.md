@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Source-address allowlist (`tether.allowed_peers`).** An engine bound to a tailnet address can answer its
+  HTTP API only to named peers: a list of CIDR prefixes (a bare address is one host). Every other TCP peer gets
+  `403 peer_not_allowed` on every route, before identity, auth or scopes, so no key is needed for the refusal
+  and none is checked; one log line per refusal names the peer and path, never a header. Only the TCP peer
+  counts, never `X-Forwarded-For`. A host firewall cannot do this on a tailnet (tailscaled accepts
+  `tailscale0` traffic before ufw), and there the source address is bound to the peer's WireGuard key. An
+  invalid entry stops the engine at startup. Empty or absent (the default): no restriction, as before.
+
 - **Workspace facts on the presence surface (`GET /presence/v1/workspaces?source=`, `tether.workspace_fact_roots`).**
   Ops can preflight a remote host's prepared worker mirror before it launches there: whether `MIRROR.json` is
   present, its digest, schema, profile and age, and for each mirrored repo the actual HEAD, whether it matches
