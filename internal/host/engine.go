@@ -248,7 +248,12 @@ func withEnv(env []string, name, value string) []string {
 // session, never the one being launched, so they are removed from the base environment.
 // SUBSTRATE_CONFIG is the host's own configuration: an agent that inherited it would open the
 // host's databases with any Substrate program it runs.
-var inheritedPrefixes = []string{"TETHER_", "OPS_TOKEN_FILE=", "OPS_TOKEN_STATUS_FILE=", "SUBSTRATE_CONFIG="}
+// SSH_AUTH_SOCK and SSH_AGENT_PID name the host user's SSH agent: an agent that inherited them could
+// authenticate as that user to GitHub and other SSH hosts with every key the agent holds
+// (CW-20261219-0019). Launched sessions never need it: mirrors are refreshed by their own unit, and
+// integrators push. A session that should have SSH access gets it explicitly, not by inheritance.
+var inheritedPrefixes = []string{"TETHER_", "OPS_TOKEN_FILE=", "OPS_TOKEN_STATUS_FILE=", "SUBSTRATE_CONFIG=",
+	"SSH_AUTH_SOCK=", "SSH_AGENT_PID="}
 
 func baseEnv(env []string) []string {
 	out := make([]string, 0, len(env))
