@@ -75,7 +75,20 @@ type Mirror struct {
 	RefreshedAt string         `json:"refreshed_at,omitempty"`
 	AgeSeconds  *int64         `json:"age_seconds,omitempty"`
 	Repos       []ManifestRepo `json:"repos"`
-	Error       string         `json:"error,omitempty"`
+	// Go is the manifest's Go module cache record, when the refresh filled one (mirror_refresh.py
+	// writes it only after every module download for this commit succeeded). Absent: not filled.
+	Go    *GoCache `json:"go,omitempty"`
+	Error string   `json:"error,omitempty"`
+}
+
+// GoCache is the passed-through part of MIRROR.json's "go" record: where the shared module cache is,
+// how many Go modules were filled for this commit, whether all succeeded, and when. The module list
+// and the go binary path are not passed (CW-20261219-0017, the Ops preflight contract).
+type GoCache struct {
+	Modcache string `json:"modcache"`
+	Modules  int    `json:"modules"`
+	Complete bool   `json:"complete"`
+	FilledAt string `json:"filled_at,omitempty"`
 }
 
 // ManifestRepo is one repository as the manifest pins it.
@@ -167,9 +180,10 @@ func Observe(ctx context.Context, roots []string, source string) (Report, error)
 	sum := sha256.Sum256(data)
 	rep.Mirror.SHA256 = hex.EncodeToString(sum[:])
 	var m struct {
-		Schema      string `json:"schema"`
-		Profile     string `json:"profile"`
-		RefreshedAt string `json:"refreshed_at"`
+		Schema      string   `json:"schema"`
+		Profile     string   `json:"profile"`
+		RefreshedAt string   `json:"refreshed_at"`
+		Go          *GoCache `json:"go"`
 		Repos       []struct {
 			Name   string `json:"name"`
 			Path   string `json:"path"`
@@ -188,6 +202,7 @@ func Observe(ctx context.Context, roots []string, source string) (Report, error)
 		return rep, nil
 	}
 	rep.Mirror.Profile, rep.Mirror.RefreshedAt = m.Profile, m.RefreshedAt
+	rep.Mirror.Go = m.Go
 	if t, err := time.Parse(time.RFC3339, m.RefreshedAt); err == nil {
 		age := int64(now.Sub(t) / time.Second)
 		rep.Mirror.AgeSeconds = &age
