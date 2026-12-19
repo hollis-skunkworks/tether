@@ -401,20 +401,22 @@ func (h *Host) session(id string) *session {
 
 // SeatView is one seat with its sessions.
 type SeatView struct {
-	Seat        string          `json:"seat"`
-	Name        string          `json:"name"`
-	DisplayName string          `json:"display_name,omitempty"`
-	Summary     string          `json:"summary,omitempty"`
-	Shape       string          `json:"shape"`
-	MaxSessions int             `json:"max_sessions"`
-	Runtime     string          `json:"runtime"`
-	Adapter     string          `json:"adapter"`
-	Transport   string          `json:"transport,omitempty"`
-	Model       string          `json:"model,omitempty"`
-	Effort      string          `json:"effort,omitempty"`
-	Version     string          `json:"version,omitempty"`
-	Lock        json.RawMessage `json:"lock,omitempty"`
-	Error       string          `json:"error,omitempty"`
+	Seat        string `json:"seat"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	Shape       string `json:"shape"`
+	MaxSessions int    `json:"max_sessions"`
+	Runtime     string `json:"runtime"`
+	Adapter     string `json:"adapter"`
+	Transport   string `json:"transport,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	// Runtimes are what a new session can be opened with, the default first.
+	Runtimes []RuntimeOption `json:"runtimes,omitempty"`
+	Version  string          `json:"version,omitempty"`
+	Lock     json.RawMessage `json:"lock,omitempty"`
+	Error    string          `json:"error,omitempty"`
 	// MCPServers names the seat's own MCP servers; SurfaceTools its grant of the Surface
 	// app's tools (with the defaults every seat has).
 	MCPServers   []string `json:"mcp_servers,omitempty"`
@@ -423,6 +425,30 @@ type SeatView struct {
 	// Archived counts the seat's archived sessions (GET /seats/{seat}/archived lists them).
 	Archived int      `json:"archived"`
 	Sessions []Status `json:"sessions"`
+}
+
+// RuntimeOption is a seat's runtime as a client sees it: never its environment.
+type RuntimeOption struct {
+	ID      string   `json:"id"`
+	Label   string   `json:"label"`
+	Adapter string   `json:"adapter"`
+	Model   string   `json:"model"`
+	Models  []string `json:"models"` // every model that can be chosen, the default first
+	Effort  string   `json:"effort,omitempty"`
+	Efforts []string `json:"efforts,omitempty"`
+}
+
+func optionOf(r seats.Runtime) RuntimeOption {
+	o := RuntimeOption{ID: r.ID, Label: r.Label, Adapter: r.Adapter, Model: r.Model, Models: []string{r.Model}, Effort: r.Effort, Efforts: r.Efforts}
+	if o.Label == "" {
+		o.Label = r.ID
+	}
+	for _, m := range r.Models {
+		if m != r.Model {
+			o.Models = append(o.Models, m)
+		}
+	}
+	return o
 }
 
 // Seats lists every seat and its live (non-archived) sessions.
@@ -442,6 +468,13 @@ func (h *Host) Seats() ([]SeatView, error) {
 		v := SeatView{Seat: st.Seat, Name: st.Name, DisplayName: h.seatName(st.Seat), Summary: st.Summary, Shape: st.Shape, MaxSessions: st.MaxSessions,
 			Runtime: st.Runtime, Adapter: st.ACP.Adapter, Model: st.Model, Effort: st.Effort, Version: st.Version,
 			Lock: st.LockJSON, Error: st.Err, Dir: st.Dir, Sessions: []Status{}}
+		for _, r := range st.Runtimes {
+			v.Runtimes = append(v.Runtimes, optionOf(r))
+		}
+		if len(v.Runtimes) > 0 {
+			d := v.Runtimes[0]
+			v.Runtime, v.Adapter, v.Model, v.Effort = d.Adapter, d.Adapter, d.Model, d.Effort
+		}
 		if st.Terminal != nil {
 			v.Adapter, v.Transport = st.Terminal.Adapter, "terminal"
 		}
@@ -493,6 +526,8 @@ type LaunchOpts struct {
 	SessionID string
 	// Spec launches without a seat (seatID is then ignored; the label names the session).
 	Spec *RuntimeSpec
+	// Choice picks among the seat's runtimes. Nil: the seat's default.
+	Choice *seats.Choice
 	// Workspace selects the session's private workspace. Nil: a spec session gets a new empty one;
 	// a seat session gets a private copy of its boot dir when the host's seat_workspaces is
 	// "private", else runs in the shared boot dir (legacy).
@@ -547,6 +582,21 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 		if seat.Terminal != nil {
 			return Status{}, fmt.Errorf("%w: seat %s uses the terminal API", ErrConflict, seatID)
 		}
+		asked := lo.Choice != nil
+		if asked || len(seat.Runtimes) > 0 {
+			c := seats.Choice{}
+			if asked {
+				c = *lo.Choice
+			}
+			c, err := seat.Resolve(c)
+			if err != nil {
+				return Status{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+			}
+			seat, lo.Choice = seat.With(c), &c
+		}
+		if asked && !lo.Instance && seat.Shape == seats.Continuity {
+			return Status{}, fmt.Errorf("%w: a continuity seat continues one session; its runtime is not chosen per session", ErrInvalid)
+		}
 	}
 	if lo.Predecessor != nil && !lo.Predecessor.valid() {
 		return Status{}, fmt.Errorf("%w: predecessor fields are one line of at most 512 characters", ErrInvalid)
@@ -598,6 +648,7 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 	rec := Record{ID: id, Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume && lo.Spec == nil,
 		LaunchID: lo.LaunchID, LaunchContext: cloneContext(lo.Context),
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated},
+		Choice:     lo.Choice,
 		Spec:       lo.Spec, Workspace: ws, Predecessor: lo.Predecessor, PendingHandoff: lo.Handoff, HoldStart: lo.HoldStart}
 	s := newSession(h, rec)
 	h.mu.Lock()

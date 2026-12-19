@@ -51,6 +51,9 @@ type Launch struct {
 		Worklist string `json:"worklist"`
 	} `json:"continuity"`
 	Lock string `json:"lock"`
+	// Runtimes are the providers and models a session of this seat can be opened with, the default
+	// first (runtime.go). They replace runtime, acp, model, effort and permission_mode above.
+	Runtimes []Runtime `json:"runtimes,omitempty"`
 	// SurfaceTools are Surface tools this seat gets beyond the defaults every chat seat has
 	// (cards and cite): tool names or path.Match globs, e.g. "notes_*".
 	SurfaceTools []string `json:"surface_tools"`
@@ -149,6 +152,12 @@ func Load(dir string) Seat {
 		s.Err = "unknown shape " + s.Shape
 	case s.Terminal != nil && (s.Terminal.Adapter == "" || s.ACP.Adapter != ""):
 		s.Err = "terminal needs an adapter and cannot also select an ACP adapter"
+	case s.Terminal != nil && len(s.Runtimes) > 0:
+		s.Err = "a terminal seat cannot list runtimes"
+	default:
+		if err := s.checkRuntimes(); err != nil {
+			s.Err = err.Error()
+		}
 	}
 	if s.Shape == Continuity || s.MaxSessions < 1 {
 		if s.Shape == Continuity {

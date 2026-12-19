@@ -201,7 +201,17 @@ func (h *Host) seatFor(rec Record) (seats.Seat, bool) {
 		}
 		return rec.Spec.seatOf(rec.Seat, dir), true
 	}
-	return h.seat(rec.Seat)
+	seat, ok := h.seat(rec.Seat)
+	if !ok || len(seat.Runtimes) == 0 {
+		return seat, ok
+	}
+	c := seats.Choice{}
+	if rec.Choice != nil {
+		c = *rec.Choice
+	} else { // opened before the seat offered a choice
+		c, _ = seat.Resolve(c)
+	}
+	return seat.With(c), true
 }
 
 // workDir is the effective working directory of a session: its private work dir, else the seat's
@@ -280,6 +290,10 @@ func (h *Host) configRevision(rec Record, seat seats.Seat) string {
 		b, _ := os.ReadFile(seat.Dir + "/launch.json")
 		sum.Write(b)
 		sum.Write(seat.LockJSON)
+		if rec.Choice != nil {
+			c, _ := json.Marshal(rec.Choice)
+			sum.Write(c)
+		}
 	}
 	b, _ := json.Marshal(h.cfg.Adapters[seat.ACP.Adapter])
 	sum.Write(b)
