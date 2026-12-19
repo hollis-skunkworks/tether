@@ -30,7 +30,7 @@ revoke)
 hold)
   while [ $# -gt 0 ]; do case "$1" in --token-out) T="$2";; --status-file) S="$2";; --state-dir) D="$2";; esac; shift; done
   [ -f "$D/session.parent" ] || echo "parent" > "$D/session.parent"
-  echo "tok-1" > "$T"; echo '{"first_jti":"jti-first"}' > "$S"
+  echo "tok-1" > "$T"; [ -n "$WARDEN_FAKE_STATUS_DELAY" ] && sleep "$WARDEN_FAKE_STATUS_DELAY"; echo '{"first_jti":"jti-first"}' > "$S"
   trap 'exit 0' TERM; while :; do sleep 0.1; done;;
 esac
 `
@@ -397,5 +397,23 @@ func TestMessagingHolderBesideGateway(t *testing.T) {
 	}
 	if (Config{WardenCmd: "w", WardenURL: "u", AgentCredential: "a", AgentSub: "s", StateRoot: "r", Messaging: &Gateway{}}).Valid() == nil {
 		t.Fatal("messaging without scopes must be invalid")
+	}
+}
+
+// The real holder writes the token first and the status (with first_jti) after it. PreStart must wait
+// for both, or a session can start with no token_jti recorded (CW-20261219-0019).
+func TestPreStartWaitsForStatusWrittenAfterToken(t *testing.T) {
+	t.Setenv("WARDEN_FAKE_STATUS_DELAY", "0.5")
+	on := true
+	h, c, _ := newHolder(t, &on)
+	t.Cleanup(func() { h.stop(c, "s3") })
+	facts := map[string]string{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.PreStart(ctx, lifecycle.PreStart{Session: "s3", Seat: "worker", Facts: func(k, v string) { facts[k] = v }}); err != nil {
+		t.Fatal(err)
+	}
+	if facts["token_jti"] != "jti-first" {
+		t.Fatalf("token_jti not recorded when the status came after the token: facts = %v", facts)
 	}
 }

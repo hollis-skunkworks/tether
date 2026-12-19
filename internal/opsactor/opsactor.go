@@ -195,19 +195,25 @@ func (h *Holder) PreStart(ctx context.Context, p lifecycle.PreStart) (map[string
 		return nil, err
 	}
 	token := c.tokenFile(p.Session)
+	// Wait for the token AND its status document: `warden actor hold` writes the token first, then
+	// the status (each atomically), so a token alone doesn't yet say which jti it is. Reading the
+	// status once, right after the token appeared, could miss token_jti (CW-20261219-0019).
+	jti := ""
 	for {
 		if fi, err := os.Stat(token); err == nil && fi.Size() > 0 {
-			break
+			if jti = firstJTI(c.statusFile(p.Session)); jti != "" {
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
-			h.log().Warn("no ops token yet; the holder keeps trying", "session", p.Session)
+			h.log().Warn("no ops token and status yet; the holder keeps trying", "session", p.Session)
 			goto done
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 done:
-	if jti := firstJTI(c.statusFile(p.Session)); jti != "" {
+	if jti != "" {
 		p.Fact("token_jti", jti)
 	}
 	env := map[string]string{"OPS_TOKEN_FILE": token, "OPS_TOKEN_STATUS_FILE": c.statusFile(p.Session)}
