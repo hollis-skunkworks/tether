@@ -28,6 +28,8 @@ import (
 	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/workspace"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 // engineEnv is a host with the launch API behind a stand-in guard (X-Test-Principal).
@@ -400,7 +402,7 @@ func TestEngineCapabilitiesAreExplicit(t *testing.T) {
 // restarts it, evidence is kept); takeover verifies and ends exactly that process; a confirmed
 // loss is "lost" with its turn uncertain, restored only on request.
 func TestEngineRecoveryEvidenceAndTakeover(t *testing.T) {
-	boot, root, shims := t.TempDir(), t.TempDir(), t.TempDir()
+	boot, root, shims := t.TempDir(), t.TempDir(), sockdir.New(t)
 	writeSeat(t, boot, "skills", "concurrent")
 	first := startHost(t, boot, root, shims)
 	st, err := first.h.OpenSession(context.Background(), "skills")

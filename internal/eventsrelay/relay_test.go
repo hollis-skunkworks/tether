@@ -603,21 +603,63 @@ func TestOutageNeverBlocksTheJournal(t *testing.T) {
 	defer srv.Close()
 	defer close(release)
 	g := newRig(t, srv.URL)
+	// Baseline: the same 200 fsynced appends to a journal in the same directory with no relay at
+	// all, so the bound below scales with this disk's fsync cost (a CI runner's disk-backed temp dir
+	// takes tens of seconds for what tmpfs does in milliseconds) and still means what it did.
+	idle, err := lifecycle.OpenDurable(filepath.Join(g.dir, "baseline"), lifecycle.DurableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill(t, idle, 1)
+	start := time.Now()
+	fill(t, idle, 200)
+	baseline := time.Since(start)
+	_ = idle.Close()
 	j, err := lifecycle.OpenDurable(filepath.Join(g.dir, "journal"), lifecycle.DurableOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer j.Close()
 	fill(t, j, 1)
+	// No client timeout: the relay stays stuck in its request until the server answers, which it
+	// does only when the test ends.
+	g.cfg.Client = &http.Client{}
 	r := g.relay(t, j)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = r.Run(ctx); close(done) }()
 	time.Sleep(20 * time.Millisecond) // the relay is now stuck in a request
-	start := time.Now()
-	fill(t, j, 200)
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("200 fsynced appends took %v while the relay was stuck", d)
+	// The property: a relay stuck in a request never blocks the journal. An append that waited on
+	// the relay would not finish before the test ends, so the appends run in a goroutine and any
+	// finite limit proves it; the limit only has to tolerate this disk. 3 s is the floor on a fast
+	// disk; on a slow one, three times the no-relay run plus a second absorbs fsync jitter.
+	limit := max(3*time.Second, 3*baseline+time.Second)
+	type result struct {
+		took time.Duration
+		err  error
+	}
+	appended := make(chan result, 1)
+	go func() {
+		start := time.Now()
+		for i := range 200 {
+			e := lifecycle.Event{Kind: lifecycle.Started, Session: fmt.Sprintf("ses_%d", i), Seat: "seat-a", At: time.Unix(1700000000+int64(i), 0).UTC()}
+			if err := j.Handle(context.Background(), e); err != nil {
+				appended <- result{err: err}
+				return
+			}
+		}
+		appended <- result{took: time.Since(start)}
+	}()
+	select {
+	case res := <-appended:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if d := res.took; d > limit {
+			t.Fatalf("200 fsynced appends took %v while the relay was stuck (limit %v; %v with no relay)", d, limit, baseline)
+		}
+	case <-time.After(limit):
+		t.Fatalf("200 fsynced appends did not finish within %v while the relay was stuck (%v with no relay)", limit, baseline)
 	}
 	if j.HighWater() != 201 {
 		t.Fatalf("hw %d", j.HighWater())

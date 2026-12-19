@@ -7,14 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 func TestLaunchGuardsAndFailedSpawnCleanup(t *testing.T) {
-	root, err := os.MkdirTemp("", "tether-term-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root := sockdir.New(t) // the terminal sockets live under it
 	boot := filepath.Join(root, "boot")
 	seat := filepath.Join(boot, "test")
 	if err := os.MkdirAll(seat, 0o700); err != nil {

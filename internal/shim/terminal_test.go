@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 func TestTerminalShimChild(t *testing.T) {
@@ -43,11 +45,7 @@ func TestTerminalForegroundChild(t *testing.T) {
 }
 
 func TestTerminalReattachAndResize(t *testing.T) {
-	dir, err := os.MkdirTemp("", "tether-tty-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := sockdir.New(t) // the socket and its journal
 	socket := filepath.Join(dir, "tty.sock")
 	journal := filepath.Join(dir, "tty.journal")
 	shell := `stty -echo
@@ -84,6 +82,7 @@ done`
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		var conn net.Conn
+		var err error
 		for {
 			conn, err = net.DialTimeout("unix", socket, time.Second)
 			if err == nil {

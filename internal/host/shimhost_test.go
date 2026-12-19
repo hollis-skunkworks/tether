@@ -14,6 +14,8 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 	"github.com/hollis-labs/libs/agent/chat/sqlitestore"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 type liveHost struct {
@@ -84,11 +86,7 @@ func (l liveHost) finalTexts(t *testing.T, conv string) string {
 // shows in the conversation; the next turn goes to the same process.
 func TestAgentOutlivesHostRestart(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
-	shims, err := os.MkdirTemp("", "sh") // short: unix socket paths are limited
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(shims) }()
+	shims := sockdir.New(t) // short: unix socket paths are limited
 	writeSeat(t, boot, "designer", "continuity")
 
 	ctx := context.Background()
@@ -188,11 +186,7 @@ func TestCrashedAgentRestarts(t *testing.T) {
 // A record written before shim pids were kept (no shim.pid) gets it on reattach, from the socket.
 func TestReattachRecordsShimPID(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
-	shims, err := os.MkdirTemp("", "sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(shims) }()
+	shims := sockdir.New(t)
 	writeSeat(t, boot, "designer", "continuity")
 	a := startHost(t, boot, root, shims)
 	st, err := a.h.OpenSession(context.Background(), "designer")
