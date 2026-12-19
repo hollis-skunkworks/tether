@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Workspace facts on the presence surface (`GET /presence/v1/workspaces?source=`, `tether.workspace_fact_roots`).**
+  Ops can preflight a remote host's prepared worker mirror before it launches there: whether `MIRROR.json` is
+  present, its digest, schema, profile and age, and for each mirrored repo the actual HEAD, whether it matches
+  the manifest and how many status entries it has. Read only, `tether.presence` scope, and only for sources that
+  resolve inside the configured roots (off by default: `404 not_configured`). Repo paths that escape the source
+  are reported per repo and never read.
+
 - **Session grants are renewed while the session lives (`ops_actor.grant_renew`, default 12h).** `warden
   actor hold` enrolls once with a 24h grant and never renews it, so a session living past 24h lost Ops,
   gateway and messaging tokens (the PM's session, 18 December). The host now renews each grant with the

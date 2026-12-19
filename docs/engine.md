@@ -241,6 +241,7 @@ tether:
   journal: {max_entries: 50000, max_bytes: 67108864}
   events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
   session_mcp: /path/to/session-mcp.json   # for runtime.mcp_config "session"
+  workspace_fact_roots: [/home/u/.local/share/ops/profiles]   # GET /presence/v1/workspaces; default none (404)
 ```
 
 **Session MCP.** A launched session gets MCP servers with `runtime.mcp_config: "session"`: the host's

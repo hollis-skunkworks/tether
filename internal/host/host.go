@@ -104,6 +104,10 @@ type Config struct {
 	// JournalDir, when set, keeps the lifecycle journal and the launch and turn ledgers durable
 	// there (default Root/data).
 	JournalDir string
+	// WorkspaceFactRoots are the absolute directories whose prepared sources GET
+	// /presence/v1/workspaces may report on (internal/wsfacts). Empty: the route answers 404
+	// not_configured.
+	WorkspaceFactRoots []string
 }
 
 // Seat workspace modes.

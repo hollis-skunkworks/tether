@@ -104,6 +104,9 @@ type settings struct {
 	StagingRoot          string                          `json:"staging_root"`
 	Journal              journalSettings                 `json:"journal"`
 	EventsRelay          *relaySettings                  `json:"events_relay"`
+	// WorkspaceFactRoots are the absolute directories whose prepared sources the presence route
+	// GET /presence/v1/workspaces reports on. Empty (default): the route answers 404 not_configured.
+	WorkspaceFactRoots []string `json:"workspace_fact_roots"`
 }
 
 type journalSettings struct {
@@ -175,6 +178,11 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, errors.New("tether: events_relay needs an absolute HTTP(S) url without credentials and a token_file")
 		}
 	}
+	for _, r := range cfg.WorkspaceFactRoots {
+		if !filepath.IsAbs(r) {
+			return cfg, fmt.Errorf("tether: workspace_fact_roots entries must be absolute paths, got %q", r)
+		}
+	}
 	for name, command := range cfg.Adapters {
 		if strings.TrimSpace(name) == "" || len(command) == 0 || strings.TrimSpace(command[0]) == "" {
 			return cfg, fmt.Errorf("tether adapters: %q needs a command", name)
@@ -197,7 +205,7 @@ func serve(ctx context.Context, app *module.App) error {
 		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
-		SessionMCP: cfg.SessionMCP,
+		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()
