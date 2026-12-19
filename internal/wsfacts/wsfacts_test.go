@@ -553,3 +553,39 @@ func TestBannedConfigKeys(t *testing.T) {
 		}
 	}
 }
+
+// The Go module cache record is passed through as mirror.go (modcache, modules, complete, filled_at)
+// and nothing else of it; a manifest without one reports no go record.
+func TestGoModuleCacheRecordPassThrough(t *testing.T) {
+	root, mirror, head := fixture(t)
+	writeManifest(t, mirror, time.Now(), repoSpec{"o/one", "repos/one", head})
+	if rep := observe(t, []string{root}, filepath.Join(root, "worker-test", "current")); rep.Mirror.Go != nil {
+		t.Fatalf("no go record in the manifest, got %+v", rep.Mirror.Go)
+	}
+	b, err := os.ReadFile(filepath.Join(mirror, ManifestName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["go"] = map[string]any{"modcache": "/home/u/.local/share/ops/gomodcache", "modules": 24, "complete": true,
+		"go": "/secret/path/to/go", "filled_at": "2026-12-19T04:07:16Z", "go_mods": []string{"o/one/ops"}}
+	out, _ := json.Marshal(m)
+	writeFile(t, filepath.Join(mirror, ManifestName), string(out))
+	rep := observe(t, []string{root}, filepath.Join(root, "worker-test", "current"))
+	g := rep.Mirror.Go
+	if g == nil || g.Modcache != "/home/u/.local/share/ops/gomodcache" || g.Modules != 24 || !g.Complete || g.FilledAt != "2026-12-19T04:07:16Z" {
+		t.Fatalf("go record not passed through: %+v", g)
+	}
+	js, _ := json.Marshal(rep)
+	for _, leak := range []string{"/secret/path/to/go", "go_mods", "o/one/ops"} {
+		if strings.Contains(string(js), leak) {
+			t.Fatalf("response leaks %q: %s", leak, js)
+		}
+	}
+	if !rep.Complete {
+		t.Fatalf("a go record must not change completeness: %+v", rep)
+	}
+}

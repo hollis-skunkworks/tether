@@ -10,6 +10,7 @@
   `tailscale0` traffic before ufw), and there the source address is bound to the peer's WireGuard key. An
   invalid entry stops the engine at startup. Empty or absent (the default): no restriction, as before.
 
+- **Workspace facts pass through the mirror's Go module cache record** (`mirror.go`: `modcache`, `modules`, `complete`, `filled_at`) so a launcher's remote preflight can require a filled cache (CW-20261219-0017).
 - **Workspace facts on the presence surface (`GET /presence/v1/workspaces?source=`, `tether.workspace_fact_roots`).**
   Ops can preflight a remote host's prepared worker mirror before it launches there: whether `MIRROR.json` is
   present, its digest, schema, profile and age, and for each mirrored repo the actual HEAD, whether it matches
