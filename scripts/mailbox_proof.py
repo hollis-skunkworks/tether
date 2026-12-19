@@ -26,6 +26,7 @@ import signal
 import socket
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -201,10 +202,13 @@ esac
         cred = self.root / "launcher.parent"
         cred.write_text("launcher-parent")
         cred.chmod(0o600)
+        # Unix socket paths are limited to 107 bytes, and CI's TMPDIR is long (runner temp on disk): the
+        # shims get their own short directory under /tmp, removed in cleanup(). Nothing else goes there.
+        self.shims = Path(tempfile.mkdtemp(prefix="tms", dir="/tmp"))
         self.config = self.root / "tether.json"
         self.config.write_text(json.dumps({
             "tether": {"boot_root": str(self.root / "boot"), "root": str(self.root / "data"), "owner": "operator",
-                       "shim_dir": str(self.root / "shims"), "agents_outlive_host": True,
+                       "shim_dir": str(self.shims), "agents_outlive_host": True,
                        "adapters": {"claude": [str(self.fake), "-test.run=^$"]}},
             "ops_actor": {"warden_cmd": str(warden), "warden_url": "https://warden.invalid", "agent_credential": str(cred),
                           "agent_sub": "agent:tether/proof", "state_root": str(self.root / "actors"),
@@ -355,6 +359,7 @@ esac
             except OSError:
                 pass
         self.mail_srv.shutdown()
+        shutil.rmtree(self.shims, ignore_errors=True)
 
 
 def main():
