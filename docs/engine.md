@@ -242,7 +242,21 @@ tether:
   events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
   session_mcp: /path/to/session-mcp.json   # for runtime.mcp_config "session"
   workspace_fact_roots: [/home/u/.local/share/ops/profiles]   # GET /presence/v1/workspaces; default none (404)
+  allowed_peers: [100.112.71.40, "fd7a:115c:a1e0::/48"]       # source-address allowlist; default none (no restriction)
 ```
+
+**Allowed peers.** `allowed_peers` lists CIDR prefixes (a bare address is one host, `/32` or `/128`) whose
+TCP peers the HTTP server answers. Any other peer gets `403 {"code":"peer_not_allowed","message":...}` on
+every route, before identity, auth or scope handling, so no bearer key is needed for the refusal and none
+is checked; the host logs one line per refusal with the peer address and path. Only the TCP peer counts
+(`X-Forwarded-For` and other headers are ignored), and an IPv4-mapped IPv6 peer is matched as IPv4. An
+entry that is not an address or prefix (or carries an IPv6 zone) stops the engine at startup, naming it.
+Empty or absent: no restriction. It is meant for an engine bound to a tailnet address, where tailscaled
+binds the source address to the peer's WireGuard key and accepts `tailscale0` traffic before a host
+firewall such as ufw sees it. List every caller: the launcher (Ops) and, when launched sessions reach this
+engine through `public_url` (the session MCP proxy at `/session-mcp/{id}`), this host's own address as
+those connections arrive (a connection to the host's tailnet address comes from that same address), and
+loopback if the engine also answers there.
 
 **Session MCP.** A launched session gets MCP servers with `runtime.mcp_config: "session"`: the host's
 `session_mcp` file (`.mcp.json` shape), strict, so the agent sees only that set. A launch that asks for it

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -107,6 +108,11 @@ type settings struct {
 	// WorkspaceFactRoots are the absolute directories whose prepared sources the presence route
 	// GET /presence/v1/workspaces reports on. Empty (default): the route answers 404 not_configured.
 	WorkspaceFactRoots []string `json:"workspace_fact_roots"`
+	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
+	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
+	// Empty (default): no restriction.
+	AllowedPeers []string `json:"allowed_peers"`
+	allowedPeers []netip.Prefix
 }
 
 type journalSettings struct {
@@ -182,6 +188,9 @@ func readSettings(app *module.App) (settings, error) {
 		if !filepath.IsAbs(r) {
 			return cfg, fmt.Errorf("tether: workspace_fact_roots entries must be absolute paths, got %q", r)
 		}
+	}
+	if cfg.allowedPeers, err = parseAllowedPeers(cfg.AllowedPeers); err != nil {
+		return cfg, err
 	}
 	for name, command := range cfg.Adapters {
 		if strings.TrimSpace(name) == "" || len(command) == 0 || strings.TrimSpace(command[0]) == "" {
@@ -349,7 +358,10 @@ func serve(ctx context.Context, app *module.App) error {
 	if err != nil {
 		return err
 	}
-	return httphost.Serve(ctx, app, identity.From(app).Middleware(reattachProxyRoute(handler)), httphost.ServeOptions{})
+	// allowed_peers wraps the whole server handler, outermost: every route (Tether's mounts, the
+	// session routes, /healthz, /api/ identity and setup, the not-found fallback) refuses a peer
+	// outside the list before identity, auth or scopes run.
+	return httphost.Serve(ctx, app, allowPeers(cfg.allowedPeers, slog.Default(), identity.From(app).Middleware(reattachProxyRoute(handler))), httphost.ServeOptions{})
 }
 
 // stopChatStreams releases long polls and event streams while the Substrate

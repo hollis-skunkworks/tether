@@ -19,6 +19,100 @@ from urllib.parse import quote
 REPO = Path(__file__).resolve().parents[1]
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def peers_check(root, tether, base):
+    """tether.allowed_peers through the real binary: an invalid entry stops startup; a peer outside the
+    list gets 403 peer_not_allowed on every route (Tether's mounts, /healthz, /api/ setup, unknown paths)
+    before any key is looked at; a listed peer (source 127.0.0.2) reaches health and the auth guard."""
+    proot = root / "peers"
+    proot.mkdir()
+    port = free_port()
+    cfg = json.loads(json.dumps(base))
+    cfg["tether"].update({"root": str(proot / "data"), "shim_dir": str(proot / "shims")})
+    cfg["database"] = {"sqlite": {"path": str(proot / "identity.db")},
+                       "stores": {"chat": {"driver": "sqlite", "sqlite": {"path": str(proot / "data" / "data" / "chat.db")}}}}
+    cfg["identity"]["key_file"] = str(proot / "identity.key")
+    cfg["httphost"] = {"addr": f"127.0.0.1:{port}"}
+    config = proot / "tether.json"
+    env = {**os.environ, "SUBSTRATE_CONFIG": str(config)}
+    env.pop("XDG_RUNTIME_DIR", None)
+
+    cfg["tether"]["allowed_peers"] = ["100.64.0.1", "not-a-cidr"]
+    config.write_text(json.dumps(cfg))
+    r = subprocess.run([tether, "serve"], cwd=proot, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and 'allowed_peers entry "not-a-cidr"' in r.stdout + r.stderr, (r.returncode, r.stdout[-500:], r.stderr[-500:])
+    print("PASS allowed_peers: an invalid entry stops the engine at startup", flush=True)
+
+    cfg["tether"]["allowed_peers"] = ["127.0.0.2", "fd7a:115c:a1e0::/48"]
+    config.write_text(json.dumps(cfg))
+
+    def call(method, path, source, key=None):
+        c = client.HTTPConnection("127.0.0.1", port, timeout=10, source_address=(source, 0))
+        h = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "X-Requested-With": "XMLHttpRequest",
+             # Headers never widen the list: only the TCP peer counts.
+             "X-Forwarded-For": "127.0.0.2", "X-Real-IP": "127.0.0.2", "Forwarded": "for=127.0.0.2"}
+        if key:
+            h["Authorization"] = f"Bearer {key}"
+        try:
+            c.request(method, path, "{}" if method != "GET" else None, h)
+            resp = c.getresponse()
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+        finally:
+            c.close()
+
+    log_path = proot / "host.log"
+    with log_path.open("wb") as log:
+        p = subprocess.Popen([tether, "serve"], cwd=proot, stdout=log, stderr=log, env=env)
+        try:
+            for _ in range(200):
+                if p.poll() is not None:
+                    raise RuntimeError(log_path.read_text())
+                try:
+                    if call("GET", "/healthz", "127.0.0.2")[0] == 200:
+                        break
+                except ConnectionRefusedError:
+                    pass
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("allowed peer never reached /healthz")
+            routes = [("GET", "/launch/v1/seats"), ("POST", "/launch/v1/seats/worker/sessions"), ("GET", "/presence/v1/sessions"),
+                      ("GET", "/presence/v1/installations"), ("GET", "/presence/v1/profiles"), ("GET", "/presence/v1/workspaces?source=/"),
+                      ("GET", "/installations"), ("GET", "/seats"), ("GET", "/sessions/x"), ("GET", "/usage"), ("GET", "/approvals"),
+                      ("GET", "/chat/v1/conversations"), ("GET", "/health"), ("POST", "/session-mcp/x"), ("POST", "/mcp/s/x"),
+                      ("GET", "/healthz"), ("POST", "/api/setup"), ("GET", "/api/identity/keys"), ("GET", "/no-such-route")]
+            for method, path in routes:
+                for key in (None, "not-a-real-key"):
+                    status, body = call(method, path, "127.0.0.1", key)
+                    assert status == 403 and body.get("code") == "peer_not_allowed", (method, path, key, status, body)
+            # The listed peer is past the check: health answers, and a launch route reaches the auth guard.
+            assert call("GET", "/health", "127.0.0.2")[0] == 200
+            status, body = call("GET", "/launch/v1/seats", "127.0.0.2")
+            assert status == 401, (status, body)
+            status, body = call("GET", "/launch/v1/seats", "127.0.0.2", "not-a-real-key")
+            assert status == 401, (status, body)
+        finally:
+            p.terminate()
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    text = log_path.read_text()
+    refusals = [json.loads(line) for line in text.splitlines() if "peer not allowed" in line]
+    assert len(refusals) == 2 * len(routes), (len(refusals), text[-2000:])
+    assert all(e["peer"] == "127.0.0.1" and e["path"] == path.split("?")[0]
+               for e, path in zip(refusals, [p for _, p in routes for _ in (0, 1)])), refusals[:3]
+    for banned in ("not-a-real-key", "Bearer", "X-Forwarded-For"):
+        assert banned not in text, banned
+    print("PASS allowed_peers: an unlisted peer gets 403 peer_not_allowed on every route before auth (headers ignored, "
+          "one log line each, no key logged); a listed peer reaches health and the auth guard", flush=True)
+
+
 def main(root):
     tether, fake = root / "tether", root / "fake-acp"
     subprocess.run(["go", "build", "-o", tether, "./cmd/tether"], cwd=REPO, check=True)
@@ -62,6 +156,7 @@ def main(root):
         "httphost": {"addr": f"127.0.0.1:{port}"},
         "identity": {"setup": "http", "bcrypt_cost": 4, "key_file": str(root / "identity.key")},
         "auth": {"mode": "enforce"}}))
+    peers_check(root, tether, json.loads(config.read_text()))
 
     def request(method, path, body=None, status=200, key=None, cookie=None):
         c = client.HTTPConnection("127.0.0.1", port, timeout=10)

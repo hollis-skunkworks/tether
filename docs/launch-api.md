@@ -4,6 +4,10 @@ The narrow surface Ops (`launch_request`, `session_send`, `session_status`, `sea
 sessions on a host. Plan and contract: https://artifacts.nanite.cloud/a/project/agent-system/2026-12-16-s05-tether-v2-plan/latest/tether-v2-plan.md
 (section 1). It is the owner session routes reduced to what a launcher needs. Paths below are relative to `/launch/v1`.
 
+**Allowed peers.** A host with `tether.allowed_peers` set (docs/engine.md) answers every route, this surface included,
+only to TCP peers inside the listed prefixes; any other peer gets `403 {"code":"peer_not_allowed"}` before the key is
+read. Unset, there is no restriction.
+
 A key with `tether.launch` reaches only this surface. A `tether.session` key does not reach it, and a launch key does
 not reach `/seats`, `/sessions/*`, `/chat/v1/*` (keys that need both hold `tether.*`). Issue the Ops key with
 `scopes: ["tether.launch"]`; the principal id the guard reports is the launch owner (the ledger key).
