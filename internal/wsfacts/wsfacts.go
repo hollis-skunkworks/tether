@@ -6,9 +6,10 @@
 //
 // It only reads. A source must resolve (symlinks evaluated) inside one of the host's configured
 // fact roots, and every repository path in the manifest must resolve inside the source; an entry
-// that escapes is reported with an error and never read. No file content is returned other than
-// the parsed manifest fields, and git runs with the host's GIT_* environment removed, no hooks, no
-// fsmonitor, no prompt and no optional locks.
+// that escapes, or whose local git config could run a command or read another file, is reported
+// with an error and never status'd. No file content is returned other than the parsed manifest
+// fields (never a remote URL), and git runs with the host's GIT_* environment and its system and
+// global config removed, no hooks, no fsmonitor, no prompt and no optional locks.
 package wsfacts
 
 import (
@@ -53,11 +54,14 @@ var (
 	ErrNotFound = errors.New("wsfacts: source not found")
 )
 
-// Report is the answer for one source.
+// Report is the answer for one source. Complete is true only when MIRROR.json was present and
+// parsed with the known schema, no repo was left out by MaxRepos, and every listed repo was
+// inspected without an error.
 type Report struct {
 	Source     string   `json:"source"`
 	Resolved   string   `json:"resolved"`
 	ObservedAt string   `json:"observed_at"`
+	Complete   bool     `json:"complete"`
 	Mirror     Mirror   `json:"mirror"`
 	Repos      []Actual `json:"repos"`
 }
@@ -83,15 +87,24 @@ type ManifestRepo struct {
 	Clean  bool   `json:"clean"`
 }
 
-// Actual is one manifest repository as found on disk. With Error set, Head and DirtyCount are not
-// facts, and MatchesManifest is false.
+// Actual is one manifest repository as found on disk. With Error set, Head and Dirty are not facts
+// and MatchesManifest is false; Hooks, Alternates and RemoteURLHasUserinfo are reported as far as
+// they were read before the repo was refused.
 type Actual struct {
 	Name            string `json:"name"`
 	Path            string `json:"path"`
 	Head            string `json:"head"`
 	MatchesManifest bool   `json:"matches_manifest"`
-	DirtyCount      int    `json:"dirty_count"`
-	Error           string `json:"error,omitempty"`
+	// Dirty is the number of `git status --porcelain` entries.
+	Dirty int `json:"dirty"`
+	// RemoteURLHasUserinfo: remote.origin.url in the repo's local config is an http(s) URL with
+	// userinfo (a user name or credential) before the host. The URL itself is never returned.
+	RemoteURLHasUserinfo bool `json:"remote_url_has_userinfo"`
+	// Hooks is the number of entries in .git/hooks whose names do not end in .sample.
+	Hooks int `json:"hooks"`
+	// Alternates: .git/objects/info/alternates or http-alternates exists (the repo is refused).
+	Alternates bool   `json:"alternates"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Observe reports the facts of source. roots are the host's configured fact roots; each is
@@ -186,22 +199,23 @@ func Observe(ctx context.Context, roots []string, source string) (Report, error)
 		repos = repos[:MaxRepos]
 		rep.Mirror.Error = fmt.Sprintf("the manifest lists %d repos; only the first %d are inspected", len(m.Repos), MaxRepos)
 	}
+	complete := len(repos) == len(m.Repos)
 	for _, r := range repos {
 		rep.Mirror.Repos = append(rep.Mirror.Repos, ManifestRepo{Name: r.Name, Path: r.Path, Ref: r.Ref, Commit: r.Commit, Clean: r.Clean})
 		a := Actual{Name: r.Name, Path: r.Path}
 		dir, err := repoDir(resolved, r.Path)
+		if err == nil {
+			err = inspect(ctx, dir, &a)
+		}
 		if err != nil {
-			a.Error = err.Error()
+			a.Head, a.Dirty, a.Error = "", 0, err.Error()
+			complete = false
 		} else {
-			a.Head, a.DirtyCount, err = inspect(ctx, dir)
-			if err != nil {
-				a.Head, a.DirtyCount, a.Error = "", 0, err.Error()
-			} else {
-				a.MatchesManifest = r.Commit != "" && strings.EqualFold(a.Head, r.Commit)
-			}
+			a.MatchesManifest = r.Commit != "" && strings.EqualFold(a.Head, r.Commit)
 		}
 		rep.Repos = append(rep.Repos, a)
 	}
+	rep.Complete = complete
 	return rep, nil
 }
 
@@ -271,49 +285,154 @@ func repoDir(source, rel string) (string, error) {
 	}
 	// The repository must be self-contained, as mirror_refresh.py leaves it: a plain .git
 	// directory (a link or a gitdir: file could lead out of the source, and without one git would
-	// search the parent directories) with no alternates or commondir reaching elsewhere.
+	// search the parent directories). inspect checks what is inside it.
 	if gfi, err := os.Lstat(filepath.Join(dir, ".git")); err != nil || !gfi.IsDir() {
 		return "", errors.New("path is not a git repository with a plain .git directory")
-	}
-	for _, rel := range []string{"commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates"} {
-		if _, err := os.Lstat(filepath.Join(dir, ".git", rel)); err == nil {
-			return "", fmt.Errorf(".git/%s points outside the repository", rel)
-		}
 	}
 	return dir, nil
 }
 
-// inspect reads HEAD and the number of status entries of the repository at dir.
-func inspect(ctx context.Context, dir string) (head string, dirty int, err error) {
+// inspect fills a with the facts of the repository at dir (a plain .git directory inside the
+// source): its hooks and alternates, whether its remote URL carries userinfo, then HEAD and the
+// number of status entries. It refuses, with an error, a repo whose .git reaches elsewhere
+// (commondir, gitdir, alternates), whose hooks directory is not a plain directory, or whose local
+// config has a banned key; such a repo is never status'd.
+func inspect(ctx context.Context, dir string, a *Actual) error {
+	gitDir := filepath.Join(dir, ".git")
+	for _, rel := range []string{"objects/info/alternates", "objects/info/http-alternates"} {
+		if _, err := os.Lstat(filepath.Join(gitDir, rel)); err == nil {
+			a.Alternates = true
+		}
+	}
+	hooksOK := true
+	if hfi, err := os.Lstat(filepath.Join(gitDir, "hooks")); err == nil {
+		if !hfi.IsDir() {
+			hooksOK = false
+		} else if entries, err := os.ReadDir(filepath.Join(gitDir, "hooks")); err == nil {
+			for _, e := range entries {
+				if !strings.HasSuffix(e.Name(), ".sample") {
+					a.Hooks++
+				}
+			}
+		}
+	}
+	// With commondir or gitdir the repo's config (and everything else) lives elsewhere: refuse
+	// before git reads anything.
+	for _, rel := range []string{"commondir", "gitdir"} {
+		if _, err := os.Lstat(filepath.Join(gitDir, rel)); err == nil {
+			return fmt.Errorf(".git/%s points outside the repository", rel)
+		}
+	}
 	bin, err := exec.LookPath("git")
 	if err != nil {
-		return "", 0, errors.New("git is not available on this host")
+		return errors.New("git is not available on this host")
 	}
 	ctx, cancel := context.WithTimeout(ctx, GitTimeout)
 	defer cancel()
-	out, err := runGit(ctx, bin, dir, "rev-parse", "--verify", "HEAD")
+	// The repo's own config is read first: a key that could run a command, pull in another file or
+	// point outside the repository refuses it, before git does anything else in it.
+	out, err := runGit(ctx, bin, dir, "config", "--local", "--no-includes", "-z", "--list")
 	if err != nil {
-		return "", 0, fmt.Errorf("git rev-parse HEAD: %w", err)
+		return fmt.Errorf("git config --local: %w", err)
 	}
-	head = strings.TrimSpace(string(out))
+	var banned string
+	for _, rec := range strings.Split(string(out), "\x00") {
+		key, value, _ := strings.Cut(rec, "\n")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		if banned == "" && bannedConfigKey(key) {
+			banned = key
+		}
+		if key == "remote.origin.url" && urlHasUserinfo(value) {
+			a.RemoteURLHasUserinfo = true
+		}
+	}
+	if a.Alternates {
+		return errors.New(".git/objects/info/alternates points outside the repository")
+	}
+	if !hooksOK {
+		return errors.New(".git/hooks is not a plain directory")
+	}
+	if banned != "" {
+		return fmt.Errorf("local git config has %s; refusing", banned)
+	}
+	out, err = runGit(ctx, bin, dir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return fmt.Errorf("git rev-parse HEAD: %w", err)
+	}
+	head := strings.TrimSpace(string(out))
 	if !isObjectID(head) {
-		return "", 0, errors.New("git rev-parse HEAD: not an object id")
+		return errors.New("git rev-parse HEAD: not an object id")
 	}
 	out, err = runGit(ctx, bin, dir, "status", "--porcelain")
 	if err != nil {
-		return "", 0, fmt.Errorf("git status: %w", err)
+		return fmt.Errorf("git status: %w", err)
 	}
+	dirty := 0
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) > 0 {
 			dirty++
 		}
 	}
-	return head, dirty, nil
+	a.Head, a.Dirty = head, dirty
+	return nil
+}
+
+// urlHasUserinfo reports whether u is an http(s) URL with userinfo before the host
+// (https://user[:secret]@host/...). It only answers yes or no; the URL is never kept.
+func urlHasUserinfo(u string) bool {
+	l := strings.ToLower(strings.TrimSpace(u))
+	var rest string
+	switch {
+	case strings.HasPrefix(l, "https://"):
+		rest = l[len("https://"):]
+	case strings.HasPrefix(l, "http://"):
+		rest = l[len("http://"):]
+	default:
+		return false
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.Contains(rest, "@")
+}
+
+// bannedConfigPrefixes and bannedConfigSubstrings refuse a repository whose local git config could
+// run a command (filters, fsmonitor, hooks, ssh command, askpass), read another file (include,
+// includeIf), move the work tree (core.worktree), or carry or rewrite credentials and URLs. They
+// mirror BANNED_CONFIG and the substring check in check_self_contained of the worker mirror's
+// mirror_refresh.py (release/worker-mirror), which refuses the same keys when it builds a mirror, so a
+// mirror it built passes here; keep the two lists consistent. filter. and core.fsmonitor are added
+// here because status, unlike the refresh, would run them. Keys are compared lowercased.
+var (
+	bannedConfigPrefixes = []string{
+		"credential", "url.", "include", "includeif", "core.worktree", "core.hookspath",
+		"core.sshcommand", "core.askpass", "http.", "extraheader", // BANNED_CONFIG
+		"filter.", "core.fsmonitor",
+	}
+	bannedConfigSubstrings = []string{"credential", "extraheader", "insteadof"}
+)
+
+func bannedConfigKey(key string) bool {
+	for _, p := range bannedConfigPrefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	for _, sub := range bannedConfigSubstrings {
+		if strings.Contains(key, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // runGit runs git with fixed options only (dir is an absolute path, never an option): no hooks,
-// no fsmonitor, no prompt, no optional (index) locks, no search above dir, and none of the host's
-// GIT_* variables.
+// no fsmonitor, no prompt, no optional (index) locks, no search above dir, none of the host's
+// GIT_* variables, and no system or global config (a host-wide filter such as git-lfs's clean
+// command never runs here).
 func runGit(ctx context.Context, bin, dir string, args ...string) ([]byte, error) {
 	argv := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, bin, argv...)
@@ -322,7 +441,8 @@ func runGit(ctx context.Context, bin, dir string, args ...string) ([]byte, error
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir))
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir),
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

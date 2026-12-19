@@ -47,6 +47,8 @@ def main(root):
     subprocess.run(gitc + ["add", "README.md"], check=True, env=genv)
     subprocess.run(gitc + ["commit", "-q", "-m", "init"], check=True, env=genv)
     head = subprocess.run(gitc + ["rev-parse", "HEAD"], check=True, env=genv, capture_output=True, text=True).stdout.strip()
+    # A remote URL carrying a credential: reported as a flag, never returned.
+    subprocess.run(gitc + ["remote", "add", "origin", "https://x-access-token:CONTRACT-SECRET@example.invalid/owner/one.git"], check=True, env=genv)
     (mirror / "MIRROR.json").write_text(json.dumps({"schema": "worker-mirror/1", "profile": "worker-test", "refreshed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                                     "repos": [{"name": "owner/one", "path": "repos/one", "ref": "main", "commit": head, "clean": True}]}))
     (profiles / "worker-test" / "current").symlink_to("mirror-x")
@@ -137,8 +139,11 @@ def main(root):
             ws = "/presence/v1/workspaces?source=" + quote(str(profiles / "worker-test" / "current"))
             facts, _ = request("GET", ws, key=keys["presence"])
             assert facts["mirror"]["present"] is True and facts["mirror"]["profile"] == "worker-test", facts
-            assert [(r["name"], r["head"], r["matches_manifest"], r["dirty_count"]) for r in facts["repos"]] == [("owner/one", head, True, 0)], facts
-            assert "hello" not in json.dumps(facts), facts
+            assert facts["complete"] is True, facts
+            assert [(r["name"], r["head"], r["matches_manifest"], r["dirty"], r["remote_url_has_userinfo"], r["hooks"], r["alternates"]) for r in facts["repos"]] == \
+                [("owner/one", head, True, 0, True, 0, False)], facts
+            for banned in ("hello", "CONTRACT-SECRET", "example.invalid", "x-access-token"):
+                assert banned not in json.dumps(facts), (banned, facts)
             request("GET", ws, status=403, key=keys["launch_a"])
             request("GET", ws, status=403, key=keys["owner"])
             request("GET", ws, status=401)

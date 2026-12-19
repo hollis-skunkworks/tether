@@ -46,8 +46,8 @@ func TestPresenceWorkspaceFacts(t *testing.T) {
 	if code != 200 || v["source"] != source || v["observed_at"] == nil {
 		t.Fatalf("no manifest: %d %v", code, v)
 	}
-	if m := v["mirror"].(map[string]any); m["present"] != false {
-		t.Fatalf("mirror: %v", m)
+	if m := v["mirror"].(map[string]any); m["present"] != false || v["complete"] != false {
+		t.Fatalf("mirror: %v", v)
 	}
 	if rs, ok := v["repos"].([]any); !ok || len(rs) != 0 {
 		t.Fatalf("repos must be an empty list: %v", v["repos"])
@@ -56,7 +56,7 @@ func TestPresenceWorkspaceFacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mirror, "MIRROR.json"), []byte(`{"schema":"worker-mirror/1","profile":"worker-test","refreshed_at":"2026-12-19T00:00:00Z","repos":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, v := call("GET", source); code != 200 || v["mirror"].(map[string]any)["present"] != true || v["mirror"].(map[string]any)["profile"] != "worker-test" {
+	if code, v := call("GET", source); code != 200 || v["complete"] != true || v["mirror"].(map[string]any)["present"] != true || v["mirror"].(map[string]any)["profile"] != "worker-test" {
 		t.Fatalf("manifest: %d %v", code, v)
 	}
 

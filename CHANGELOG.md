@@ -7,7 +7,10 @@
   present, its digest, schema, profile and age, and for each mirrored repo the actual HEAD, whether it matches
   the manifest and how many status entries it has. Read only, `tether.presence` scope, and only for sources that
   resolve inside the configured roots (off by default: `404 not_configured`). Repo paths that escape the source
-  are reported per repo and never read.
+  are reported per repo and never read; a repo whose local git config could run a command or read another file
+  (filters, includes, hooks path, fsmonitor, credentials and URL rewrites) is refused and never status'd, and
+  the host's system and global git config are not used. Each repo also reports its hook count, alternates and
+  whether its remote URL carries userinfo (never the URL); `complete` says every listed repo was inspected.
 
 - **Session grants are renewed while the session lives (`ops_actor.grant_renew`, default 12h).** `warden
   actor hold` enrolls once with a 24h grant and never renews it, so a session living past 24h lost Ops,
