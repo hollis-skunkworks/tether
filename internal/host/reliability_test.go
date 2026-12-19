@@ -16,6 +16,8 @@ import (
 	"github.com/hollis-labs/libs/agent/chat/memstore"
 	"github.com/hollis-labs/libs/ui/ui-go/chatstream"
 	"github.com/hollis-labs/libs/ui/ui-go/streamhub"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 func reliabilityService(t *testing.T, h *Host, loop bool) *chat.Service {
@@ -268,11 +270,7 @@ func TestStallDefaultOnlyNotifies(t *testing.T) {
 
 func TestQueueContinuesAfterHostReattachment(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
-	shims, err := os.MkdirTemp("", "queue-shim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(shims) }()
+	shims := sockdir.New(t)
 	writeSeat(t, boot, "designer", "continuity")
 	a := startHost(t, boot, root, shims)
 	first, err := a.h.SendToSeatQueued(context.Background(), "designer", "", "slow", false)

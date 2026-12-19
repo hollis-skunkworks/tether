@@ -15,6 +15,8 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 	"github.com/hollis-labs/libs/agent/chat/memstore"
 	"github.com/hollis-labs/libs/ui/ui-go/streamhub"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 func checkpointService(t *testing.T, h *Host, raw chat.Control, intercept chat.Intercept) *chat.Service {
@@ -282,11 +284,7 @@ func TestMaintenanceNativeStrictResumeAndHandoff(t *testing.T) {
 
 func TestMaintenanceHoldPersists(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
-	shims, err := os.MkdirTemp("", "hold-shim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(shims)
+	shims := sockdir.New(t)
 	writeSeat(t, boot, "designer", "continuity")
 	a := startHost(t, boot, root, shims)
 	s := checkpointSession(t, a.h, a.svc, "designer")
@@ -508,11 +506,7 @@ func TestMaintenanceFreshNativeKeepsGUIConversation(t *testing.T) {
 
 func TestMaintenanceRunningShimSurvivesHostRestart(t *testing.T) {
 	boot, root := t.TempDir(), t.TempDir()
-	shims, err := os.MkdirTemp("", "held-live")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(shims)
+	shims := sockdir.New(t)
 	writeSeat(t, boot, "designer", "continuity")
 	a := startHost(t, boot, root, shims)
 	s := checkpointSession(t, a.h, a.svc, "designer")

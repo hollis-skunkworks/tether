@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -114,8 +115,12 @@ func TestLaunchStatusIsRedacted(t *testing.T) {
 	if code != 200 || view["state"] == nil || view["seat"] != "skills" {
 		t.Fatalf("status: %d %v", code, view)
 	}
+	// cwd is a path under $TMPDIR, whose name the test does not choose (it may contain "dir" or
+	// "shim"); blank only that prefix, so the scan still covers every key, every other value and
+	// the part of cwd below the temp dir.
+	scan := strings.ReplaceAll(raw, os.TempDir(), "TMP")
 	for _, banned := range []string{"mcp_token", "mcp_tools", "send_keys", "shim", "native_ref", "conversation_id", "socket", "journal", "\"pid\"", "dir"} {
-		if strings.Contains(raw, banned) {
+		if strings.Contains(scan, banned) {
 			t.Errorf("launcher view leaks %q: %s", banned, raw)
 		}
 	}
@@ -293,11 +298,19 @@ func TestLaunchSendResultsAreExplicit(t *testing.T) {
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"now","session":"`+id+`"}`); code != 409 || out["code"] != "run_active" || out["result"] != "refused" {
 		t.Fatalf("busy: %d %v", code, out)
 	}
-	if took := time.Since(busyAt); took > 200*time.Millisecond {
-		t.Fatalf("a mid-turn session must be refused at once, not after the slot-release wait: %v", took)
-	}
+	took := time.Since(busyAt)
+	queuedAt := time.Now()
 	if code, out, _ := e.do("agent:ops/a", "POST", "/seats/skills/send", `{"text":"later","session":"`+id+`","queue":true}`); code != 202 || out["result"] != "queued" || out["message_id"] == "" {
 		t.Fatalf("queued: %d %v", code, out)
+	}
+	// "At once" means without the slot-release wait (slotReleaseWait). The refusal still makes
+	// fsynced ledger appends, which on a slow disk cost more than the 200 ms bound alone (it took
+	// 582 ms on a disk-backed CI temp dir). The queued send just made does comparable fsynced work
+	// (ledger appends and the session record) and never waits for the slot, so it measures this
+	// disk: the refusal may take up to that plus half the slot-release wait, which a refusal that
+	// sat out the wait exceeds. On a fast disk the 200 ms floor is the bound.
+	if limit := max(200*time.Millisecond, time.Since(queuedAt)+slotReleaseWait/2); took > limit {
+		t.Fatalf("a mid-turn session must be refused at once, not after the slot-release wait: %v (limit %v)", took, limit)
 	}
 	// closed
 	e.do("agent:ops/a", "DELETE", "/sessions/"+id, "")
