@@ -11,6 +11,8 @@ import (
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
+
+	"github.com/hollis-skunkworks/tether/internal/seats"
 )
 
 // SessionHandler serves the session protocol behind the Substrate guard.
@@ -101,7 +103,17 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		writeJSON(w, 200, map[string]any{"seat": r.PathValue("seat"), "display_name": h.seatName(r.PathValue("seat"))})
 	})
 	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
-		st, err := h.OpenSession(r.Context(), r.PathValue("seat"))
+		// The body is optional, and a client may send fields this host does not know.
+		var body seats.Choice
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {runtime?, model?, effort?}"})
+			return
+		}
+		lo := LaunchOpts{}
+		if body != (seats.Choice{}) {
+			lo.Choice = &body
+		}
+		st, err := h.OpenSessionWith(r.Context(), r.PathValue("seat"), lo)
 		if err != nil {
 			writeErr(w, err)
 			return

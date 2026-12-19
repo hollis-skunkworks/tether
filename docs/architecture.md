@@ -100,3 +100,27 @@ These follow the launch API's `send`, `wake` and `interrupt` (one dispatch, `Hos
 policy, seat messaging, federation, organization and standing-grant APIs are
 retired on this branch. The session host forwards ACP approval events and the
 attached caller answers them in chat.
+
+## Runtimes a seat offers
+
+A seat can run on more than one provider. `launch.json` lists them in `runtimes`, the default first:
+
+```json
+"env": {"PATH": "..."},
+"runtimes": [
+  {"id": "claude", "label": "Claude", "adapter": "claude", "model": "opus", "models": ["sonnet"],
+   "effort": "high", "efforts": ["medium", "low"], "permission_mode": "default",
+   "env_files": {"CLAUDE_CODE_OAUTH_TOKEN": "/path/to/token"}},
+  {"id": "codex", "label": "Codex", "adapter": "codex", "model": "gpt-6.2-astra", "permission_mode": "agent"}
+]
+```
+
+- The seat's own `env`, `env_files` and `mcp_config` apply to every runtime. Put a provider's credential and
+  home directory in its runtime, so another provider never receives them.
+- `POST /seats/{seat}/sessions` takes `{runtime?, model?, effort?}`. Anything not listed is `400`. What is left
+  out is the default. A continuity seat continues one session, so it refuses a choice.
+- The session keeps its choice for life. If the seat stops offering that runtime, the session does not start
+  and says why.
+- If the agent refuses the model, the start fails. If it refuses the effort (some models take none), the
+  session runs and its `choice` shows no effort.
+- The launch API's seat route opens the seat's default.

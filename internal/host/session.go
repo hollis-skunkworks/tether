@@ -97,6 +97,10 @@ type Record struct {
 	// with neither is from before session routing: migrateAssignments decides it once.
 	Unassigned *Assignment `json:"unassigned,omitempty"`
 
+	// Choice is the runtime, model and effort the session was opened with, when its seat offers them.
+	// It stays for the life of the session: a later change of the seat's default does not move it.
+	Choice *seats.Choice `json:"choice,omitempty"`
+
 	// Session engine (engine.go). Spec is set for a seat-less launch (Seat is then its label).
 	Spec *RuntimeSpec `json:"spec,omitempty"`
 	// Workspace is the session's private workspace; nil: the seat's shared boot dir (legacy).
@@ -377,6 +381,14 @@ func (s *session) ensureRunningFor(operator, forTurn bool) error {
 }
 
 func (s *session) start(rec Record, forTurn bool) error {
+	if rec.Choice == nil && rec.Spec == nil { // opened before its seat offered a choice: it keeps today's default
+		if st, ok := s.h.seat(rec.Seat); ok && len(st.Runtimes) > 0 {
+			if c, err := st.Resolve(seats.Choice{}); err == nil {
+				rec.Choice = &c
+				s.update(func(r *Record) { r.Choice = &c })
+			}
+		}
+	}
 	seat, ok := s.h.seatFor(rec)
 	if !ok {
 		return fmt.Errorf("seat %s not found under %s", rec.Seat, s.h.cfg.BootRoot)
@@ -559,8 +571,17 @@ func (s *session) start(rec Record, forTurn bool) error {
 			return fail(fmt.Errorf("session/new: %w", err))
 		}
 	}
-	if seat.Model != "" && prof.ModelOption != "" {
-		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.ModelOption, "value": seat.Model}, nil); err != nil {
+	// A chosen model is kept or the start fails: never another model in its place. Without a choice the
+	// model is applied only where the adapter's profile always did (not claude, which runs its default).
+	modelOption := prof.ModelOption
+	if rec.Choice != nil && modelOption == "" {
+		modelOption = "model"
+	}
+	if seat.Model != "" && modelOption != "" {
+		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": modelOption, "value": seat.Model}, nil); err != nil {
+			if rec.Choice != nil {
+				return fail(fmt.Errorf("model %s is not available: %w", seat.Model, err))
+			}
 			if seat.RequireMode {
 				return fail(errors.New("selected model unavailable on this machine"))
 			}
@@ -570,6 +591,11 @@ func (s *session) start(rec Record, forTurn bool) error {
 	if seat.Effort != "" && prof.EffortOption != "" {
 		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{"sessionId": sess.SessionID, "configId": prof.EffortOption, "value": seat.Effort}, nil); err != nil {
 			s.h.log.Warn("set effort failed", "session", rec.ID, "err", err)
+			if rec.Choice != nil { // some models take no effort: do not report one
+				c := *rec.Choice
+				c.Effort, seat.Effort = "", ""
+				s.update(func(r *Record) { r.Choice = &c })
+			}
 		}
 	}
 	pm := seat.PermissionMode

@@ -129,6 +129,18 @@ func fakeAgent() {
 				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32002, "message": "no such session"}})
 			}
 		case "session/set_config_option", "session/set_mode":
+			var p struct{ ConfigID, Value, ModeID string }
+			_ = json.Unmarshal(m.Params, &p)
+			if f := os.Getenv("SEATHOST_FAKE_OPTIONS"); f != "" {
+				if fh, err := os.OpenFile(f, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+					_, _ = fmt.Fprintf(fh, "%s%s=%s%s env=%s\n", os.Getenv("FAKE_PROVIDER"), p.ConfigID, p.Value, p.ModeID, os.Getenv("CLAUDE_ONLY"))
+					_ = fh.Close()
+				}
+			}
+			if strings.HasPrefix(p.Value, "refused") {
+				send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32602, "message": "no such value"}})
+				continue
+			}
 			reply(m.ID, map[string]any{})
 		case "session/cancel":
 			cancels <- struct{}{}

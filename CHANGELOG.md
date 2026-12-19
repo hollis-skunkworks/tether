@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Choose the provider, model and effort per session (`runtimes` in `launch.json`).** A seat can list the
+  runtimes it offers, the default first. `GET /seats` reports them, and `POST /seats/{seat}/sessions` takes
+  `{runtime?, model?, effort?}`. The session records its choice (`choice`) and keeps it through restarts and
+  a later change of the seat's default. A model the agent refuses fails the start instead of running another
+  one. This also applies the model to Claude. Seats without `runtimes` behave as before: their `model` is
+  still not applied to Claude, which runs its account default or `ANTHROPIC_MODEL`.
+
 - **Source-address allowlist (`tether.allowed_peers`).** An engine bound to a tailnet address can answer its
   HTTP API only to named peers: a list of CIDR prefixes (a bare address is one host). Every other TCP peer gets
   `403 peer_not_allowed` on every route, before identity, auth or scopes, so no key is needed for the refusal
