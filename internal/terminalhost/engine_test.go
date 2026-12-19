@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/hollis-skunkworks/tether/internal/shim"
+
+	"github.com/hollis-skunkworks/tether/internal/sockdir"
 )
 
 const shimFixtureEnv = "TERMINALHOST_SHIM_FIXTURE"
@@ -44,10 +46,7 @@ type engineFixture struct {
 
 func newEngine(t *testing.T, mutate func(*Config)) *engineFixture {
 	t.Helper()
-	root, err := os.MkdirTemp("", "tether-eng-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := sockdir.New(t) // the terminal sockets live under it; removed after the cleanup below
 	cfg := Config{
 		BootRoot: filepath.Join(root, "boot"),
 		Root:     filepath.Join(root, "term"),
@@ -64,7 +63,6 @@ func newEngine(t *testing.T, mutate func(*Config)) *engineFixture {
 	f := &engineFixture{t: t, root: root, cfg: cfg, host: host}
 	t.Cleanup(func() {
 		f.killAll()
-		_ = os.RemoveAll(root)
 	})
 	return f
 }

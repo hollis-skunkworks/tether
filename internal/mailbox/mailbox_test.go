@@ -258,8 +258,19 @@ func TestRequestWakesIdleRecipientAtOnceWithPointerOnly(t *testing.T) {
 	if strings.Contains(w.text, "SECRET-BODY") || !strings.Contains(w.text, "msg_1") || !strings.Contains(w.text, "pm@agent-system") || !strings.Contains(w.text, "1 request") {
 		t.Fatalf("pointer text %q", w.text)
 	}
-	if st := r.pump.Status(); st.Wakes != 1 || st.Pending != 1 || st.Address != me {
+	// The pump counts a wake in Status after Wake returns and its state file is saved, so the
+	// target can hold the wake a moment before Status shows it: wait for the count, bounded.
+	st := r.pump.Status()
+	for deadline := time.Now().Add(2 * time.Second); (st.Wakes < 1 || st.LastWakeAt.IsZero()) && time.Now().Before(deadline); st = r.pump.Status() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.Wakes != 1 || st.LastWakeAt.IsZero() || st.Pending != 1 || st.Address != me {
 		t.Fatalf("status %+v", st)
+	}
+	// Exactly one: no second wake follows (rewake is an hour in this rig).
+	never(t, "a second wake", 300*time.Millisecond, func() bool { return len(tgt.got()) > 1 })
+	if st := r.pump.Status(); st.Wakes != 1 {
+		t.Fatalf("status counts %d wakes, want one", st.Wakes)
 	}
 	// Wake does not settle or lease: the message is still queued for the agent's own pickup.
 	if m, _ := (view{f, me}).Get(context.Background(), "msg_1"); m.Status != "queued" {
