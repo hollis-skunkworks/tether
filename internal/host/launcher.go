@@ -22,6 +22,7 @@ import (
 	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/workspace"
+	"github.com/hollis-skunkworks/tether/internal/wsfacts"
 )
 
 // The launch API (/launch/v1, scope tether.launch) is the narrow surface Ops uses to start and
@@ -256,15 +257,38 @@ func (l *Launcher) Handler() http.Handler {
 }
 
 // PresenceHandler is the read-only surface for routers and monitors (/presence/v1, scope
-// tether.presence): seats, presence, one session, and the lifecycle events of every launch. It has no
-// route that opens, sends, closes or otherwise changes anything.
+// tether.presence): seats, presence, one session, the lifecycle events of every launch, and the facts
+// of a prepared workspace source inside the host's fact roots. It has no route that opens, sends,
+// closes or otherwise changes anything.
 func (l *Launcher) PresenceHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /seats", l.seats)
 	mux.HandleFunc("GET /sessions", l.sessionsList)
 	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, true) })
+	mux.HandleFunc("GET /workspaces", l.workspaceFacts)
 	return mux
+}
+
+// workspaceFacts reports a prepared workspace source on this host (?source=<absolute path>): its
+// MIRROR.json and each mirrored repo's HEAD and dirty count, for a launcher's preflight on a
+// remote host. It reads only sources inside the configured fact roots and changes nothing.
+func (l *Launcher) workspaceFacts(w http.ResponseWriter, r *http.Request) {
+	rep, err := wsfacts.Observe(r.Context(), l.h.cfg.WorkspaceFactRoots, r.URL.Query().Get("source"))
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, rep)
+	case errors.Is(err, wsfacts.ErrNotConfigured):
+		writeJSON(w, http.StatusNotFound, map[string]any{"code": "not_configured", "message": err.Error()})
+	case errors.Is(err, wsfacts.ErrOutsideRoots):
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": "outside_fact_roots", "message": err.Error()})
+	case errors.Is(err, wsfacts.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{"code": "source_not_found", "message": err.Error()})
+	case errors.Is(err, wsfacts.ErrInvalid):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
+	default:
+		writeErr(w, err)
+	}
 }
 
 func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {

@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -34,9 +35,27 @@ def main(root):
     catalog = root / "catalog.json"
     catalog.write_text(json.dumps({"revision": "r1", "templates": [{"id": "assistant", "name": "Assistant", "summary": "helps", "instructions": "PRIVATE-GUIDE", "skills": []}],
                                    "profiles": [{"id": "claude", "label": "Claude", "model": "sonnet"}], "skill_text": {}}))
+    # A prepared worker mirror for GET /presence/v1/workspaces: profiles/worker-test/current -> mirror-x.
+    profiles = root / "profiles"
+    mirror = profiles / "worker-test" / "mirror-x"
+    repo = mirror / "repos" / "one"
+    repo.mkdir(parents=True)
+    genv = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    gitc = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-C", str(repo)]
+    subprocess.run(gitc + ["init", "-q"], check=True, env=genv)
+    (repo / "README.md").write_text("hello\n")
+    subprocess.run(gitc + ["add", "README.md"], check=True, env=genv)
+    subprocess.run(gitc + ["commit", "-q", "-m", "init"], check=True, env=genv)
+    head = subprocess.run(gitc + ["rev-parse", "HEAD"], check=True, env=genv, capture_output=True, text=True).stdout.strip()
+    # A remote URL carrying a credential: reported as a flag, never returned.
+    subprocess.run(gitc + ["remote", "add", "origin", "https://x-access-token:CONTRACT-SECRET@example.invalid/owner/one.git"], check=True, env=genv)
+    (mirror / "MIRROR.json").write_text(json.dumps({"schema": "worker-mirror/1", "profile": "worker-test", "refreshed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                                    "repos": [{"name": "owner/one", "path": "repos/one", "ref": "main", "commit": head, "clean": True}]}))
+    (profiles / "worker-test" / "current").symlink_to("mirror-x")
     config = root / "tether.json"
     config.write_text(json.dumps({
         "tether": {"boot_root": str(root / "boot"), "root": str(root / "data"), "shim_dir": str(root / "shims"), "install_catalog": str(catalog),
+                   "workspace_fact_roots": [str(profiles)],
                    "adapters": {"claude": [str(fake), "-test.run=^$"]}},
         "database": {"sqlite": {"path": str(root / "identity.db")},
                      "stores": {"chat": {"driver": "sqlite", "sqlite": {"path": str(root / "data" / "data" / "chat.db")}}}},
@@ -116,6 +135,26 @@ def main(root):
                 c.close()
                 assert code in (404, 405), (path, code)
             print("PASS presence key reads installations and profiles (nothing private, no write)", flush=True)
+            # Workspace facts: the presence key reads a source inside the fact roots; other keys are refused.
+            ws = "/presence/v1/workspaces?source=" + quote(str(profiles / "worker-test" / "current"))
+            facts, _ = request("GET", ws, key=keys["presence"])
+            assert facts["mirror"]["present"] is True and facts["mirror"]["profile"] == "worker-test", facts
+            assert facts["complete"] is True, facts
+            assert [(r["name"], r["head"], r["matches_manifest"], r["dirty"], r["remote_url_has_userinfo"], r["hooks"], r["alternates"]) for r in facts["repos"]] == \
+                [("owner/one", head, True, 0, True, 0, False)], facts
+            for banned in ("hello", "CONTRACT-SECRET", "example.invalid", "x-access-token"):
+                assert banned not in json.dumps(facts), (banned, facts)
+            request("GET", ws, status=403, key=keys["launch_a"])
+            request("GET", ws, status=403, key=keys["owner"])
+            request("GET", ws, status=401)
+            outside, _ = request("GET", "/presence/v1/workspaces?source=" + quote(str(root)), status=403, key=keys["presence"])
+            assert outside["code"] == "outside_fact_roots", outside
+            c = client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("POST", ws, "{}", {"Authorization": "Bearer " + keys["presence"], "Content-Type": "application/json", "Origin": origin, "X-Requested-With": "XMLHttpRequest"})
+            code = c.getresponse().status
+            c.close()
+            assert code in (404, 405), ("POST workspaces", code)
+            print("PASS presence key reads workspace facts inside the fact roots (other keys refused, outside refused, no write)", flush=True)
             print("PASS scopes: tether.launch reaches only /launch/v1; tether.session does not reach it; tether.presence reads /presence/v1 and changes nothing", flush=True)
             # CONTRACT_REPEAT=N runs the contract N times against this one instance (flake hunting).
             runs, rc = int(os.environ.get("CONTRACT_REPEAT", "1")), 0
