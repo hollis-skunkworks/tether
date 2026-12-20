@@ -52,8 +52,9 @@ type Launch struct {
 	} `json:"continuity"`
 	Lock string `json:"lock"`
 	// Runtimes are the providers and models a session of this seat can be opened with, the default
-	// first (runtime.go). They replace runtime, acp, model, effort and permission_mode above.
-	Runtimes []Runtime `json:"runtimes,omitempty"`
+	// first (runtime.go). They replace runtime, acp, model, effort and permission_mode above. The key
+	// is not `runtimes`: Agent System seats already carry an object of that name, which is not ours.
+	Runtimes []Runtime `json:"runtime_choices,omitempty"`
 	// SurfaceTools are Surface tools this seat gets beyond the defaults every chat seat has
 	// (cards and cite): tool names or path.Match globs, e.g. "notes_*".
 	SurfaceTools []string `json:"surface_tools"`
