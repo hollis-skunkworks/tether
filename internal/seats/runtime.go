@@ -7,7 +7,7 @@ import (
 	"slices"
 )
 
-// Runtime is one way a seat can run. launch.json's `runtimes` lists them, the default first. The
+// Runtime is one way a seat can run. launch.json's `runtime_choices` lists them, the default first. The
 // seat's own env, env_files and mcp_config apply to every runtime; what belongs to one provider
 // (its credential, its home directory) goes in that runtime, so it never reaches another provider.
 type Runtime struct {
@@ -34,7 +34,7 @@ func (l Launch) checkRuntimes() error {
 	seen := map[string]bool{}
 	for _, r := range l.Runtimes {
 		if r.ID == "" || r.Adapter == "" || r.Model == "" || seen[r.ID] {
-			return errors.New("each of runtimes needs its own id, an adapter and a model")
+			return errors.New("each of runtime_choices needs its own id, an adapter and a model")
 		}
 		seen[r.ID] = true
 	}

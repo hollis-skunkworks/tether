@@ -37,7 +37,7 @@ func (e choiceEnv) writeChoiceSeat(t *testing.T, id, shape string, runtimes []ma
 		}
 	}
 	b, _ := json.Marshal(map[string]any{"schema": "seat-launch/0", "seat": id, "shape": shape,
-		"env": map[string]string{"SEATHOST_FAKE_ACP": "1", "SEATHOST_FAKE_OPTIONS": e.options}, "runtimes": runtimes})
+		"env": map[string]string{"SEATHOST_FAKE_ACP": "1", "SEATHOST_FAKE_OPTIONS": e.options}, "runtime_choices": runtimes})
 	if err := os.WriteFile(filepath.Join(dir, "launch.json"), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -196,5 +196,26 @@ func TestOpenChatWithAChoiceOverHTTP(t *testing.T) {
 	if b := w.Body.String(); !strings.Contains(b, `"runtimes":[{"id":"claude","label":"Claude","adapter":"claude","model":"opus","models":["opus","sonnet","refused-model"]`) ||
 		strings.Contains(b, "CLAUDE_ONLY") || strings.Contains(b, "SECRET") {
 		t.Errorf("seats: %s", b)
+	}
+}
+
+// Agent System seats carry their own `runtimes` object. It is not the host's, and must not stop the seat.
+func TestAgentSystemRuntimesObjectIsIgnored(t *testing.T) {
+	boot := t.TempDir()
+	writeSeat(t, boot, "lead", "concurrent")
+	file := filepath.Join(boot, "lead", "launch.json")
+	var launch map[string]any
+	b, _ := os.ReadFile(file)
+	if err := json.Unmarshal(b, &launch); err != nil {
+		t.Fatal(err)
+	}
+	launch["runtimes"] = map[string]any{"claude": map[string]any{"acp": map[string]any{"adapter": "claude", "protocol": 1}, "model": "opus"}}
+	b, _ = json.Marshal(launch)
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := seats.Load(filepath.Join(boot, "lead"))
+	if s.Err != "" || s.ACP.Adapter != "claude" || s.Model != "opus" || len(s.Runtimes) != 0 {
+		t.Fatalf("%q %+v", s.Err, s.Launch)
 	}
 }

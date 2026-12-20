@@ -103,11 +103,11 @@ attached caller answers them in chat.
 
 ## Runtimes a seat offers
 
-A seat can run on more than one provider. `launch.json` lists them in `runtimes`, the default first:
+A seat can run on more than one provider. `launch.json` lists them in `runtime_choices`, the default first:
 
 ```json
 "env": {"PATH": "..."},
-"runtimes": [
+"runtime_choices": [
   {"id": "claude", "label": "Claude", "adapter": "claude", "model": "opus", "models": ["sonnet"],
    "effort": "high", "efforts": ["medium", "low"], "permission_mode": "default",
    "env_files": {"CLAUDE_CODE_OAUTH_TOKEN": "/path/to/token"}},
@@ -115,6 +115,7 @@ A seat can run on more than one provider. `launch.json` lists them in `runtimes`
 ]
 ```
 
+- `GET /seats` reports them as `runtimes`. In `launch.json`, a `runtimes` object belongs to Agent System and is ignored.
 - The seat's own `env`, `env_files` and `mcp_config` apply to every runtime. Put a provider's credential and
   home directory in its runtime, so another provider never receives them.
 - `POST /seats/{seat}/sessions` takes `{runtime?, model?, effort?}`. Anything not listed is `400`. What is left
