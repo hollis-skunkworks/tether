@@ -485,7 +485,24 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 	if evs == nil {
 		evs = []lifecycle.Entry{}
 	}
+	if all {
+		evs = presenceEntries(evs)
+	}
 	writeJSON(w, 200, map[string]any{"events": evs, "next": last, "epoch": l.journal.Epoch(), "missed": missed})
+}
+
+// presenceEntries is what a presence reader (not the launch owner) sees of journal entries: a copy
+// whose transcript locator keeps the host and log path but drops the native session reference
+// (the "#native=" fragment). The journal itself is not changed; owners still read the full locator.
+func presenceEntries(evs []lifecycle.Entry) []lifecycle.Entry {
+	out := make([]lifecycle.Entry, len(evs))
+	for i, e := range evs {
+		if j := strings.Index(e.TranscriptRef, "#"); j >= 0 {
+			e.TranscriptRef = e.TranscriptRef[:j]
+		}
+		out[i] = e
+	}
+	return out
 }
 
 type openBody struct {

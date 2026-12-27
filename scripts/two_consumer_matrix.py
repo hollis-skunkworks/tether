@@ -46,7 +46,7 @@ STRIP_PREFIX = ("TETHER_", "OPS_", "MESSAGING_", "MCP_GATEWAY_", "FLEET_")
 # Grants reach owner/chat-opened sessions (opened_by). Flip to True when fleet-ready/grants-20261227 is merged.
 CHAT_GRANTS = False
 RECEIPT_FIELDS = ("workspace", "recovery", "predecessor", "handoff", "first_turn", "controls", "cwd", "snapshot_digest")
-BANNED_TEXT = ("PRIVATE-GUIDE", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "parent-secret", "launcher-parent", "tok|")
+BANNED_TEXT = ("#native=", "PRIVATE-GUIDE", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "parent-secret", "launcher-parent", "tok|")
 
 
 def free_port():
@@ -464,6 +464,17 @@ esac
         code, ev = self.st("GET", "/presence/v1/events?after=0&limit=500", key="O.presence")
         evs = {e.get("session") for e in ev.get("events", [])}
         self.row("presence", "presence events cover both consumers", "O.presence", "allow", code == 200 and {o1, t1} <= evs, "")
+        # Native session references: the owners' own events carry them (#native=<id>); presence never does.
+        natives = set()
+        for who in ("O.launch", "T.launch"):
+            for e in self.st("GET", "/launch/v1/events?after=0&limit=500", key=who)[1].get("events", []):
+                ref = e.get("transcript_ref") or ""
+                if "#native=" in ref:
+                    natives.add(ref.split("#native=", 1)[1])
+        raw = json.dumps(ev)
+        leaked = sorted(n for n in natives if n in raw) + (["#native="] if "#native=" in raw else [])
+        self.row("presence", "presence events and views carry no native session reference (owners' events do)", "O.presence", "deny",
+                 bool(natives) and not leaked, f"{len(natives)} native refs seen by owners, leaked={leaked}")
         writes = {f"{m} {p}": self.st(m, p, {}, "O.presence")[0] for m, p in
                   (("POST", "/presence/v1/seats/worker/sessions"), ("POST", "/presence/v1/seats/worker/send"), ("DELETE", f"/presence/v1/sessions/{t1}"),
                    ("POST", f"/presence/v1/sessions/{t1}/send"), ("GET", f"/presence/v1/sessions/{t1}/checkpoints"), ("GET", f"/presence/v1/sessions/{t1}/turns"))}

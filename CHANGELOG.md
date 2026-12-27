@@ -4,6 +4,10 @@
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
+- **Presence events no longer carry native session references.** `GET /presence/v1/events` returned the
+  journal's `transcript_ref` with its `#native=<id>` fragment to every presence reader (also on 0ba77a1). The
+  fragment is now dropped on the presence path only; the journal and the owner's `/launch/v1/events` are unchanged.
+
 - **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
   (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a
   rollback. Migration order: upgrade without bindings first so principals backfill; add grants and presence keys
