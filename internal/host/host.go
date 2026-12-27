@@ -118,6 +118,9 @@ type Config struct {
 	// LaunchGrants are explicit cross-principal grants on the launch API (see LaunchGrant). Empty
 	// (default): a launcher reads and controls only the sessions it launched.
 	LaunchGrants []LaunchGrant
+	// OwnerPrincipals are verified principals with full access on the owner and chat surfaces (the
+	// host's operator). Empty (default): owner and chat access follow session ownership and grants.
+	OwnerPrincipals []string
 }
 
 // Seat workspace modes.
@@ -128,7 +131,9 @@ const (
 
 // Host owns the sessions.
 type Host struct {
-	installMu sync.RWMutex // serialize workspace edits with session creation and explicit lifecycle operations
+	// ownerAccess decides owner- and chat-surface access per session (set by the Launcher; nil: open).
+	ownerAccess func(me, session string, control bool) bool
+	installMu   sync.RWMutex // serialize workspace edits with session creation and explicit lifecycle operations
 	// readiness adds runtime probes (the mailbox) to GET /launch/v1/sessions/{id}/readiness.
 	readinessMu sync.Mutex
 	readiness   ReadinessSource

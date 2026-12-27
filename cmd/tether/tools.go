@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
+	chat "github.com/hollis-labs/libs/agent/chat"
 	mcpsrv "github.com/hollis-labs/libs/mcp/plugin-mcp/go-mcp/server"
 	"github.com/hollis-labs/substrate/module"
 	"github.com/hollis-labs/substrate/modules/auth"
@@ -26,6 +28,9 @@ func registerTools(app *module.App, h *host.Host) {
 				id, _ := args[key].(string)
 				if id == "" {
 					return nil, errors.New(key + " is required")
+				}
+				if key == "session_id" && !h.AllowSession(ctx, id, name != "tether_session_status") {
+					return nil, fmt.Errorf("%w: session %s", chat.ErrNotFound, id)
 				}
 				return handler(ctx, id)
 			},
@@ -50,6 +55,9 @@ func registerTools(app *module.App, h *host.Host) {
 				id, _ := args["session_id"].(string)
 				if id == "" {
 					return nil, errors.New("session_id is required")
+				}
+				if !h.AllowSession(ctx, id, true) {
+					return nil, fmt.Errorf("%w: session %s", chat.ErrNotFound, id)
 				}
 				return handler(ctx, id, args)
 			},
