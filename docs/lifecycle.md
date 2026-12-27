@@ -28,7 +28,7 @@ never fatal to a launch.
 | `session.opened` | the open call created the record | carries `LaunchID`, `Context` |
 | `session.started` | an agent incarnation is running (start or resume) | `Incarnation` = its start time; each start or resume is a new one |
 | `session.exited` | the agent process ended | `Reason` `exit`, `crash`, `stop` (kill/expired/supervisor are for monitors); `LastStatus` one line; `TranscriptRef` a restricted pointer |
-| `session.closed` | the session was archived | `Actor`: principal id, `owner` or `system` |
+| `session.closed` | the session was archived | `Actor`: principal id, `owner` or `system` (presence readers see `launcher` for a principal id) |
 | `session.detached` | the host is going down and leaves the agent running under its shim | do **not** close the session or revoke anything |
 | `session.reattached` | after a host restart the agent was still running | same `Incarnation` as before; restart holders, never revoke |
 | `session.checkpoint` | `POST /launch/v1/sessions/{id}/checkpoint` persisted a checkpoint | `Reason` `checkpoint`; Ops treats it as a checkpoint, never a close |

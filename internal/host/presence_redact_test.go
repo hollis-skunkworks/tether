@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,14 +10,17 @@ import (
 	"time"
 )
 
-// Presence events never carry a native session reference (CW-20261227-0030 F1). The launch owner's
-// own events keep the full transcript locator; the presence reader, who is not the owner, gets the
-// locator without its #native= fragment.
-func TestPresenceEventsCarryNoNativeRef(t *testing.T) {
+// Lifecycle events are shaped per reader (CW-20261227-0030 F1). The launch owner reads them as
+// recorded, native session reference included. A grantee reads the owner's events without the
+// native reference. A presence reader gets no native reference, no principal, and "launcher" for a
+// closing principal in actor. The journal keeps everything.
+func TestEventRedactionByReader(t *testing.T) {
+	const owner, grantee = "agent:ops/a", "agent:ops/g"
 	e := newLaunchEnv(t)
+	e.h.cfg.LaunchGrants = []LaunchGrant{{Grantee: grantee, Owner: owner, Access: "read"}}
 	pres := httptest.NewServer(e.launcher.PresenceHandler())
 	defer pres.Close()
-	raw := func(url string, who string) string {
+	events := func(url, who string) (string, []map[string]any) {
 		req, _ := http.NewRequest("GET", url, nil)
 		if who != "" {
 			req.Header.Set("X-Test-Principal", who)
@@ -30,36 +34,68 @@ func TestPresenceEventsCarryNoNativeRef(t *testing.T) {
 		if resp.StatusCode != 200 {
 			t.Fatalf("%s: %d %s", url, resp.StatusCode, b)
 		}
-		return string(b)
+		var v struct {
+			Events []map[string]any `json:"events"`
+		}
+		if err := json.Unmarshal(b, &v); err != nil {
+			t.Fatal(err)
+		}
+		return string(b), v.Events
 	}
-	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
+	_, st, _ := e.do(owner, "POST", "/seats/skills/sessions", openA)
 	id := st["id"].(string)
-	e.do("agent:ops/a", "DELETE", "/sessions/"+id, "")
-	// The fixture agent's native session id reaches the owner's events once the session ran.
-	var owner string
+	e.do(owner, "DELETE", "/sessions/"+id, "")
+
+	// Owner: the full locator (the fixture agent's native id) and the principal; the close names the owner.
+	var raw string
+	var evs []map[string]any
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		owner = raw(e.srv.URL+"/events?after=0", "agent:ops/a")
-		if strings.Contains(owner, "session.closed") && strings.Contains(owner, "#native=") {
+		raw, evs = events(e.srv.URL+"/events?after=0", owner)
+		if strings.Contains(raw, "session.closed") && strings.Contains(raw, "#native=") {
 			break
 		}
 	}
-	i := strings.Index(owner, "#native=")
+	i := strings.Index(raw, "#native=")
 	if i < 0 {
-		t.Fatalf("precondition: the owner's events carry no native ref, so this test proves nothing: %s", owner)
+		t.Fatalf("precondition: the owner's events carry no native ref, so this test proves nothing: %s", raw)
 	}
-	native := owner[i+len("#native="):]
+	native := raw[i+len("#native="):]
 	native = native[:strings.IndexAny(native, `"\`)]
-	if native == "" {
-		t.Fatalf("empty native ref in %s", owner)
+	closed := func(evs []map[string]any) map[string]any {
+		for _, ev := range evs {
+			if ev["session"] == id && ev["kind"] == "session.closed" {
+				return ev
+			}
+		}
+		t.Fatalf("no session.closed for %s in %v", id, evs)
+		return nil
 	}
-	got := raw(pres.URL+"/events?after=0", "")
-	if !strings.Contains(got, `"session":"`+id+`"`) || !strings.Contains(got, "session.closed") {
-		t.Fatalf("presence events miss the session: %s", got)
+	if c := closed(evs); c["principal"] != owner || c["actor"] != owner {
+		t.Fatalf("owner's view of the close: %v", c)
 	}
-	if strings.Contains(got, "#native=") || strings.Contains(got, native) {
-		t.Fatalf("presence events leak the native ref %q: %s", native, got)
+
+	// Grantee (read): the owner's events, without the native reference; principal and actor kept.
+	raw, evs = events(e.srv.URL+"/events?after=0", grantee)
+	if c := closed(evs); c["principal"] != owner || c["actor"] != owner || !strings.HasPrefix(c["transcript_ref"].(string), "tether://") {
+		t.Fatalf("grantee's view of the close: %v", c)
 	}
-	if !strings.Contains(got, `"transcript_ref":"tether://`) {
-		t.Fatalf("presence events lost the log locator: %s", got)
+	if strings.Contains(raw, "#native=") || strings.Contains(raw, native) {
+		t.Fatalf("a grantee got the native ref %q: %s", native, raw)
+	}
+
+	// Presence: no native reference, no principal, the closing principal reads "launcher".
+	raw, evs = events(pres.URL+"/events?after=0", "")
+	if c := closed(evs); c["actor"] != "launcher" || !strings.HasPrefix(c["transcript_ref"].(string), "tether://") {
+		t.Fatalf("presence view of the close: %v", c)
+	}
+	for _, leak := range []string{"#native=", native, owner, `"principal"`} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("presence events leak %q: %s", leak, raw)
+		}
+	}
+
+	// The journal is unchanged: the owner still reads everything afterwards.
+	if raw, _ = events(e.srv.URL+"/events?after=0", owner); !strings.Contains(raw, "#native="+native) {
+		t.Fatalf("redaction changed the journal: %s", raw)
 	}
 }

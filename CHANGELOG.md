@@ -4,9 +4,12 @@
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
-- **Presence events no longer carry native session references.** `GET /presence/v1/events` returned the
-  journal's `transcript_ref` with its `#native=<id>` fragment to every presence reader (also on 0ba77a1). The
-  fragment is now dropped on the presence path only; the journal and the owner's `/launch/v1/events` are unchanged.
+- **Lifecycle events are redacted per reader (fixes a leak that predates this release).** `GET /presence/v1/events`
+  served raw journal entries to every presence reader, including `transcript_ref` with `#native=<native session id>`.
+  This was already present on 0ba77a1, before launch isolation and lifecycle bindings, and is fixed here. Now:
+  presence events carry no native reference and no `principal` (no in-repo consumer reads it from presence), and a
+  closing principal in `actor` reads `launcher`. On `/launch/v1/events`, only the launching principal gets the
+  native reference; a grantee gets the locator without it. The journal and in-process hooks are unchanged.
 
 - **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
   (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a

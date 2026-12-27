@@ -487,22 +487,51 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 	}
 	if all {
 		evs = presenceEntries(evs)
+	} else {
+		evs = l.launcherEntries(me, evs)
 	}
 	writeJSON(w, 200, map[string]any{"events": evs, "next": last, "epoch": l.journal.Epoch(), "missed": missed})
 }
 
-// presenceEntries is what a presence reader (not the launch owner) sees of journal entries: a copy
-// whose transcript locator keeps the host and log path but drops the native session reference
-// (the "#native=" fragment). The journal itself is not changed; owners still read the full locator.
-func presenceEntries(evs []lifecycle.Entry) []lifecycle.Entry {
+// Event redaction by reader (the journal itself is never changed):
+//   - the launch owner (the principal that launched the session, per the ledger) reads the event as recorded;
+//   - any other launch-API reader (a grantee) gets the transcript locator without its native session
+//     reference (the "#native=" fragment);
+//   - a presence reader additionally gets no principal, and a closing principal in actor reads "launcher"
+//     ("owner" and "system" are kept).
+
+// launcherEntries shapes entries for launch-API reader me.
+func (l *Launcher) launcherEntries(me string, evs []lifecycle.Entry) []lifecycle.Entry {
 	out := make([]lifecycle.Entry, len(evs))
 	for i, e := range evs {
-		if j := strings.Index(e.TranscriptRef, "#"); j >= 0 {
-			e.TranscriptRef = e.TranscriptRef[:j]
+		if o, ok := l.owner(e.Session); !ok || o.Namespace != me {
+			e.TranscriptRef = withoutNativeRef(e.TranscriptRef)
 		}
 		out[i] = e
 	}
 	return out
+}
+
+// presenceEntries shapes entries for a presence reader, who owns none of them.
+func presenceEntries(evs []lifecycle.Entry) []lifecycle.Entry {
+	out := make([]lifecycle.Entry, len(evs))
+	for i, e := range evs {
+		e.TranscriptRef = withoutNativeRef(e.TranscriptRef)
+		e.Principal = ""
+		if e.Actor != "" && e.Actor != "owner" && e.Actor != "system" {
+			e.Actor = "launcher"
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// withoutNativeRef keeps a transcript locator's host and log path and drops its fragment (#native=<ref>).
+func withoutNativeRef(ref string) string {
+	if j := strings.Index(ref, "#"); j >= 0 {
+		return ref[:j]
+	}
+	return ref
 }
 
 type openBody struct {

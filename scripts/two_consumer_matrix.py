@@ -476,6 +476,12 @@ esac
         leaked = sorted(n for n in natives if n in raw) + (["#native="] if "#native=" in raw else [])
         self.row("presence", "presence events and views carry no native session reference (owners' events do)", "O.presence", "deny",
                  bool(natives) and not leaked, f"{len(natives)} native refs seen by owners, leaked={leaked}")
+        # Principal policy: presence carries no principal and no principal id anywhere; actor is owner, system or launcher.
+        ids = [k for k, p in self.principal.items() if p in raw]
+        actors = sorted({e.get("actor") for e in ev.get("events", []) if e.get("actor")})
+        has_principal = any("principal" in e for e in ev.get("events", []))
+        self.row("presence", "presence carries no principal field or principal id; actor is owner/system/launcher", "O.presence", "deny",
+                 not ids and not has_principal and set(actors) <= {"owner", "system", "launcher"}, f"ids={ids} principal_field={has_principal} actors={actors}")
         writes = {f"{m} {p}": self.st(m, p, {}, "O.presence")[0] for m, p in
                   (("POST", "/presence/v1/seats/worker/sessions"), ("POST", "/presence/v1/seats/worker/send"), ("DELETE", f"/presence/v1/sessions/{t1}"),
                    ("POST", f"/presence/v1/sessions/{t1}/send"), ("GET", f"/presence/v1/sessions/{t1}/checkpoints"), ("GET", f"/presence/v1/sessions/{t1}/turns"))}
@@ -561,6 +567,9 @@ esac
         self.row("chat-opened", "(b) grant T.launch->T.session control: reads, sends to (turn completes) and controls T's chat-opened session, after a host restart",
                  "T.launch", "allow", ok, f"read {code_r}, send {code_s} {sent.get('result')}, turn {'completed' if done else self.turn_state('T.launch', tchat, 'b1')}, checkpoint {code_c}",
                  xfail=not self.chat_grants)
+        gev = [e for e in self.st("GET", "/launch/v1/events?after=0&limit=1000", key="T.launch")[1].get("events", []) if e.get("session") == tchat]
+        self.row("chat-opened", "(b) T.launch (a grantee, not the owner) reads the chat-opened session's events without the native reference",
+                 "T.launch", "allow", bool(gev) and "#native=" not in json.dumps(gev), f"{len(gev)} events", xfail=not self.chat_grants)
         ev = self.st("GET", "/launch/v1/events?after=0&limit=500", key="O.launch")[1]
         self.row("chat-opened", "(b) O sees no events of T's chat-opened session", "O.launch", "deny",
                  tchat not in {e.get("session") for e in ev.get("events", [])}, "")
@@ -599,6 +608,15 @@ esac
         self.row("bindings", "ops_close sends session_close_system for O's session", "O.launch", "allow", bool(closes), f"{len(closes or [])}")
         time.sleep(2)
         tcloses = [c for c in self.ops.tool_calls("session_close_system") if c["params"].get("arguments", {}).get("session") != o1]
+        own = [e for e in self.st("GET", "/launch/v1/events?after=0&limit=1000", key="O.launch")[1].get("events", [])
+               if e.get("session") == o1 and e.get("kind") == "session.closed"]
+        pev = self.st("GET", "/presence/v1/events?after=0&limit=1000", key="O.presence")[1]
+        pclosed = [e for e in pev.get("events", []) if e.get("session") == o1 and e.get("kind") == "session.closed"]
+        ids = [k for k, p in self.principal.items() if p in json.dumps(pev)]
+        self.row("presence", "after close: the owner's event names it in actor and principal; presence shows actor launcher, no principal", "O.presence", "deny",
+                 bool(own) and own[0].get("actor") == self.principal["O.launch"] and own[0].get("principal") == self.principal["O.launch"]
+                 and bool(pclosed) and pclosed[0].get("actor") == "launcher" and "principal" not in pclosed[0] and not ids,
+                 f"owner actor={'principal' if own and own[0].get('actor') == self.principal['O.launch'] else own[:1]}, presence actor={pclosed[0].get('actor') if pclosed else None}, ids={ids}")
         self.row("bindings", "no session_close_system for T's sessions", "T.*", "deny", not tcloses, f"{len(tcloses)}")
         calls = self.calls.read_text() if self.calls.exists() else ""
         revokes = [l for l in calls.splitlines() if l.startswith("actor revoke")]
