@@ -29,13 +29,16 @@ import (
 //     is logged with the caller.
 //
 // log mode records what enforce would refuse (and still stamps opens) but refuses and filters
-// nothing. Internal callers (background opens, the mailbox, MCP tools) carry no guarded request and
+// nothing. filter mode is between the two: it refuses only an open that names no consumer at all,
+// filters lists and events when the header names a consumer (no header: everything, logged), and
+// only logs session reads, sends and controls; break glass returns everything even with a header. Internal callers (background opens, the mailbox, MCP tools) carry no guarded request and
 // are not affected.
 
 // Consumer guard modes.
 const (
 	ConsumerGuardOff     = "off"
 	ConsumerGuardLog     = "log"
+	ConsumerGuardFilter  = "filter"
 	ConsumerGuardEnforce = "enforce"
 
 	// ConsumerHeader names the calling consumer; AnyConsumerHeader "1" is the break glass.
@@ -55,7 +58,7 @@ var (
 // ValidConsumerGuard reports whether mode is a known consumer_guard setting ("" is off).
 func ValidConsumerGuard(mode string) bool {
 	switch mode {
-	case "", ConsumerGuardOff, ConsumerGuardLog, ConsumerGuardEnforce:
+	case "", ConsumerGuardOff, ConsumerGuardLog, ConsumerGuardFilter, ConsumerGuardEnforce:
 		return true
 	}
 	return false
@@ -134,7 +137,7 @@ func (h *Host) ConsumerGuard(surface string, next http.Handler) http.Handler {
 			case c.consumer != "" && asked != "" && asked != c.consumer:
 				err = fmt.Errorf("%w: header consumer %q, query consumer %q", ErrConsumerMismatch, c.consumer, asked)
 			}
-			if err != nil && h.guardRefuse(c, "", err) {
+			if err != nil && h.guardRefuse(c, "", err, false) {
 				writeGuardErr(w, err)
 				return
 			}
@@ -160,8 +163,10 @@ func isListPath(p string) bool {
 }
 
 // guardRefuse records a decision the guard would refuse and reports whether to refuse it now (enforce).
-func (h *Host) guardRefuse(c *consumerCall, session string, err error) bool {
-	enforce := c.mode == ConsumerGuardEnforce
+//
+// refuseInFilter: filter mode refuses this one too (an open that names no consumer).
+func (h *Host) guardRefuse(c *consumerCall, session string, err error, refuseInFilter bool) bool {
+	enforce := c.mode == ConsumerGuardEnforce || (c.mode == ConsumerGuardFilter && refuseInFilter)
 	decision := "would_refuse"
 	if enforce {
 		decision = "refused"
@@ -239,7 +244,7 @@ func (h *Host) guardSession(ctx context.Context, id string) error {
 	case have != c.consumer:
 		err = fmt.Errorf("%w: session %s belongs to consumer %q", ErrConsumerMismatch, id, have)
 	}
-	if err != nil && h.guardRefuse(c, id, err) {
+	if err != nil && h.guardRefuse(c, id, err, false) {
 		return err
 	}
 	return nil
@@ -272,25 +277,28 @@ func (h *Host) guardOpen(ctx context.Context, in map[string]string) (map[string]
 		h.guard.stamped.Add(1)
 		return out, nil
 	}
-	if err != nil && h.guardRefuse(c, "", err) {
+	if err != nil && h.guardRefuse(c, "", err, errors.Is(err, ErrConsumerRequired)) {
 		return in, err
 	}
 	return in, nil
 }
 
-// guardFilter is the consumer a guarded listing is narrowed to ("" : no narrowing).
+// guardFilter is the consumer a guarded listing is narrowed to ("" : no narrowing): enforce and filter.
 func guardFilter(ctx context.Context) string {
-	if c := consumerCallOf(ctx); c != nil && c.mode == ConsumerGuardEnforce {
+	if c := consumerCallOf(ctx); c != nil && (c.mode == ConsumerGuardEnforce || c.mode == ConsumerGuardFilter) {
 		return c.consumer
 	}
 	return ""
 }
 
-// guardPicks reports whether an owner send with no session may pick session rec (in enforce, only
-// the caller's consumer's sessions are candidates).
+// guardPicks reports whether an owner send with no session may pick session rec (in enforce only,
+// the caller's consumer's sessions are candidates; filter mode never changes which session a send reaches).
 func guardPicks(ctx context.Context, launchContext map[string]string) bool {
-	f := guardFilter(ctx)
-	return f == "" || launchContext["consumer"] == f
+	c := consumerCallOf(ctx)
+	if c == nil || c.mode != ConsumerGuardEnforce || c.consumer == "" {
+		return true
+	}
+	return launchContext["consumer"] == c.consumer
 }
 
 // sessionByConversation is the session whose chat conversation id is conv, or "".

@@ -112,7 +112,8 @@ type settings struct {
 	// (docs/launch-api.md, Isolation). Empty (default): each launcher sees only its own sessions.
 	LaunchGrants []host.LaunchGrant `json:"launch_grants"`
 	// ConsumerGuard keeps each consumer (X-Tether-Consumer) to its own sessions: off (default), log
-	// (record what enforce would refuse) or enforce. Policy, not security (docs/launch-api.md).
+	// (record what enforce would refuse), filter (refuse unstamped opens, filter lists by header) or
+	// enforce. Policy, not security (docs/launch-api.md).
 	ConsumerGuard string `json:"consumer_guard"`
 	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
 	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
@@ -196,7 +197,7 @@ func readSettings(app *module.App) (settings, error) {
 		}
 	}
 	if !host.ValidConsumerGuard(cfg.ConsumerGuard) {
-		return cfg, fmt.Errorf("tether: consumer_guard is off, log or enforce, not %q", cfg.ConsumerGuard)
+		return cfg, fmt.Errorf("tether: consumer_guard is off, log, filter or enforce, not %q", cfg.ConsumerGuard)
 	}
 	for _, g := range cfg.LaunchGrants {
 		if err := g.Validate(); err != nil {
