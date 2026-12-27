@@ -53,9 +53,10 @@
   this release:
   - `last_status` may carry an agent's resume-error text verbatim; if an agent puts its native session id there,
     presence can show it. The scrub is deferred.
-  - The owner and chat routes have no checkpoint route. A chat-opened session can be checkpointed only by a
-    launch key holding a `control` grant on its opener (or a key holding both scopes whose own principal opened
-    it); otherwise the owner-handoff or loss-acceptance fallback applies (docs/engine.md, Rollback).
+  - The owner and chat routes have no checkpoint route. Checkpoint a chat-opened session through the launch API
+    using the opener's own launch-authorized principal (a dual-scope key), or a launch key with a `control` grant
+    on that opener. A `read` grant alone gets 403. If neither is available, use the owner-handoff /
+    loss-acceptance fallback (docs/engine.md, Rollback). Terminal sessions return 409 (separate case).
   - The start-up backfill trusts the ledger namespace of legacy records, which assumes the stock libauth guard.
     Follow-up: mark modern launches in the ledger.
   - The `lifecycle_bindings` null check re-reads `SUBSTRATE_CONFIG`, so it assumes a stable regular file. It
