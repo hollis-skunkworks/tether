@@ -684,3 +684,19 @@ func TestOpenedByInvalidStoredOpenerIsNeverMatched(t *testing.T) {
 	e.h.session(opened).update(func(r *Record) { r.OpenedBy = pSession })
 	e.checkGranted(opened, "skills", "restored")
 }
+
+// Known follow-up, pinned so a change is deliberate: the MCP tool tether_session_launch (cmd/tether/tools.go)
+// calls h.OpenSession with a context that carries a guard-verified tether.session principal, but no opened_by
+// is recorded for it yet, so its sessions are unreachable even by a control grant on that opener.
+func TestOpenedByMCPOpenIsUnreachableToday(t *testing.T) {
+	e := newOpenedByEnv(t)
+	ctx := libauth.WithPrincipal(context.Background(), libauth.Principal{Verified: true, ID: pSession, Scopes: []string{"tether.session"}})
+	st, err := e.h.OpenSession(ctx, "skills")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.h.Status(st.ID); got.OpenedBy != "" || got.Principal != "" {
+		t.Fatalf("MCP open recorded opened_by %q principal %q", got.OpenedBy, got.Principal)
+	}
+	e.checkUnreachable(pLaunchT, st.ID, "skills", "mcp open")
+}
