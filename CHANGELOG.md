@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`consumer_by_principal`.** Maps an authenticated principal id to a consumer for calls without `X-Tether-Consumer`: opens are stamped and lists filtered as if the header were sent (the header wins). Guard log lines add `consumer_source`.
+
 - **Consumer guard `filter` mode.** `tether.consumer_guard: filter` refuses only an open with no consumer (`400 consumer_required`), filters lists and events to the `X-Tether-Consumer` header's consumer when present (no header: everything, logged; break glass: everything even with a header), and only logs session reads, sends and controls. A step between `log` and `enforce`.
 
 - **Nanite adapter profile.** `adapters.nanite: [<nanite>, "acp"]` (nanite >= v0.22.0) now sets the seat's model and effort through the ACP options `model` and `effort`, with ask mode `default`. Steering follows what nanite advertises at initialize (v0.23.0 and later). Note: in a private workspace session nanite needs its provider key reachable without the host's HOME and XDG config (see CW-20261227-0015).

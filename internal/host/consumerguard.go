@@ -64,16 +64,32 @@ func ValidConsumerGuard(mode string) bool {
 	return false
 }
 
+// ValidConsumer reports whether v is a consumer name the guard accepts.
+func ValidConsumer(v string) bool { return consumerRE.MatchString(v) }
+
 // consumerCall is the guard's view of one HTTP request, carried on its context.
 type consumerCall struct {
-	mode      string
-	consumer  string // from the header; "" when absent or malformed
-	any       bool
-	surface   string
-	method    string
-	path      string
-	principal string
-	peer      string
+	mode     string
+	consumer string // from the header, else consumer_by_principal; "" when neither
+	// byPrincipal: consumer came from consumer_by_principal, not the header.
+	byPrincipal bool
+	any         bool
+	surface     string
+	method      string
+	path        string
+	principal   string
+	peer        string
+}
+
+// source is where the call's consumer came from: header, principal (consumer_by_principal) or none.
+func (c *consumerCall) source() string {
+	switch {
+	case c.consumer == "":
+		return "none"
+	case c.byPrincipal:
+		return "principal"
+	}
+	return "header"
 }
 
 type consumerCallKey struct{}
@@ -115,10 +131,14 @@ func (h *Host) ConsumerGuard(surface string, next http.Handler) http.Handler {
 			any: r.URL.Query().Get("any_consumer") == "1" || r.Header.Get(AnyConsumerHeader) == "1"}
 		if v := strings.TrimSpace(r.Header.Get(ConsumerHeader)); consumerRE.MatchString(v) {
 			c.consumer = v
+		} else if v, ok := h.cfg.ConsumerByPrincipal[c.principal]; ok {
+			// No header: the caller's authenticated principal names its consumer (server-side stamping
+			// for a client that cannot send the header). An explicit header always wins.
+			c.consumer, c.byPrincipal = v, true
 		}
 		if c.any {
 			h.guard.breakGlass.Add(1)
-			h.log.Info("consumer_guard break_glass", "surface", surface, "consumer", c.consumer, "principal", c.principal, "peer", c.peer,
+			h.log.Info("consumer_guard break_glass", "surface", surface, "consumer", c.consumer, "consumer_source", c.source(), "principal", c.principal, "peer", c.peer,
 				"method", r.Method, "path", r.URL.Path)
 			next.ServeHTTP(w, r)
 			return
@@ -195,7 +215,7 @@ func (h *Host) guardRefuse(c *consumerCall, session string, err error, refuseInF
 	}
 	h.guard.mu.Unlock()
 	if logIt {
-		h.log.Info("consumer_guard "+decision, "code", code, "surface", c.surface, "consumer", c.consumer, "principal", c.principal,
+		h.log.Info("consumer_guard "+decision, "code", code, "surface", c.surface, "consumer", c.consumer, "consumer_source", c.source(), "principal", c.principal,
 			"peer", c.peer, "method", c.method, "path", c.path, "session", session, "detail", err.Error())
 	}
 	return enforce

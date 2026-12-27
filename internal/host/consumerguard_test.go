@@ -220,3 +220,29 @@ func TestConsumerGuardFilter(t *testing.T) {
 		t.Fatalf("health: %v", hl)
 	}
 }
+
+// consumer_by_principal stamps and filters a caller that sends no header by its principal; a header wins.
+func TestConsumerByPrincipal(t *testing.T) {
+	e := consumerGuardEnv(t, ConsumerGuardFilter)
+	e.h.cfg.ConsumerByPrincipal = map[string]string{pLaunchO: "ops"} // set before any request
+	L := func(consumer, method, path, body string) (int, map[string]any) {
+		t.Helper()
+		return guarded(t, e.launch.URL, consumer, method, path, body)
+	}
+	c, v := L("", "POST", "/seats/skills/sessions", `{"launch_id":"p-ops","wait_seconds":0}`)
+	if c != 200 || v["context"].(map[string]any)["consumer"] != "ops" {
+		t.Fatalf("open stamped by principal: %d %v", c, v)
+	}
+	ops := v["id"].(string)
+	c, v = L("tachyon", "POST", "/seats/skills/sessions", `{"launch_id":"p-tach","wait_seconds":0}`)
+	if c != 200 || v["context"].(map[string]any)["consumer"] != "tachyon" {
+		t.Fatalf("header wins over principal: %d %v", c, v)
+	}
+	tach := v["id"].(string)
+	if c, v = L("", "GET", "/sessions", ""); c != 200 || !listIDs(t, v)[ops] || listIDs(t, v)[tach] {
+		t.Fatalf("list filtered by principal: %d %v", c, v)
+	}
+	if hl := e.h.ConsumerGuardHealth(); hl["would_refuse"].(int64) != 0 || hl["stamped"].(int64) != 2 {
+		t.Fatalf("health: %v", hl)
+	}
+}
