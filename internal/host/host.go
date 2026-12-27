@@ -120,6 +120,9 @@ type Config struct {
 	LaunchGrants []LaunchGrant
 	// ConsumerGuard is off (""), log or enforce: see consumerguard.go.
 	ConsumerGuard string
+	// OpenOwnership (set when auth is not enforcing) lets every launch-API caller read and control every
+	// session: launcher ownership and grants apply only under auth enforce. Scoping is the consumer guard.
+	OpenOwnership bool
 }
 
 // Seat workspace modes.
