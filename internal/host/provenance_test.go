@@ -68,6 +68,19 @@ func TestLaunchPrincipalNeverSyntheticOrUnverified(t *testing.T) {
 					t.Fatalf("sessions.json holds %s:\n%s", bad, raw)
 				}
 			}
+			// After a restart the ledger backfill runs. The auth-off operator is reserved and never promoted.
+			// An unverified NON-reserved id (pLaunchO here) is promoted from its ledger namespace: a documented,
+			// accepted limitation of the backfill, which trusts the namespace of legacy records. The stock libauth
+			// guard never stamps a non-reserved id without verifying it, so no production HTTP path gets here;
+			// only a custom guard could (TODO(follow-up) at backfillPrincipals: mark modern launches in the ledger).
+			e.restart()
+			want := ""
+			if name == "unverified" {
+				want = pLaunchO // the scoped behaviour, asserted so a change to it is deliberate
+			}
+			if st, _ := e.h.Status(id); st.Principal != want {
+				t.Fatalf("after restart: Principal %q, want %q", st.Principal, want)
+			}
 		})
 	}
 }

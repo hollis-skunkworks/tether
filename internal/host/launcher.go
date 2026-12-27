@@ -908,6 +908,13 @@ func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
 // persists the change durably (fsync). A persist failure is returned (New decides whether the host may
 // start) and stays on GET /health until a later persist succeeds; the backfilled principals are already
 // in memory, so any later successful persist makes them durable.
+//
+// It trusts the ledger namespace for records without a principal (legacy records). That is sound with the
+// stock libauth guard, which stamps a non-reserved principal id only after verifying it, so a namespace
+// other than "", "anonymous" and the auth-off operator (ValidPrincipal) only exists for a verified caller.
+// A custom guard that stamps non-reserved ids with Verified=false would break this: such a launch records
+// no Principal when it opens, but its namespace is promoted to Principal here at the next start.
+// TODO(follow-up): mark modern launches in the ledger so backfill only touches legacy records.
 func (h *Host) backfillPrincipals(owners map[string]string) error {
 	h.mu.Lock()
 	all := make([]*session, 0, len(h.sessions))
