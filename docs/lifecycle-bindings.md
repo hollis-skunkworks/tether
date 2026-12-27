@@ -77,7 +77,9 @@ Within this version, remove the `lifecycle_bindings` key and restart: every hook
 To return to an older build, restore the backed-up pre-upgrade config together with the older binary
 (docs/launch-api.md, Isolation). An older build refuses `tether.launch_grants` at startup. It ignores
 `lifecycle_bindings`, a top-level key it never reads, so every hook applies to every session again. On a
-shared host, close or stop the other consumer's sessions first. `scripts/rollback_config_proof.py` shows
+shared host, checkpoint, notify and close (archive) the other consumer's sessions first, in the order
+docs/engine.md, Rollback, gives; stopping them is not enough (the previous host reattaches surviving shims).
+Until bindings are enabled, rollback is config plus binary only. `scripts/rollback_config_proof.py` shows
 both. The `principal` field on records is ignored by older builds (unknown JSON field); no data migration is needed either way. If a
 session was launched while bindings were on and had no hook, it keeps none after rollback until it is
 restarted (the holder starts at pre-start or reattach).
