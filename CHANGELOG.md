@@ -22,7 +22,9 @@
 - **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
   (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a
   rollback. Migration order: upgrade without bindings first so principals backfill; add grants and presence keys
-  before relying on isolation; write `launch_grants` only together with the new binary. Proofs:
+  before relying on isolation; write `launch_grants` only together with the new binary. Until bindings are
+  enabled, rollback is config plus binary only; on a shared host with bindings, first checkpoint, notify and
+  close (archive) the second consumer's sessions (docs/engine.md, Rollback). Stopping them is not enough. Proofs:
   `scripts/rollback_config_proof.py`, `scripts/two_consumer_matrix.py`.
 
 - **Launch grants reach owner- and chat-opened sessions (`opened_by`).** A session opened through `POST /seats/{seat}/sessions`,
