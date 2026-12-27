@@ -45,6 +45,8 @@ Host with `--mode seat-host` as the baseline) and exits 1 on a failure. `scripts
 throwaway enforce-mode Tether on loopback with a fixture agent, issues two launch keys and an owner key, checks that the
 scopes keep the two surfaces apart and runs the contract. CI runs it.
 
+`scripts/two_consumer_matrix.py` runs a shared-host matrix on a throwaway enforce-mode host. Two consumers share it: O (Ops-like, `tether.launch` + `tether.presence`) and T (Tachyon, separate `tether.session`, `tether.install` and `tether.launch` keys), with Ops hooks bound to O through `lifecycle_bindings`. It prints an allow/deny table covering scopes, isolation in both directions, the redacted presence view, router send, replay and idempotent retry, queue, steer, reattach after a host restart, close, T's chat and install, and hook scoping (env, actor dir, warden, lease, close signal). Rollback is proved separately by `scripts/rollback_config_proof.py`.
+
 ## Isolation (CW-20261227-0001)
 
 Access follows the authenticated principal (the ledger's owner of a session) and explicit grants, never a consumer's name.
@@ -55,7 +57,7 @@ On the launch API (`tether.launch`), for sessions of every transport, seat or ru
 - `launch_id` is scoped per principal: two principals using the same id get two sessions. Retry, queue, steer and close are unchanged for the owner.
 - `predecessor` stays an opaque reference; naming another principal's session there reads nothing of it.
 - **Presence** (`/presence/v1`, `tether.presence`) stays host-wide and read-only for routers and monitors, but `GET /sessions/{id}` there now returns the redacted launcher view only (no receipt: workspace, recovery, predecessor, handoff, first turn, controls); terminal sessions show id, transport and launch state. Checkpoints, turns and every control remain unreachable from it.
-- **Grants** (`tether.launch_grants`, default none): `[{"grantee": "<principal>", "owner": "<principal>", "access": "read"|"control"}]`. One named grantee and one named owner, no wildcards; `read` covers the read routes and the owner's events, `control` adds controls, seat send and close. Grants are one-way and not transitive, and give no installation or administrator right.
+- **Grants** (`tether.launch_grants`, default none): `[{"grantee": "<principal>", "owner": "<principal>", "access": "read"|"control"}]`. One named grantee and one named owner, no wildcards; `read` covers the read routes and the owner's events, `control` adds controls, seat send and close. Grants are one-way and not transitive, and give no installation or administrator right. A grant reaches only sessions its owner launched through this API. A session opened through the owner or chat routes (`POST /seats/{seat}/sessions`, chat send) has no launch record, so no launch key or grant reaches it. Granting on those sessions is a known follow-up.
 
 **Migration before rollout.** (1) A consumer that listed or read sessions another key launched through `tether.launch` (a router, monitor or an Ops that polls with a different key from the one that launched) must move to a `tether.presence` key for presence, or get a `read` grant. (2) A consumer that sends to or controls another key's sessions needs a `control` grant; in particular, if the sender and launcher key differ, grant the sender on the launcher. A single Ops key that launches and sends needs nothing. (3) Order, which matches docs/lifecycle-bindings.md, Adoption:
 

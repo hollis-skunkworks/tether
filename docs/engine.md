@@ -347,6 +347,7 @@ Behavior changes for consumers (Ops, Chat Agent, router):
 | Standalone engine (compiled binary, fixture ACP and terminal, host restart, recovery, explicit unsupported) | `python3 scripts/engine_proof.py` |
 | Launch contract (Ops surface) | `python3 scripts/launch_contract_local.py` |
 | Substrate identity and scopes | `python3 scripts/smoke_substrate.py` |
+| Two consumers on one shared host (isolation, presence, Ops flows, hook bindings) | `python3 scripts/two_consumer_matrix.py [--evidence FILE]` |
 | Rollback (previous binary + restored config) | `python3 scripts/rollback_config_proof.py [--old-ref REF]` |
 
 ## Rollback
