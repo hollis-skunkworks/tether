@@ -133,15 +133,30 @@ func (g LaunchGrant) Validate() error {
 	return nil
 }
 
+// ownerOf is the principal a session belongs to for access: the launch ledger's owner, or, for a
+// session with no launch record, the guard-verified tether.session principal that opened it through
+// the owner or chat routes (Record.OpenedBy). A session with neither (a background open, a record
+// from before opened_by existed, an open with no authenticated guard) belongs to no one.
+func (l *Launcher) ownerOf(session string) (string, bool) {
+	if e, ok := l.owner(session); ok {
+		return e.Namespace, true
+	}
+	if s := l.h.session(session); s != nil {
+		if by := s.record().OpenedBy; validOpener(by) {
+			return by, true
+		}
+	}
+	return "", false
+}
+
 // can reports whether principal me may read (control false) or control (control true) a session:
-// the principal that launched it, or a grantee of that principal. A session with no launch
-// record belongs to no launcher.
+// its owner (ownerOf), or a grantee of that owner.
 func (l *Launcher) can(me, session string, control bool) bool {
-	e, ok := l.owner(session)
+	owner, ok := l.ownerOf(session)
 	if !ok {
 		return false
 	}
-	return l.canOwner(me, e.Namespace, control)
+	return l.canOwner(me, owner, control)
 }
 
 func (l *Launcher) canOwner(me, owner string, control bool) bool {
@@ -479,8 +494,11 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 		if all {
 			return true
 		}
-		o, ok := l.owner(e.Session)
-		return ok && l.canOwner(me, o.Namespace, false)
+		// Access: ownerOf (ledger owner, else a verified opened_by), so grants reach chat- and MCP-opened
+		// sessions. Output shaping below (launcherEntries) deliberately keeps the ledger-only owner: only the
+		// ledgered launch owner gets the native ref. Do not unify the two.
+		o, ok := l.ownerOf(e.Session)
+		return ok && l.canOwner(me, o, false)
 	})
 	if evs == nil {
 		evs = []lifecycle.Entry{}

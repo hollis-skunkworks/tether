@@ -17,10 +17,9 @@ Every case is checked from both sides: what each consumer may do (allow) and wha
 sessions opened through the owner/chat routes (no launch record) have two rows: (a) a launch key with no grant
 on the session key is denied (both O.launch and T.launch against a second session key S2); (b) T.launch,
 granted control on T.session, reads, sends to and controls T.session's chat-opened session, and O cannot.
-Row (b) needs the grants for owner/chat-opened sessions (CW-20261227-0030 item 4, branch
-fleet-ready/grants-20261227). Until that is merged, CHAT_GRANTS is False and (b) reports XFAIL (expected,
-not counted as a failure); an unexpected pass is a FAIL, so the switch is flipped when the branch lands.
---chat-grants / --no-chat-grants override it. The mailbox hook is not configured here: it needs a Messaging fake, and it is limited
+Rows (b) and (b2) need the grants for owner/chat-opened sessions (CW-20261227-0030 item 4, merged from
+fleet-ready/grants-20261227), so CHAT_GRANTS is True and they must PASS. --no-chat-grants (a build without
+item 4) reports them as XFAIL instead, and an unexpected pass is a FAIL. The mailbox hook is not configured here: it needs a Messaging fake, and it is limited
 to the sessions ops-actor selects (covered by cmd/tether/bindings_test.go and scripts/mailbox_proof.py). Prints a table and exits 1 when any check fails. Nothing outside a temp
 directory, a short shim directory under /tmp and two loopback ports is touched.
 """
@@ -43,8 +42,8 @@ REPO = Path(__file__).resolve().parents[1]
 RESERVED_PORTS = {18793}  # the home-laptop pilot; never used as a fixture port
 STRIP = ("SUBSTRATE_CONFIG", "XDG_RUNTIME_DIR")
 STRIP_PREFIX = ("TETHER_", "OPS_", "MESSAGING_", "MCP_GATEWAY_", "FLEET_")
-# Grants reach owner/chat-opened sessions (opened_by). Flip to True when fleet-ready/grants-20261227 is merged.
-CHAT_GRANTS = False
+# Grants reach owner/chat-opened sessions (opened_by, CW-20261227-0030 item 4): merged, so (b) and (b2) must pass.
+CHAT_GRANTS = True
 RECEIPT_FIELDS = ("workspace", "recovery", "predecessor", "handoff", "first_turn", "controls", "cwd", "snapshot_digest")
 BANNED_TEXT = ("#native=", "PRIVATE-GUIDE", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "parent-secret", "launcher-parent", "tok|")
 
@@ -568,7 +567,7 @@ esac
                  "T.launch", "allow", ok, f"read {code_r}, send {code_s} {sent.get('result')}, turn {'completed' if done else self.turn_state('T.launch', tchat, 'b1')}, checkpoint {code_c}",
                  xfail=not self.chat_grants)
         gev = [e for e in self.st("GET", "/launch/v1/events?after=0&limit=1000", key="T.launch")[1].get("events", []) if e.get("session") == tchat]
-        self.row("chat-opened", "(b) T.launch (a grantee, not the owner) reads the chat-opened session's events without the native reference",
+        self.row("chat-opened", "(b2) T.launch (a grantee, not the owner) reads the chat-opened session's events without the native reference",
                  "T.launch", "allow", bool(gev) and "#native=" not in json.dumps(gev), f"{len(gev)} events", xfail=not self.chat_grants)
         ev = self.st("GET", "/launch/v1/events?after=0&limit=500", key="O.launch")[1]
         self.row("chat-opened", "(b) O sees no events of T's chat-opened session", "O.launch", "deny",

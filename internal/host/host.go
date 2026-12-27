@@ -522,6 +522,9 @@ type LaunchOpts struct {
 	// Principal is the host-verified launch-API principal (the guard's, via the ledger namespace). It is
 	// recorded on the session and travels with every lifecycle event. Empty: owner-opened.
 	Principal string
+	// OpenedBy is the guard-verified tether.session principal of an owner or chat open (Record.OpenedBy).
+	// Empty for launches and background opens.
+	OpenedBy string
 	// Context is small string facts about the launch (workstream_id, correlation_id). They are
 	// stored on the session record and given to the agent as TETHER_<NAME> environment variables.
 	Context map[string]string
@@ -652,7 +655,7 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 	}
 	now := time.Now().UTC()
 	rec := Record{ID: id, Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume && lo.Spec == nil,
-		LaunchID: lo.LaunchID, Principal: lo.Principal, LaunchContext: cloneContext(lo.Context),
+		LaunchID: lo.LaunchID, Principal: lo.Principal, OpenedBy: lo.OpenedBy, LaunchContext: cloneContext(lo.Context),
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated},
 		Choice:     lo.Choice,
 		Spec:       lo.Spec, Workspace: ws, Predecessor: lo.Predecessor, PendingHandoff: lo.Handoff, HoldStart: lo.HoldStart}

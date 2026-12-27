@@ -13,7 +13,8 @@ launch API call that opened the session (the same value as the launch ledger's n
 the session record, so it survives restart, reattach and delayed events, and it is copied onto every
 lifecycle event and onto the pre-start call. Nothing the caller writes (launch `context`, session id,
 seat name, label) is consulted. Owner-opened sessions and launches with no authenticated principal have an
-empty principal and are never selected by a binding.
+empty principal and are never selected by a binding. The `opened_by` field that owner- and chat-opened sessions
+carry for launch grants (docs/launch-api.md, Isolation) is a separate field and is never consulted here.
 
 ## Config
 

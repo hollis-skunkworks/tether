@@ -17,6 +17,13 @@
   before relying on isolation; write `launch_grants` only together with the new binary. Proofs:
   `scripts/rollback_config_proof.py`, `scripts/two_consumer_matrix.py`.
 
+- **Launch grants reach owner- and chat-opened sessions (`opened_by`).** A session opened through `POST /seats/{seat}/sessions`,
+  a seat send that opens one, or the MCP tool `tether_session_launch` now records the guard-verified `tether.session` principal as `opened_by`. With no launch
+  record, the launch API treats that principal as the owner, so a `tether.launch_grants` entry naming it (for example
+  Tachyon's launch key granted `control` on its own session key) can read, send to and control the session. Nothing is
+  implicit; events of these sessions carry no native reference for any reader (only a ledgered launch owner gets it).
+  Background opens (mailbox, monitor), unauthenticated opens and records from before the upgrade stay unreachable. Lifecycle `principal` and `lifecycle_bindings` are unchanged. See docs/launch-api.md, Isolation.
+
 - **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
   `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,
   guard-verified principals; other sessions get no actor, token paths, lease traffic or revoke. The session
