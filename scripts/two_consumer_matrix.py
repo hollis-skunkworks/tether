@@ -471,7 +471,8 @@ esac
                 ref = e.get("transcript_ref") or ""
                 if "#native=" in ref:
                     natives.add(ref.split("#native=", 1)[1])
-        raw = json.dumps(ev)
+        raw = json.dumps([ev, self.st("GET", "/presence/v1/sessions?include_closed=1", key="O.presence")[1]] +
+                         [self.st("GET", f"/presence/v1/sessions/{sid}", key="O.presence")[1] for sid in (o1, t1, tchat)])
         leaked = sorted(n for n in natives if n in raw) + (["#native="] if "#native=" in raw else [])
         self.row("presence", "presence events and views carry no native session reference (owners' events do)", "O.presence", "deny",
                  bool(natives) and not leaked, f"{len(natives)} native refs seen by owners, leaked={leaked}")
