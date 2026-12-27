@@ -22,6 +22,7 @@ import (
 
 	"github.com/hollis-skunkworks/tether/internal/ledger"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 	"github.com/hollis-skunkworks/tether/internal/workspace"
 	"github.com/hollis-skunkworks/tether/internal/wsfacts"
 )
@@ -245,12 +246,14 @@ func viewOf(st Status) LauncherView {
 }
 
 type seatRow struct {
-	Seat        string       `json:"seat"`
-	Shape       string       `json:"shape"`
-	Model       string       `json:"model,omitempty"`
-	MaxSessions int          `json:"max_sessions"`
-	Open        int          `json:"open_sessions"`
-	Sessions    []sessionRef `json:"sessions"`
+	Seat        string `json:"seat"`
+	Shape       string `json:"shape"`
+	Model       string `json:"model,omitempty"`
+	MaxSessions int    `json:"max_sessions"`
+	// Runtimes are the seat's runtime_choices a launch may pick with choice (the default first).
+	Runtimes []RuntimeOption `json:"runtimes,omitempty"`
+	Open     int             `json:"open_sessions"`
+	Sessions []sessionRef    `json:"sessions"`
 }
 type sessionRef struct {
 	ID    string `json:"id"`
@@ -269,6 +272,10 @@ func (l *Launcher) Handler() http.Handler {
 			Queue           bool   `json:"queue"`
 			ClientRequestID string `json:"client_request_id"`
 			Sender          string `json:"sender"` // a label for a service sender, shown to the recipient
+			// Mode steer puts text into the active run; Fallback (queue|interrupt) applies when the agent
+			// cannot take a steer. Empty mode: queue picks queue or now, as before.
+			Mode     string `json:"mode"`
+			Fallback string `json:"fallback"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" || body.Session == "" ||
 			(body.Sender != "" && !senderRE.MatchString(body.Sender)) {
@@ -284,6 +291,41 @@ func (l *Launcher) Handler() http.Handler {
 		if !l.can(principalID(r), body.Session, true) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"result": "refused", "code": "not_found", "message": "no such session of this seat"})
 			return
+		}
+		if body.Mode == "steer" {
+			if st, err := l.h.Status(body.Session); err != nil || st.Seat != r.PathValue("seat") {
+				writeJSON(w, http.StatusNotFound, map[string]any{"result": "refused", "code": "not_found", "message": "no such session of this seat"})
+				return
+			}
+			if err := l.h.guardSession(r.Context(), body.Session); err != nil {
+				writeGuardErr(w, err)
+				return
+			}
+			res, applied, err := l.h.SteerOr(r.Context(), body.Session, text, body.ClientRequestID, body.Fallback)
+			if err != nil {
+				code, status, result := sendErr(err)
+				writeJSON(w, status, map[string]any{"result": result, "code": code, "message": err.Error(), "session": body.Session, "turn_id": res.TurnID})
+				return
+			}
+			out := map[string]any{"result": "steered", "session": body.Session, "turn_id": res.TurnID, "message_id": res.RunID}
+			if applied != "" {
+				out["result"], out["fallback"] = "delivered", applied
+				if res.Queued {
+					out["result"], out["message_id"] = "queued", res.QueueID
+				}
+			}
+			if res.Duplicate {
+				out["duplicate"] = true
+			}
+			writeJSON(w, 202, out)
+			return
+		}
+		if body.Mode != "" && body.Mode != "now" && body.Mode != "queue" || body.Fallback != "" && body.Mode != "steer" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "mode is now, queue or steer; fallback (queue|interrupt) goes with mode steer"})
+			return
+		}
+		if body.Mode == "queue" {
+			body.Queue = true
 		}
 		// A launcher steers an existing session; it never opens one through send.
 		result, err := l.h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: text, Session: body.Session, Queue: body.Queue, Start: false, RequestID: body.ClientRequestID})
@@ -382,14 +424,15 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request, me string) {
 		return
 	}
 	rows := make([]seatRow, 0, len(views))
+	only := guardFilter(r.Context())
 	for _, v := range views {
-		row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Sessions: []sessionRef{}}
+		row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Runtimes: v.Runtimes, Sessions: []sessionRef{}}
 		for _, s := range v.Sessions {
 			if s.Archived {
 				continue
 			}
 			row.Open++
-			if me == "" || l.can(me, s.ID, false) {
+			if (me == "" || l.can(me, s.ID, false)) && (only == "" || s.LaunchContext["consumer"] == only) {
 				row.Sessions = append(row.Sessions, sessionRef{ID: s.ID, State: s.State})
 			}
 		}
@@ -406,6 +449,9 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence
 	q := r.URL.Query()
 	includeClosed := q.Get("include_closed") == "1"
 	cf := contextFilter(q)
+	if f := guardFilter(r.Context()); f != "" {
+		cf["consumer"] = f
+	}
 	views := []LauncherView{}
 	l.h.mu.Lock()
 	ss := make([]*session, 0, len(l.h.sessions))
@@ -489,6 +535,9 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	me := principalID(r)
 	cf := contextFilter(r.URL.Query())
+	if f := guardFilter(r.Context()); f != "" {
+		cf["consumer"] = f
+	}
 	evs, last, missed := l.journal.Since(after, limit, func(e lifecycle.Event) bool {
 		if !matchContext(e.Context, cf) {
 			return false
@@ -565,7 +614,10 @@ type openBody struct {
 	Predecessor *Predecessor   `json:"predecessor"`
 	Handoff     string         `json:"handoff"`
 	Runtime     *RuntimeSpec   `json:"runtime"` // POST /sessions only
-	Seat        string         `json:"seat"`    // POST /sessions only: launch a configured seat
+	// Choice picks among a configured seat's runtime_choices {runtime, model?, effort?} (seat route, or
+	// POST /sessions with seat). Distinct from runtime, the seat-less spec. Nil: the seat's default.
+	Choice *seats.Choice `json:"choice"`
+	Seat   string        `json:"seat"` // POST /sessions only: launch a configured seat
 	// FirstTurn is delivered once the session starts (with start:false, after POST start), persisted in the turn ledger first (its id is
 	// client_request_id, default the launch_id). File is read from the planted work tree, so a
 	// private assignment reaches the agent verbatim without passing through the caller's prompt.
@@ -617,6 +669,9 @@ func (b *openBody) validate(needLaunchID bool) error {
 			return errors.New("first_turn.client_request_id: 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 		}
 	}
+	if b.Choice != nil && b.Runtime != nil {
+		return errors.New("choice picks a configured seat's runtime; a seat-less runtime spec takes none")
+	}
 	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
 		return errors.New("launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 	}
@@ -641,7 +696,7 @@ func ValidateContext(c map[string]string) error {
 func (l *Launcher) open(w http.ResponseWriter, r *http.Request) {
 	var b openBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&b); err != nil || b.Runtime != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {launch_id, context?, wait_seconds?, start?, workspace?, predecessor?, handoff?}"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {launch_id, choice?: {runtime, model?, effort?}, context?, wait_seconds?, start?, workspace?, predecessor?, handoff?, first_turn?}"})
 		return
 	}
 	if err := b.validate(true); err != nil {
@@ -658,7 +713,7 @@ func (l *Launcher) create(w http.ResponseWriter, r *http.Request) {
 	var b openBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&b); err != nil || (b.Runtime == nil) == (b.Seat == "") {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request",
-			"message": "body: {launch_id?, runtime: {adapter, transport?, model?, effort?, permission_mode?, label?, env?, env_files?, mcp_config?} | seat, workspace?: {mode: new|prepared|staged, source?, staging?, resources?, exclude?, require_enforced?}, context?, start?, wait_seconds?, predecessor?, handoff?}"})
+			"message": "body: {launch_id?, runtime: {adapter, transport?, model?, effort?, permission_mode?, label?, env?, env_files?, mcp_config?} | seat, choice?: {runtime, model?, effort?} (with seat), workspace?: {mode: new|prepared|staged, source?, staging?, resources?, exclude?, require_enforced?}, context?, start?, wait_seconds?, predecessor?, handoff?}"})
 		return
 	}
 	if err := b.validate(false); err != nil {
@@ -733,7 +788,7 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	// With a first turn the session is created held, the turn's text is resolved (a file from the
 	// planted work tree), and only then is the agent started: incomplete input fails before any process.
 	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Principal: VerifiedPrincipal(r.Context()), Context: b.Context, Instance: true, SessionID: en.Session,
-		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
+		Spec: b.Runtime, Choice: b.Choice, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
 	if err != nil {
 		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
 		en, _ = l.launches.Get(me, launchID)
@@ -780,8 +835,12 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 // requestFingerprint identifies a launch request's input: a retry under the same launch_id must
 // match it. wait_seconds is not input (it only shapes the response).
 func requestFingerprint(b openBody) (string, error) {
-	return ledger.Fingerprint(map[string]any{"seat": b.Seat, "runtime": b.Runtime, "workspace": b.Workspace, "context": b.Context,
-		"start": b.Start == nil || *b.Start, "predecessor": b.Predecessor, "handoff": b.Handoff, "first_turn": b.FirstTurn})
+	in := map[string]any{"seat": b.Seat, "runtime": b.Runtime, "workspace": b.Workspace, "context": b.Context,
+		"start": b.Start == nil || *b.Start, "predecessor": b.Predecessor, "handoff": b.Handoff, "first_turn": b.FirstTurn}
+	if b.Choice != nil { // absent from older fingerprints: a launch without a choice keeps its fingerprint
+		in["choice"] = b.Choice
+	}
+	return ledger.Fingerprint(in)
 }
 
 // exists reports whether the host has the session (for a reserved ledger entry after a crash).
@@ -851,6 +910,8 @@ func launchErrCode(err error) (string, int) {
 		return "admission_refused", http.StatusTooManyRequests
 	case errors.Is(err, ErrInvalid):
 		return "invalid_request", http.StatusBadRequest
+	case errors.Is(err, ErrConsumerRequired), errors.Is(err, ErrConsumerMismatch):
+		return guardErrCode(err)
 	case errors.Is(err, ErrWorkspace) && errors.Is(err, workspace.ErrProtectionUnsupported):
 		return "protection_unsupported", http.StatusUnprocessableEntity
 	case errors.Is(err, ErrWorkspace):

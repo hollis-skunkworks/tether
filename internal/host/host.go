@@ -118,6 +118,8 @@ type Config struct {
 	// LaunchGrants are explicit cross-principal grants on the launch API (see LaunchGrant). Empty
 	// (default): a launcher reads and controls only the sessions it launched.
 	LaunchGrants []LaunchGrant
+	// ConsumerGuard is off (""), log or enforce: see consumerguard.go.
+	ConsumerGuard string
 }
 
 // Seat workspace modes.
@@ -138,6 +140,7 @@ type Host struct {
 
 	cfg     Config
 	log     *slog.Logger
+	guard   guardStats
 	floor   *floor
 	svc     *chat.Service
 	control chat.Control // underlying store, installed once by Control before serving
@@ -624,6 +627,10 @@ var ErrWorkspace = errors.New("workspace")
 func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts) (Status, error) {
 	h.installMu.RLock()
 	defer h.installMu.RUnlock()
+	var err error
+	if lo.Context, err = h.guardOpen(ctx, lo.Context); err != nil {
+		return Status{}, err
+	}
 	var seat seats.Seat
 	if lo.Spec != nil {
 		label := lo.Spec.Label
@@ -692,6 +699,9 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 		}
 		h.mu.Unlock()
 		if existing != nil {
+			if err := h.guardSession(ctx, existing.record().ID); err != nil {
+				return Status{}, err
+			}
 			go func() { _ = existing.ensureRunning() }()
 			return existing.status(), nil
 		}

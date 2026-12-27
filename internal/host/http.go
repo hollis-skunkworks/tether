@@ -24,13 +24,18 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /session-mcp/{id}", h.mcpProxy)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
-		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version, "principal_backfill": h.PrincipalBackfill()})
+		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version, "principal_backfill": h.PrincipalBackfill(), "consumer_guard": h.ConsumerGuardHealth()})
 	})
 	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
 		v, err := h.seatsWithKind()
 		if err != nil {
 			writeErr(w, err)
 			return
+		}
+		if f := guardFilter(r.Context()); f != "" {
+			for i := range v {
+				v[i].Sessions = consumerStatuses(v[i].Sessions, f)
+			}
 		}
 		host, _ := os.Hostname()
 		writeJSON(w, 200, map[string]any{"host": host, "seats": v})
@@ -262,7 +267,11 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		writeJSON(w, 200, u)
 	})
 	mux.HandleFunc("GET /seats/{seat}/archived", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"sessions": h.ArchivedSessions(r.PathValue("seat"))})
+		ss := h.ArchivedSessions(r.PathValue("seat"))
+		if f := guardFilter(r.Context()); f != "" {
+			ss = consumerStatuses(ss, f)
+		}
+		writeJSON(w, 200, map[string]any{"sessions": ss})
 	})
 	mux.HandleFunc("POST /sessions/{id}/restore", func(w http.ResponseWriter, r *http.Request) {
 		st, err := h.Restore(r.PathValue("id"))
@@ -321,6 +330,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "turn_conflict", http.StatusConflict
 	case errors.Is(err, ErrInvalid):
 		code, status = "invalid_request", http.StatusBadRequest
+	case errors.Is(err, ErrConsumerRequired), errors.Is(err, ErrConsumerMismatch):
+		code, status = guardErrCode(err)
 	case errors.Is(err, ErrMaintenance):
 		code, status = "maintenance_hold", http.StatusConflict
 	case errors.Is(err, chat.ErrBusy):
@@ -335,4 +346,15 @@ func writeErr(w http.ResponseWriter, err error) {
 // guard-verified principal on ctx, if any, is recorded as opened_by, the same rule as the owner routes.
 func (h *Host) OpenSessionByCaller(ctx context.Context, seatID string) (Status, error) {
 	return h.OpenSessionWith(ctx, seatID, LaunchOpts{OpenedBy: VerifiedPrincipal(ctx)})
+}
+
+// consumerStatuses keeps the sessions stamped with consumer (the guard's listing filter).
+func consumerStatuses(in []Status, consumer string) []Status {
+	out := make([]Status, 0, len(in))
+	for _, st := range in {
+		if st.LaunchContext["consumer"] == consumer {
+			out = append(out, st)
+		}
+	}
+	return out
 }

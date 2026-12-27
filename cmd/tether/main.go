@@ -111,6 +111,9 @@ type settings struct {
 	// LaunchGrants let one authenticated principal read or control sessions another launched
 	// (docs/launch-api.md, Isolation). Empty (default): each launcher sees only its own sessions.
 	LaunchGrants []host.LaunchGrant `json:"launch_grants"`
+	// ConsumerGuard keeps each consumer (X-Tether-Consumer) to its own sessions: off (default), log
+	// (record what enforce would refuse) or enforce. Policy, not security (docs/launch-api.md).
+	ConsumerGuard string `json:"consumer_guard"`
 	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
 	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
 	// Empty (default): no restriction.
@@ -192,6 +195,9 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: workspace_fact_roots entries must be absolute paths, got %q", r)
 		}
 	}
+	if !host.ValidConsumerGuard(cfg.ConsumerGuard) {
+		return cfg, fmt.Errorf("tether: consumer_guard is off, log or enforce, not %q", cfg.ConsumerGuard)
+	}
 	for _, g := range cfg.LaunchGrants {
 		if err := g.Validate(); err != nil {
 			return cfg, fmt.Errorf("tether: launch_grants: %w", err)
@@ -226,6 +232,7 @@ func serve(ctx context.Context, app *module.App) error {
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
+		ConsumerGuard: cfg.ConsumerGuard,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()
@@ -328,24 +335,25 @@ func serve(ctx context.Context, app *module.App) error {
 		return err
 	}
 	scopes.Route("*", "/launch/v1/*", "tether.launch")
-	mounts = append(mounts, httphost.Mount{Pattern: "/launch/v1/", Handler: http.StripPrefix("/launch/v1", launcher.Handler()), Raw: true})
+	mounts = append(mounts, httphost.Mount{Pattern: "/launch/v1/", Handler: http.StripPrefix("/launch/v1", h.ConsumerGuard("launch", launcher.Handler())), Raw: true})
 	// Read-only presence and events of every launch, for the router and monitors: its own scope, no
 	// route that changes anything.
 	scopes.Route("*", "/presence/v1/*", "tether.presence")
-	mounts = append(mounts, httphost.Mount{Pattern: "/presence/v1/", Handler: http.StripPrefix("/presence/v1", launcher.PresenceHandler()), Raw: true})
+	mounts = append(mounts, httphost.Mount{Pattern: "/presence/v1/", Handler: http.StripPrefix("/presence/v1", h.ConsumerGuard("presence", launcher.PresenceHandler())), Raw: true})
 	// Installations and install profiles, read only, under the same presence scope (S22).
 	instRead, profRead := catalogReadHandlers(cfg, installed)
 	mounts = append(mounts,
 		httphost.Mount{Pattern: "/presence/v1/installations", Handler: instRead, Raw: true},
 		httphost.Mount{Pattern: "/presence/v1/profiles", Handler: profRead, Raw: true},
 	)
+	ownerRoutes := h.ConsumerGuard("owner", routes)
 	for _, path := range []string{"/seats", "/seats/", "/sessions/", "/usage", "/approvals", "/approvals/", "/chat/v1/"} {
 		pattern := strings.TrimSuffix(path, "/")
 		if pattern != path {
 			pattern += "/*"
 		}
 		scopes.Route("*", pattern, "tether.session")
-		mounts = append(mounts, httphost.Mount{Pattern: path, Handler: routes, Raw: true})
+		mounts = append(mounts, httphost.Mount{Pattern: path, Handler: ownerRoutes, Raw: true})
 	}
 	mounts = append(mounts,
 		httphost.Mount{Pattern: "GET /health", Handler: routes, Open: true},
