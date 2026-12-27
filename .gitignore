@@ -4,3 +4,7 @@
 
 # Fleet workflow writes build-info.json before Go records VCS provenance.
 /dist/
+
+# Python bytecode (scripts run locally)
+__pycache__/
+*.pyc
