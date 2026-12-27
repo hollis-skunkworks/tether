@@ -263,6 +263,9 @@ func serve(ctx context.Context, app *module.App) error {
 		}()
 	}
 	hcfg.Lifecycle = bus
+	// With lifecycle_bindings configured, principals must be durable before any reattach: New refuses
+	// to start otherwise (docs/lifecycle-bindings.md, Adoption).
+	_, hcfg.RequireDurablePrincipals, _ = loadBindings(app)
 	db, err := database.Named(app, "chat").Get()
 	if err != nil {
 		return err

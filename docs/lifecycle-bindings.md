@@ -50,13 +50,20 @@ principal recorded on the event, so a delayed event is not re-judged by later st
 ## Adoption (existing Ops host to shared host)
 
 0. Back up the config and the binary.
-1. Deploy this version with no `lifecycle_bindings`. At start the launcher copies the ledger namespace
-   into `principal` on sessions recorded before this field existed (`backfillPrincipals`). Hook behaviour
-   is unchanged. Launch isolation does take effect, so write the `tether.launch_grants` your existing
-   consumers need into this same config change (docs/launch-api.md, Isolation). Restart once and let it
-   finish.
+1. Deploy this version with no `lifecycle_bindings`. At start, right after loading `sessions.json` and
+   before any reattach, the host copies the launch ledger's namespace into `principal` on sessions
+   recorded before this field existed (`backfillPrincipals`) and writes `sessions.json` durably. Hook
+   behaviour is unchanged. Launch isolation does take effect, so write the `tether.launch_grants` your
+   existing consumers need into this same config change (docs/launch-api.md, Isolation).
+   **Check that the principals are durable** before going on: `GET /health` must show
+   `principal_backfill.durable: true` and `principal_backfill.error: ""` (`backfilled` and `skipped` count
+   the sessions given a principal and those the ledger cannot attribute, such as owner- or chat-opened
+   ones). Cerberus checks this field before it enables bindings. If it is not durable (for example
+   `sessions.json.tmp` cannot be written), fix the data directory: without bindings the host keeps
+   serving, logs the error and retries on the next write of `sessions.json` and the next start.
 2. Add the block with the consumer's principal(s) as shown above. Restart. Sessions of other principals now
-   get no hooks.
+   get no hooks. With the block present a start whose backfill cannot be made durable is refused, and the
+   error names `sessions.json`: an unbound reattach would silently drop the bound hooks.
 3. Only then admit the second consumer. Check: its session has no `actors/<id>` dir under `state_root`, no
    `OPS_*` env, and no warden calls in the holder log.
 

@@ -1,8 +1,11 @@
 package ledger
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -66,33 +69,64 @@ func launchKey(ns, id string) string { return ns + "\x00" + id }
 // is created 0600 on the first write). Legacy lines load as state "started" with Namespace set to
 // the principal and an empty fingerprint. The file is compacted if it holds more than 4x as many
 // lines as live launches.
+// parseLaunchLine decodes one ledger line, current or legacy format; ok is false for a line that is
+// not a launch.
+func parseLaunchLine(line []byte) (Launch, bool) {
+	var ll launchLine
+	if json.Unmarshal(line, &ll) != nil {
+		return Launch{}, false
+	}
+	e := ll.Launch
+	if e.State == "" { // legacy format
+		if ll.Principal == "" && e.Namespace == "" {
+			return Launch{}, false
+		}
+		if e.Namespace == "" {
+			e.Namespace = ll.Principal
+		}
+		e.State = LaunchStarted
+		if e.CreatedAt.IsZero() {
+			e.CreatedAt = ll.At
+		}
+		if e.UpdatedAt.IsZero() {
+			e.UpdatedAt = ll.At
+		}
+	}
+	if e.LaunchID == "" || e.Session == "" {
+		return Launch{}, false
+	}
+	return e, true
+}
+
+// ReadLaunchOwners reads the launch ledger at path without opening it for writing (no repair,
+// no compaction) and returns each launched session's namespace, the principal that launched it.
+// A missing file is an empty ledger; a torn last line is ignored, as OpenLaunches ignores it.
+func ReadLaunchOwners(path string) (map[string]string, error) {
+	owners := map[string]string{}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return owners, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if i := bytes.LastIndexByte(b, '\n'); i+1 != len(b) {
+		b = b[:i+1]
+	}
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		if e, ok := parseLaunchLine(line); ok && e.Namespace != "" {
+			owners[e.Session] = e.Namespace
+		}
+	}
+	return owners, nil
+}
+
 func OpenLaunches(path string) (*Launches, error) {
 	l := &Launches{byKey: map[string]*Launch{}, bySession: map[string]*Launch{}, now: time.Now}
 	j, err := loadJournal(path, func(line []byte) {
-		var ll launchLine
-		if json.Unmarshal(line, &ll) != nil {
-			return
+		if e, ok := parseLaunchLine(line); ok {
+			l.put(e)
 		}
-		e := ll.Launch
-		if e.State == "" { // legacy format
-			if ll.Principal == "" && e.Namespace == "" {
-				return
-			}
-			if e.Namespace == "" {
-				e.Namespace = ll.Principal
-			}
-			e.State = LaunchStarted
-			if e.CreatedAt.IsZero() {
-				e.CreatedAt = ll.At
-			}
-			if e.UpdatedAt.IsZero() {
-				e.UpdatedAt = ll.At
-			}
-		}
-		if e.LaunchID == "" || e.Session == "" {
-			return
-		}
-		l.put(e)
 	})
 	if err != nil {
 		return nil, err

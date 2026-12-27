@@ -11,6 +11,14 @@
   closing principal in `actor` reads `launcher`. On `/launch/v1/events`, only the launching principal gets the
   native reference; a grantee gets the locator without it. The journal and in-process hooks are unchanged.
 
+- **Principal backfill is durable and runs before reattach.** Sessions recorded before `principal` existed
+  take the launch ledger's namespace while the host loads `sessions.json`, before any agent is reattached,
+  and the change is written with fsync. If it cannot be written, a host with `lifecycle_bindings` refuses to
+  start (the error names `sessions.json`); without bindings it serves, logs the error and retries on the next
+  write and start. `GET /health` reports `principal_backfill: {backfilled, skipped, durable, error}`; check
+  `durable: true` before enabling bindings. Previously a failed write was ignored and the backfill ran after
+  reattach.
+
 - **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
   (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a
   rollback. Migration order: upgrade without bindings first so principals backfill; add grants and presence keys
