@@ -170,6 +170,7 @@ func TestTwoConsumersOnOneSharedHost(t *testing.T) {
 }
 
 func TestBindingFailSafeAndCompatibility(t *testing.T) {
+	t.Setenv("SUBSTRATE_CONFIG", "") // no config file unless a case below writes one
 	dir := t.TempDir()
 	actor := actorConfig(dir)
 	fakeWarden(t, dir)
@@ -200,6 +201,42 @@ func TestBindingFailSafeAndCompatibility(t *testing.T) {
 		if _, err := startBus(t, map[string]any{"lifecycle_bindings": blk}); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+	// A null block (JSON null, or YAML "lifecycle_bindings:" with no value) is malformed, never "absent":
+	// absent selects everything, so treating null as absent would fail open (CW-20261227-0030 F2).
+	for name, cfg := range map[string]map[string]any{
+		"null, no hook":   {"lifecycle_bindings": nil},
+		"null, ops_actor": {"ops_actor": actor, "lifecycle_bindings": nil},
+	} {
+		if _, err := startBus(t, cfg); err == nil || !strings.Contains(err.Error(), "lifecycle_bindings") {
+			t.Errorf("%s: started (err %v)", name, err)
+		}
+	}
+	if sel, err := hookSelector(&module.App{Config: map[string]any{"lifecycle_bindings": nil}}, "ops-actor", true); err == nil {
+		t.Fatalf("null block selected %v", sel)
+	}
+	// Through a config file Substrate drops a null top-level key before Tether sees it, so the file is checked.
+	for name, text := range map[string]string{
+		"json null":         `{"tether": {}, "lifecycle_bindings": null}`,
+		"yaml bare key":     "tether: {}\nlifecycle_bindings:\n",
+		"yaml mis-indented": "lifecycle_bindings:\nshared_host: true\nhooks:\n  ops-actor:\n    principals: [\"" + opsWho + "\"]\n",
+	} {
+		f := filepath.Join(t.TempDir(), "tether.yaml")
+		if err := os.WriteFile(f, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SUBSTRATE_CONFIG", f)
+		if _, err := startBus(t, map[string]any{"ops_actor": actor}); err == nil || !strings.Contains(err.Error(), "lifecycle_bindings is null") {
+			t.Errorf("%s: started (err %v)", name, err)
+		}
+	}
+	f := filepath.Join(t.TempDir(), "tether.yaml")
+	if err := os.WriteFile(f, []byte(`{"tether": {}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUBSTRATE_CONFIG", f) // a file without the key: the default stands
+	if _, err := startBus(t, map[string]any{}); err != nil {
+		t.Fatalf("absent block refused: %v", err)
 	}
 	// A principal-less session is never selected by a binding.
 	sel, _ = hookSelector(&module.App{Config: map[string]any{"lifecycle_bindings": bindingBlock(false, map[string][]string{"ops-actor": {opsWho}})}}, "ops-actor", true)

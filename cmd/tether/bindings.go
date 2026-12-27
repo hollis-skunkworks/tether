@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
 	"github.com/hollis-labs/substrate/module"
+	"gopkg.in/yaml.v3"
 
 	"github.com/hollis-skunkworks/tether/internal/host"
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
@@ -76,8 +78,13 @@ func hookSelector(app *module.App, name string, enabled bool) (lifecycle.Selecto
 func loadBindings(app *module.App) (bindingSettings, bool, error) {
 	var b bindingSettings
 	raw, ok := app.Config["lifecycle_bindings"]
-	if !ok || raw == nil {
+	if !ok {
 		return b, false, nil
+	}
+	// A null block (JSON null, a bare YAML key) is malformed, not absent: absent selects every
+	// session, so reading null as absent would turn a half-written binding into "all hooks, all sessions".
+	if raw == nil {
+		return b, true, fmt.Errorf("lifecycle_bindings is null: remove the key to apply every hook to every session, or give it hooks")
 	}
 	enc, err := json.Marshal(raw)
 	if err != nil {
@@ -102,6 +109,30 @@ func loadBindings(app *module.App) (bindingSettings, bool, error) {
 		}
 	}
 	return b, true, nil
+}
+
+// nullBindingsInConfigFile reports a top-level `lifecycle_bindings` that is null in the SUBSTRATE_CONFIG
+// file (`lifecycle_bindings: null`, or a bare YAML key whose children were mis-indented). Substrate's
+// config module skips null top-level keys, so app.Config cannot tell such a block from an absent one,
+// and absent means "every hook, every session". The file has already been read and parsed by the config
+// module; it is parsed again here with the same YAML decoder, for this one key only.
+func nullBindingsInConfigFile() error {
+	path := os.Getenv("SUBSTRATE_CONFIG")
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil // the config module reports an unreadable file
+	}
+	var top map[string]any
+	if yaml.Unmarshal(raw, &top) != nil {
+		return nil // and an unparsable one
+	}
+	if v, ok := top["lifecycle_bindings"]; ok && v == nil {
+		return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+	}
+	return nil
 }
 
 // both selects what two selectors both select; nil is "everything".

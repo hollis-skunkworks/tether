@@ -35,7 +35,7 @@ empty principal and are never selected by a binding.
   (instead of silently being off, or silently applying to all).
 - `mailbox` and `ops-lease` use the session's own ops-actor token, so they are also limited to the sessions
   `ops-actor` selects.
-- Invalid blocks (unknown field or hook, empty list, `*`, `anonymous`, malformed principal) stop the start,
+- Invalid blocks (a `null` block, unknown field or hook, empty list, `*`, `anonymous`, malformed principal) stop the start,
   even when no hook is enabled. A half-valid binding never runs.
 - Personal and shared integrations are independent: bind each hook to its own consumer's principal.
 
@@ -65,7 +65,7 @@ A shared host without enforced per-consumer authentication must not be enabled.
 
 ## Rollback
 
-Within this version, remove `lifecycle_bindings` and restart: every hook returns to all sessions.
+Within this version, remove the `lifecycle_bindings` key and restart: every hook returns to all sessions. Setting it to `null` (or leaving a bare YAML key) is refused at startup, not read as removal.
 
 To return to an older build, restore the backed-up pre-upgrade config together with the older binary
 (docs/launch-api.md, Isolation). An older build refuses `tether.launch_grants` at startup. It ignores
