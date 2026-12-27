@@ -142,7 +142,7 @@ func (l *Launcher) ownerOf(session string) (string, bool) {
 		return e.Namespace, true
 	}
 	if s := l.h.session(session); s != nil {
-		if by := s.record().OpenedBy; by != "" {
+		if by := s.record().OpenedBy; validOpener(by) {
 			return by, true
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	chat "github.com/hollis-labs/libs/agent/chat"
+	libauth "github.com/hollis-labs/libs/security/auth"
 
 	"github.com/hollis-skunkworks/tether/internal/seats"
 )
@@ -73,7 +74,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
-			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: verifiedPrincipal(r)})
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: sessionOpener(r)})
 		if errors.Is(err, ErrNoOpenSession) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
 			return
@@ -110,7 +111,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		// The guard-verified caller is recorded as opened_by, so a launch grant can name it as owner.
-		lo := LaunchOpts{OpenedBy: verifiedPrincipal(r)}
+		lo := LaunchOpts{OpenedBy: sessionOpener(r)}
 		if body != (seats.Choice{}) {
 			lo.Choice = &body
 		}
@@ -312,4 +313,24 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "lease", http.StatusConflict
 	}
 	writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
+}
+
+// sessionOpener is the opened_by an owner or chat open records: the principal the guard verified
+// (Verified true) and nothing else. It is "" with no guard, for an unverified principal (permissive
+// mode), and for the synthetic principal an auth-off guard stamps (libauth.OffModePrincipalID, not
+// verified) or the "anonymous" test namespace, so such an open belongs to no one. Kept separate from the
+// launch Principal's helper so that one can change without moving opened_by.
+func sessionOpener(r *http.Request) string {
+	p, ok := libauth.FromContext(r.Context())
+	if !ok || !p.Verified || !validOpener(p.ID) {
+		return ""
+	}
+	return p.ID
+}
+
+// validOpener is false for an id that must never own a session through opened_by: empty, anonymous, or
+// the auth-off synthetic operator. It is checked when the field is written and again when it is matched,
+// so a record carrying such an id (hand-edited, or from a build without this check) reaches no one.
+func validOpener(id string) bool {
+	return id != "" && id != "anonymous" && id != libauth.OffModePrincipalID
 }

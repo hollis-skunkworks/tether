@@ -16,6 +16,7 @@ import (
 
 	chat "github.com/hollis-labs/libs/agent/chat"
 	"github.com/hollis-labs/libs/agent/chat/memstore"
+	libauth "github.com/hollis-labs/libs/security/auth"
 	streamhub "github.com/hollis-labs/libs/ui/ui-go/streamhub"
 
 	"github.com/hollis-skunkworks/tether/internal/lifecycle"
@@ -51,16 +52,32 @@ type openedByEnv struct {
 	mu      sync.Mutex
 	pre     map[string]string // session -> principal seen by the pre-start hook
 	evPrinc map[string][]string
+	// grants and the guards in front of each surface; nil guard: serveAs (a verified test principal).
+	grants      []LaunchGrant
+	ownerGuard  func(http.Handler) http.Handler
+	launchGuard func(http.Handler) http.Handler
 }
 
-func newOpenedByEnv(t *testing.T) *openedByEnv {
+func newOpenedByEnv(t *testing.T, opts ...func(*openedByEnv)) *openedByEnv {
 	t.Helper()
 	boot := t.TempDir()
 	writeSeat(t, boot, "skills", "concurrent")
 	writeSeat(t, boot, "chat", "concurrent")
-	e := &openedByEnv{t: t, boot: boot, root: t.TempDir(), log: streamhub.NewMemoryLog(), ctl: memstore.NewControl()}
+	e := &openedByEnv{t: t, boot: boot, root: t.TempDir(), log: streamhub.NewMemoryLog(), ctl: memstore.NewControl(), grants: openedByGrants}
+	for _, o := range opts {
+		o(e)
+	}
 	e.start()
 	return e
+}
+
+func (e *openedByEnv) serve(guard func(http.Handler) http.Handler, h http.Handler) *httptest.Server {
+	if guard == nil {
+		return serveAs(e.t, h)
+	}
+	srv := httptest.NewServer(guard(h))
+	e.t.Cleanup(srv.Close)
+	return srv
 }
 
 func (e *openedByEnv) start() {
@@ -81,7 +98,7 @@ func (e *openedByEnv) start() {
 		return nil
 	}))
 	h, err := New(Config{BootRoot: e.boot, Root: e.root, Lifecycle: bus, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, LaunchGrants: openedByGrants})
+		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, LaunchGrants: e.grants})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,8 +114,8 @@ func (e *openedByEnv) start() {
 		t.Fatal(err)
 	}
 	e.h, e.svc, e.bus, e.journal = h, svc, bus, journal
-	e.owner = serveAs(t, h.SessionHandler(http.NotFoundHandler()))
-	e.launch = serveAs(t, l.Handler())
+	e.owner = e.serve(e.ownerGuard, h.SessionHandler(http.NotFoundHandler()))
+	e.launch = e.serve(e.launchGuard, l.Handler())
 	t.Cleanup(e.stop)
 }
 
@@ -516,4 +533,106 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 			t.Errorf("%s: no transcript_ref with #native= (current semantics pass it through)", who)
 		}
 	}
+}
+
+// offModeGuard is the real libauth guard in auth-off mode: it stamps a synthetic, unverified operator
+// principal (libauth.OffModePrincipalID) on every request.
+func offModeGuard(t *testing.T) func(http.Handler) http.Handler {
+	t.Helper()
+	g, err := libauth.New(libauth.Config{Mode: libauth.ModeOff, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g.Middleware
+}
+
+// stampUnverified stands in for a guard that put a principal on the request without verifying it.
+func stampUnverified(id string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(libauth.WithPrincipal(r.Context(), libauth.Principal{Verified: false, ID: id})))
+		})
+	}
+}
+
+// ownerOpens opens one session through each owner route (seat open, send that opens) as whatever the
+// owner guard stamps, and checks no opener was recorded.
+func (e *openedByEnv) ownerOpens() (opened, sent string) {
+	e.t.Helper()
+	c, v := e.asOwner("", "POST", "/seats/skills/sessions", "")
+	if c != 200 {
+		e.t.Fatalf("owner open: %d %v", c, v)
+	}
+	opened = v["id"].(string)
+	c, v = e.asOwner("", "POST", "/seats/chat/send", `{"text":"hello"}`)
+	if c != 202 {
+		e.t.Fatalf("owner send that opens: %d %v", c, v)
+	}
+	sent = v["session"].(string)
+	for _, id := range []string{opened, sent} {
+		if st, err := e.h.Status(id); err != nil || st.OpenedBy != "" {
+			e.t.Fatalf("%s: opened_by %q (%v)", id, st.OpenedBy, err)
+		}
+	}
+	return opened, sent
+}
+
+// An auth-off host (the real guard, which stamps a non-empty synthetic operator principal that is not
+// verified) records no opened_by. Its chat-opened sessions are unreachable: by the off-mode caller on the
+// launch surface (same synthetic id, no equality), and by a verified launch key even with a grant that
+// names the synthetic operator or "anonymous" as owner.
+func TestOpenedByAuthOffHostRecordsNoOpener(t *testing.T) {
+	synthGrants := append([]LaunchGrant{
+		{Grantee: pLaunchT, Owner: libauth.OffModePrincipalID, Access: "control"},
+		{Grantee: pLaunchO, Owner: "anonymous", Access: "control"},
+	}, openedByGrants...)
+	t.Run("both surfaces auth-off", func(t *testing.T) {
+		e := newOpenedByEnv(t, func(e *openedByEnv) {
+			e.grants, e.ownerGuard, e.launchGuard = synthGrants, offModeGuard(t), offModeGuard(t)
+		})
+		opened, sent := e.ownerOpens()
+		e.checkUnreachable("", opened, "skills", "off-mode caller")
+		e.checkUnreachable("", sent, "chat", "off-mode caller")
+	})
+	t.Run("granted launch key", func(t *testing.T) {
+		e := newOpenedByEnv(t, func(e *openedByEnv) { e.grants, e.ownerGuard = synthGrants, offModeGuard(t) })
+		opened, sent := e.ownerOpens()
+		for _, who := range []string{pLaunchT, pLaunchO, pReader, pSession, libauth.OffModePrincipalID, ""} {
+			e.checkUnreachable(who, opened, "skills", "off-mode open")
+			e.checkUnreachable(who, sent, "chat", "off-mode open")
+		}
+	})
+}
+
+// A principal on the request that the guard did not verify (permissive mode stamps none; this stands in
+// for any unverified one) is never recorded as the opener, even when it names a real session key.
+func TestOpenedByUnverifiedPrincipalRecordsNoOpener(t *testing.T) {
+	e := newOpenedByEnv(t, func(e *openedByEnv) { e.ownerGuard = stampUnverified(pSession) })
+	opened, sent := e.ownerOpens()
+	for _, who := range []string{pLaunchT, pReader, pLaunchO, pSession, ""} {
+		e.checkUnreachable(who, opened, "skills", "unverified")
+		e.checkUnreachable(who, sent, "chat", "unverified")
+	}
+}
+
+// opened_by is checked again when matched: a record that carries an empty, "anonymous" or synthetic
+// off-mode opener (hand-edited, or written by a build without the write-side check) reaches no one, even
+// with a grant naming that id as owner.
+func TestOpenedByInvalidStoredOpenerIsNeverMatched(t *testing.T) {
+	e := newOpenedByEnv(t, func(e *openedByEnv) {
+		e.grants = append([]LaunchGrant{
+			{Grantee: pLaunchT, Owner: libauth.OffModePrincipalID, Access: "control"},
+			{Grantee: pLaunchO, Owner: "anonymous", Access: "control"},
+		}, openedByGrants...)
+	})
+	opened, _ := e.chatOpened()
+	for _, bad := range []string{libauth.OffModePrincipalID, "anonymous", ""} {
+		e.h.session(opened).update(func(r *Record) { r.OpenedBy = bad })
+		for _, who := range []string{pLaunchT, pLaunchO, pReader, libauth.OffModePrincipalID, ""} {
+			e.checkUnreachable(who, opened, "skills", "stored "+bad)
+		}
+	}
+	// Restored, the grant works again (the check is on the value, not a latch).
+	e.h.session(opened).update(func(r *Record) { r.OpenedBy = pSession })
+	e.checkGranted(opened, "skills", "restored")
 }
