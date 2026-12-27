@@ -73,7 +73,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
-			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID})
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: verifiedPrincipal(r)})
 		if errors.Is(err, ErrNoOpenSession) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
 			return
@@ -109,7 +109,8 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {runtime?, model?, effort?}"})
 			return
 		}
-		lo := LaunchOpts{}
+		// The guard-verified caller is recorded as opened_by, so a launch grant can name it as owner.
+		lo := LaunchOpts{OpenedBy: verifiedPrincipal(r)}
 		if body != (seats.Choice{}) {
 			lo.Choice = &body
 		}

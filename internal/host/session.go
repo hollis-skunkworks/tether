@@ -43,6 +43,13 @@ type Record struct {
 	// from the guard (never from the request body or LaunchContext). It is what optional lifecycle
 	// hooks are bound to. Empty for owner-opened sessions.
 	Principal string `json:"principal,omitempty"`
+	// OpenedBy is the guard-verified tether.session principal whose owner or chat call opened the
+	// session (owner POST /seats/{seat}/sessions, or a seat send that opened one). It is taken from the
+	// request's authenticated principal, never from a body, and is empty for launches, background opens
+	// (mailbox, monitor) and records written before the field existed. It only names the owner that
+	// tether.launch_grants refer to for a session with no launch record; it is not the launch
+	// Principal and no lifecycle hook or binding reads it.
+	OpenedBy string `json:"opened_by,omitempty"`
 	// LaunchFacts are identifiers pre-start hooks recorded (for example token_jti).
 	LaunchFacts map[string]string `json:"launch_facts,omitempty"`
 	// Incarnation is when the current (or last) agent run started; it survives a host restart
