@@ -22,6 +22,7 @@ from http import client
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -100,7 +101,8 @@ def main(root, old_ref):
             self.binary, self.label, self.log = binary, label, root / f"{label}.log"
 
         def __enter__(self):
-            out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
+            out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout \
+                if shutil.which("lsof") else ""
             assert not out.strip(), f"port {port} already in use:\n{out}"
             self.f = self.log.open("wb")
             self.p = subprocess.Popen([self.binary, "serve"], cwd=root, stdout=self.f, stderr=self.f, env=env)
