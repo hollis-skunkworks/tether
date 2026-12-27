@@ -163,6 +163,13 @@ class Matrix:
         code, v, _ = self.call(method, path, body, key)
         return code, v
 
+    def exists(self, sid, owner):
+        """A deny row is meaningful only against a real target: sid is set and its owner can read it (200)."""
+        if not sid:
+            return False
+        path = f"/launch/v1/sessions/{sid}" if owner.endswith(".launch") else f"/sessions/{sid}"
+        return self.st("GET", path, key=owner)[0] == 200
+
     def wait(self, cond, seconds=15, step=0.1):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -411,7 +418,7 @@ esac
         self.row("tachyon", "T chat: attach, turn, stream reply on /chat/v1", "T.session", "allow", ok, detail)
         for who in ("O.launch", "O.presence"):
             code = self.st("POST", f"/chat/v1/conversations/{conv}/attachments", {"role": "controller"}, who)[0]
-            self.row("tachyon", "O's key attaching to T's conversation is refused", who, "deny", code == 403, f"{code}")
+            self.row("tachyon", "O's key attaching to T's conversation is refused", who, "deny", bool(conv) and code == 403, f"{code} conv={'set' if conv else None}")
         code, v = self.st("GET", "/installations", key="T.install")
         self.row("tachyon", "T install key lists installations", "T.install", "allow", code == 200, f"{code}")
         code, v = self.st("POST", "/installations", {"revision": "r1", "workspace": "matrix-lab", "profile": "claude", "definition": "assistant", "name": "Lab"}, "T.install")
@@ -426,12 +433,13 @@ esac
         return tchat
 
     def cross(self, o1, t1):
-        for who, mine, theirs in (("T.launch", t1, o1), ("O.launch", o1, t1)):
+        for who, mine, theirs, owner in (("T.launch", t1, o1, "O.launch"), ("O.launch", o1, t1, "T.launch")):
+            target = self.exists(theirs, owner)
             reads = {p: self.st("GET", p.format(id=theirs), key=who)[0] for p in
                      ("/launch/v1/sessions/{id}", "/launch/v1/sessions/{id}/checkpoints", "/launch/v1/sessions/{id}/turns",
                       "/launch/v1/sessions/{id}/capabilities", "/launch/v1/sessions/{id}/readiness")}
             self.row("isolation", "cannot read the other consumer's session (404 on view, checkpoints, turns, capabilities, readiness)", who, "deny",
-                     all(c == 404 for c in reads.values()), str(sorted(set(reads.values()))))
+                     target and all(c == 404 for c in reads.values()), f"target={target} {sorted(set(reads.values()))}")
             code, lst = self.st("GET", "/launch/v1/sessions", key=who)
             ids = [s.get("id") for s in lst.get("sessions", [])]
             self.row("isolation", "GET /sessions lists own sessions only", who, "allow", code == 200 and mine in ids and theirs not in ids, f"{len(ids)} listed")
@@ -447,7 +455,7 @@ esac
             controls["seat-send"] = self.st("POST", "/launch/v1/seats/worker/send", {"text": "x", "session": theirs, "queue": True, "sender": "evil"}, who)[0]
             controls["DELETE"] = self.st("DELETE", f"/launch/v1/sessions/{theirs}", key=who)[0]
             self.row("isolation", "cannot control the other consumer's session (send, stop, interrupt, checkpoint, restart, seat send, close)", who, "deny",
-                     all(c in (403, 404) for c in controls.values()), json.dumps(controls))
+                     target and all(c in (403, 404) for c in controls.values()), f"target={target} {json.dumps(controls)}")
         # Nothing the denied calls tried reached the agents.
         for who, sid in (("O.launch", o1), ("T.launch", t1)):
             self.row("isolation", "no 'evil' turn landed on the session", who, "allow", self.turn_state(who, sid, "evil") is None, "")
@@ -461,6 +469,7 @@ esac
             leaked = [f for f in RECEIPT_FIELDS if f in view] + [b for b in BANNED_TEXT if b in json.dumps(view)]
             self.row("presence", f"presence view of {label} session is the redacted launcher view", "O.presence", "allow", code == 200 and not leaked, f"{code} leaked={leaked}")
         code, ev = self.st("GET", "/presence/v1/events?after=0&limit=500", key="O.presence")
+        ev_code = code
         evs = {e.get("session") for e in ev.get("events", [])}
         self.row("presence", "presence events cover both consumers", "O.presence", "allow", code == 200 and {o1, t1} <= evs, "")
         # Native session references: the owners' own events carry them (#native=<id>); presence never does.
@@ -470,21 +479,24 @@ esac
                 ref = e.get("transcript_ref") or ""
                 if "#native=" in ref:
                     natives.add(ref.split("#native=", 1)[1])
-        raw = json.dumps([ev, self.st("GET", "/presence/v1/sessions?include_closed=1", key="O.presence")[1]] +
-                         [self.st("GET", f"/presence/v1/sessions/{sid}", key="O.presence")[1] for sid in (o1, t1, tchat)])
+        preads = [self.st("GET", "/presence/v1/sessions?include_closed=1", key="O.presence")] + \
+                 [self.st("GET", f"/presence/v1/sessions/{sid}", key="O.presence") for sid in (o1, t1, tchat)]
+        reads_ok = ev_code == 200 and bool(ev.get("events")) and all(c == 200 for c, _ in preads)
+        raw = json.dumps([ev] + [b for _, b in preads])
         leaked = sorted(n for n in natives if n in raw) + (["#native="] if "#native=" in raw else [])
         self.row("presence", "presence events and views carry no native session reference (owners' events do)", "O.presence", "deny",
-                 bool(natives) and not leaked, f"{len(natives)} native refs seen by owners, leaked={leaked}")
+                 reads_ok and bool(natives) and not leaked, f"reads_ok={reads_ok} {len(natives)} native refs seen by owners, leaked={leaked}")
         # Principal policy: presence carries no principal and no principal id anywhere; actor is owner, system or launcher.
         ids = [k for k, p in self.principal.items() if p in raw]
         actors = sorted({e.get("actor") for e in ev.get("events", []) if e.get("actor")})
         has_principal = any("principal" in e for e in ev.get("events", []))
         self.row("presence", "presence carries no principal field or principal id; actor is owner/system/launcher", "O.presence", "deny",
-                 not ids and not has_principal and set(actors) <= {"owner", "system", "launcher"}, f"ids={ids} principal_field={has_principal} actors={actors}")
+                 reads_ok and not ids and not has_principal and set(actors) <= {"owner", "system", "launcher"}, f"reads_ok={reads_ok} ids={ids} principal_field={has_principal} actors={actors}")
         writes = {f"{m} {p}": self.st(m, p, {}, "O.presence")[0] for m, p in
                   (("POST", "/presence/v1/seats/worker/sessions"), ("POST", "/presence/v1/seats/worker/send"), ("DELETE", f"/presence/v1/sessions/{t1}"),
                    ("POST", f"/presence/v1/sessions/{t1}/send"), ("GET", f"/presence/v1/sessions/{t1}/checkpoints"), ("GET", f"/presence/v1/sessions/{t1}/turns"))}
-        self.row("presence", "presence changes nothing and reads no checkpoints/turns", "O.presence", "deny", all(c in (404, 405) for c in writes.values()), json.dumps(writes))
+        target = self.exists(t1, "T.launch")
+        self.row("presence", "presence changes nothing and reads no checkpoints/turns", "O.presence", "deny", target and all(c in (404, 405) for c in writes.values()), f"target={target} {json.dumps(writes)}")
 
     def ops_flows(self, o1, t1, tchat):
         # Router send: the router reads presence, Ops sends with its launch key and a sender label.
@@ -515,8 +527,9 @@ esac
         code, v = self.wait(lambda: (lambda r: r if r[0] == 202 else None)(
             self.st("POST", f"/launch/v1/sessions/{o1}/send", {"text": "check the tests too", "client_request_id": "s1", "mode": "steer"}, "O.launch")), 5) or (0, {})
         self.row("ops", "steer into the running turn: steered", "O.launch", "allow", steer == "supported" and code == 202 and v.get("result") == "steered", f"caps={steer} {code} {v.get('result')}")
+        target = self.exists(t1, "T.launch")
         code, v = self.st("POST", f"/launch/v1/sessions/{t1}/send", {"text": "check", "client_request_id": "s9", "mode": "steer"}, "O.launch")
-        self.row("ops", "O cannot steer T's session", "O.launch", "deny", code in (403, 404), f"{code}")
+        self.row("ops", "O cannot steer T's session", "O.launch", "deny", target and code in (403, 404), f"target={target} {code}")
         self.wait(lambda: self.turn_state("O.launch", o1, "s0") == "completed", 15)
         # Reattach after a host restart: the agent outlives the host and comes back with the same incarnation.
         before = self.st("GET", f"/launch/v1/sessions/{o1}", key="O.launch")[1]
@@ -529,8 +542,9 @@ esac
                  after.get("started_at") == before.get("started_at") and after.get("process_alive") is True, f"state={after.get('state')}")
         tafter = self.wait(lambda: (lambda v: v if v.get("process_alive") else None)(self.st("GET", f"/launch/v1/sessions/{t1}", key="T.launch")[1]), 20) or {}
         self.row("ops", "after host restart T's session reattaches too", "T.launch", "allow", tafter.get("started_at") == tbefore.get("started_at"), "")
+        target = self.exists(o1, "O.launch")
         code = self.st("GET", f"/launch/v1/sessions/{o1}", key="T.launch")[0]
-        self.row("ops", "isolation holds after restart: T still cannot read O's session", "T.launch", "deny", code == 404, f"{code}")
+        self.row("ops", "isolation holds after restart: T still cannot read O's session", "T.launch", "deny", target and code == 404, f"target={target} {code}")
         code, v = self.launch("O.launch", "job-1", {"workstream_id": "ws-ops", "correlation_id": "c-ops"})
         self.row("ops", "replay after restart returns the same session", "O.launch", "allow", v.get("id") == o1 and v.get("replayed") is True, f"{code}")
         code, v = self.st("POST", "/launch/v1/seats/worker/send", {"text": "hello", "session": o1, "client_request_id": "r1", "sender": "ops-router"}, "O.launch")
@@ -552,11 +566,13 @@ esac
                     "seat-send": self.st("POST", "/launch/v1/seats/worker/send", {"text": "report", "session": sid, "queue": True, "client_request_id": tag}, who)[0],
                     "control": self.st("POST", f"/launch/v1/sessions/{sid}/checkpoint", {}, who)[0]}
         denied = lambda r: all(c in (403, 404) for c in r.values())
-        r = reach("T.launch", schat, "a1") if code == 200 and schat else {"open": code}
-        self.row("chat-opened", "(a) no grant: T.launch cannot read, send to or control S2.session's chat-opened session", "T.launch", "deny", denied(r), json.dumps(r))
+        s2_ok = code == 200 and bool(schat) and self.exists(schat, "S2.session")
+        r = reach("T.launch", schat, "a1") if s2_ok else {"open": code}
+        self.row("chat-opened", "(a) no grant: T.launch cannot read, send to or control S2.session's chat-opened session", "T.launch", "deny", s2_ok and denied(r), json.dumps(r))
         for sid, owner in ((tchat, "T.session"), (schat, "S2.session")):
-            r = reach("O.launch", sid, "a2")
-            self.row("chat-opened", f"(a) no grant: O.launch cannot read, send to or control {owner}'s chat-opened session", "O.launch", "deny", denied(r), json.dumps(r))
+            target = self.exists(sid, owner)
+            r = reach("O.launch", sid, "a2") if target else {"target": None}
+            self.row("chat-opened", f"(a) no grant: O.launch cannot read, send to or control {owner}'s chat-opened session", "O.launch", "deny", target and denied(r), json.dumps(r))
         # (b) the grant T.launch -> T.session (control).
         code_r, view = self.st("GET", f"/launch/v1/sessions/{tchat}", key="T.launch")
         code_s, sent = self.st("POST", "/launch/v1/seats/worker/send", {"text": "report", "session": tchat, "client_request_id": "b1", "sender": "tachyon-child"}, "T.launch")
@@ -569,9 +585,9 @@ esac
         gev = [e for e in self.st("GET", "/launch/v1/events?after=0&limit=1000", key="T.launch")[1].get("events", []) if e.get("session") == tchat]
         self.row("chat-opened", "(b2) T.launch (a grantee, not the owner) reads the chat-opened session's events without the native reference",
                  "T.launch", "allow", bool(gev) and "#native=" not in json.dumps(gev), f"{len(gev)} events", xfail=not self.chat_grants)
-        ev = self.st("GET", "/launch/v1/events?after=0&limit=500", key="O.launch")[1]
+        ev_code, ev = self.st("GET", "/launch/v1/events?after=0&limit=1000", key="O.launch")
         self.row("chat-opened", "(b) O sees no events of T's chat-opened session", "O.launch", "deny",
-                 tchat not in {e.get("session") for e in ev.get("events", [])}, "")
+                 ev_code == 200 and bool(gev) and tchat not in {e.get("session") for e in ev.get("events", [])}, f"{ev_code} grantee-sees={len(gev)}")
 
     def bindings(self, o1, t1, tchat):
         o_env, t_env, c_env = self.env_names(o1), self.env_names(t1), self.env_names(tchat)
@@ -589,11 +605,11 @@ esac
         self.row("bindings", "warden holds O's session actor, again at reattach after restart", "O.launch", "allow",
                  len(holds) >= 2 and all(f"session:tether/worker/{o1} " in l for l in holds), f"{len(holds)} holds")
         calls = self.calls.read_text() if self.calls.exists() else ""
-        self.row("bindings", "no warden call names T's sessions", "T.*", "deny", t1 not in calls and tchat not in calls, "")
+        self.row("bindings", "no warden call names T's sessions", "T.*", "deny", bool(holds) and t1 not in calls and tchat not in calls, f"{len(holds)} warden holds recorded")
         leases = self.wait(lambda: [c for c in self.ops.tool_calls("session_heartbeat") if o1 in c["token"]], 6)
         others = [c for c in self.ops.tool_calls("session_heartbeat") if o1 not in c["token"]]
         self.row("bindings", "Ops lease heartbeats for O's session (its own token)", "O.launch", "allow", bool(leases), f"{len(leases or [])} beats")
-        self.row("bindings", "no lease heartbeat for any other session", "T.*", "deny", not others, f"{len(others)}")
+        self.row("bindings", "no lease heartbeat for any other session", "T.*", "deny", bool(leases) and not others, f"{len(others)} others, {len(leases or [])} O beats")
 
     def close(self, o1, t1):
         code = self.st("DELETE", f"/launch/v1/sessions/{o1}", key="O.launch")[0]
@@ -602,7 +618,8 @@ esac
         self.row("ops", "replay of the closed launch returns it closed (no new session)", "O.launch", "allow",
                  v.get("id") == o1 and (v.get("closed") is True or v.get("launch_state") == "closed"), f"{code} {v.get('launch_state')}")
         code = self.st("DELETE", f"/launch/v1/sessions/{t1}", key="T.launch")[0]
-        self.row("tachyon", "T closes its session", "T.launch", "allow", code in (200, 204), f"{code}")
+        t_closed = code in (200, 204)
+        self.row("tachyon", "T closes its session", "T.launch", "allow", t_closed, f"{code}")
         closes = self.wait(lambda: [c for c in self.ops.tool_calls("session_close_system") if c["params"].get("arguments", {}).get("session") == o1], 15)
         self.row("bindings", "ops_close sends session_close_system for O's session", "O.launch", "allow", bool(closes), f"{len(closes or [])}")
         time.sleep(2)
@@ -616,7 +633,7 @@ esac
                  bool(own) and own[0].get("actor") == self.principal["O.launch"] and own[0].get("principal") == self.principal["O.launch"]
                  and bool(pclosed) and pclosed[0].get("actor") == "launcher" and "principal" not in pclosed[0] and not ids,
                  f"owner actor={'principal' if own and own[0].get('actor') == self.principal['O.launch'] else own[:1]}, presence actor={pclosed[0].get('actor') if pclosed else None}, ids={ids}")
-        self.row("bindings", "no session_close_system for T's sessions", "T.*", "deny", not tcloses, f"{len(tcloses)}")
+        self.row("bindings", "no session_close_system for T's sessions", "T.*", "deny", t_closed and bool(closes) and not tcloses, f"{len(tcloses)} for T, {len(closes or [])} for O")
         calls = self.calls.read_text() if self.calls.exists() else ""
         revokes = [l for l in calls.splitlines() if l.startswith("actor revoke")]
         self.row("bindings", "warden revoke for O's actor on close; none for T", "O/T", "allow",
