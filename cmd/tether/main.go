@@ -115,6 +115,9 @@ type settings struct {
 	// (record what enforce would refuse), filter (refuse unstamped opens, filter lists by header) or
 	// enforce. Policy, not security (docs/launch-api.md).
 	ConsumerGuard string `json:"consumer_guard"`
+	// ConsumerByPrincipal maps an authenticated principal id to the consumer its calls count as when they
+	// send no X-Tether-Consumer header (server-side stamping). The header wins when present.
+	ConsumerByPrincipal map[string]string `json:"consumer_by_principal"`
 	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
 	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
 	// Empty (default): no restriction.
@@ -196,6 +199,11 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: workspace_fact_roots entries must be absolute paths, got %q", r)
 		}
 	}
+	for p, c := range cfg.ConsumerByPrincipal {
+		if p == "" || !host.ValidConsumer(c) {
+			return cfg, fmt.Errorf("tether: consumer_by_principal: %q -> %q: a principal id and a consumer of [A-Za-z0-9][A-Za-z0-9._:-]{0,63}", p, c)
+		}
+	}
 	if !host.ValidConsumerGuard(cfg.ConsumerGuard) {
 		return cfg, fmt.Errorf("tether: consumer_guard is off, log, filter or enforce, not %q", cfg.ConsumerGuard)
 	}
@@ -233,7 +241,7 @@ func serve(ctx context.Context, app *module.App) error {
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
-		ConsumerGuard: cfg.ConsumerGuard,
+		ConsumerGuard: cfg.ConsumerGuard, ConsumerByPrincipal: cfg.ConsumerByPrincipal,
 		// Auth off or permissive: launcher ownership is not enforced (policy, not auth); with enforce it is.
 		OpenOwnership: auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce",
 	}
