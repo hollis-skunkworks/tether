@@ -143,12 +143,15 @@ type Host struct {
 	shapesMu sync.Mutex
 	shapes   map[string]string // seat -> shape, as of the last scan (routing.go reads it without disk access)
 
-	mu         sync.Mutex
-	sessions   map[string]*session
-	telMu      sync.Mutex
-	telClosed  bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
-	persistMu  sync.Mutex
-	backfill   backfillState // principal backfill outcome, for GET /health
+	mu        sync.Mutex
+	sessions  map[string]*session
+	telMu     sync.Mutex
+	telClosed bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
+	persistMu sync.Mutex
+	backfill  backfillState // principal backfill outcome, for GET /health
+	// syncFile is fsync for the durable snapshot path (the file and its directory); nil is (*os.File).Sync.
+	// A test seam for injecting sync failures.
+	syncFile   func(*os.File) error
 	background sync.WaitGroup
 
 	answersStop chan struct{}
@@ -333,12 +336,22 @@ func (h *Host) persistMode(durable bool) error {
 	if err != nil {
 		return err
 	}
+	// While a principal backfill is not yet durable, every write takes the durable path: only a snapshot
+	// that is fsynced (file and directory) may clear the error GET /health reports.
+	pending := h.backfill.pending()
+	if pending {
+		durable = true
+	}
+	sync := h.syncFile
+	if sync == nil {
+		sync = (*os.File).Sync
+	}
 	tmp := h.storePath() + ".tmp"
 	if durable {
 		var f *os.File
 		if f, err = os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
 			if _, err = f.Write(b); err == nil {
-				err = f.Sync()
+				err = sync(f)
 			}
 			err = errors.Join(err, f.Close())
 		}
@@ -351,14 +364,17 @@ func (h *Host) persistMode(durable bool) error {
 	if err == nil && durable {
 		var d *os.File
 		if d, err = os.Open(filepath.Dir(h.storePath())); err == nil {
-			err = errors.Join(d.Sync(), d.Close())
+			err = errors.Join(sync(d), d.Close())
 		}
 	}
 	if err != nil {
 		h.log.Error("persist sessions", "err", err)
+		if pending {
+			h.backfill.fail(err)
+		}
 		return err
 	}
-	if h.backfill.durableNow() {
+	if pending && h.backfill.durableNow() {
 		h.log.Info("backfilled session principals are now durable")
 	}
 	return nil

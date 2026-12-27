@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -262,5 +263,53 @@ func TestReattachSeesBackfilledPrincipal(t *testing.T) {
 	}
 	if p := onDiskPrincipal(t, root, st.ID); p != backfillWho {
 		t.Fatalf("principal on disk = %q", p)
+	}
+}
+
+// While a backfill is not durable, the retry that clears the error must fsync the snapshot and its
+// directory: an ordinary persist goes through the durable path, a retry whose sync fails keeps
+// durable=false with that error, and only a synced retry clears it. Once durable, ordinary persists
+// are back to the plain write (no sync).
+func TestBackfillRetryClearsOnlyAfterSync(t *testing.T) {
+	boot, root := backfillFixture(t)
+	tmp := blockSnapshot(t, root)
+	h, err := backfillHost(t, boot, root, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown()
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	syncs := 0
+	h.syncFile = func(f *os.File) error {
+		syncs++
+		return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO}
+	}
+	if err := h.persist(); err == nil {
+		t.Fatal("a retry whose sync failed reported success")
+	}
+	hb := health(t, h)
+	if msg, _ := hb["error"].(string); hb["durable"] != false || !strings.Contains(msg, "sync") || syncs == 0 {
+		t.Fatalf("after a failed sync: syncs %d, health %v", syncs, hb)
+	}
+	if got := onDiskPrincipal(t, root, "skills.old1"); got != "" {
+		t.Fatalf("a snapshot whose sync failed replaced sessions.json: %q", got)
+	}
+
+	syncs = 0
+	h.syncFile = func(f *os.File) error { syncs++; return f.Sync() }
+	if err := h.persist(); err != nil {
+		t.Fatal(err)
+	}
+	if hb := health(t, h); hb["durable"] != true || hb["error"] != "" || syncs < 2 {
+		t.Fatalf("after a synced retry: syncs %d (file and directory expected), health %v", syncs, hb)
+	}
+	if got := onDiskPrincipal(t, root, "skills.old1"); got != backfillWho {
+		t.Fatalf("principal on disk = %q", got)
+	}
+	syncs = 0
+	if err := h.persist(); err != nil || syncs != 0 {
+		t.Fatalf("an ordinary persist once durable: err %v, syncs %d (want the plain write)", err, syncs)
 	}
 }

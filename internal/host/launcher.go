@@ -946,7 +946,21 @@ func (b *backfillState) set(backfilled, skipped int, err error) {
 	}
 }
 
-// durableNow clears a pending backfill error after a successful persist; true if one was cleared.
+// pending reports a backfill whose principals are not yet durable.
+func (b *backfillState) pending() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err != ""
+}
+
+// fail records the error of a durable retry that did not succeed.
+func (b *backfillState) fail(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.err = healthError(err)
+}
+
+// durableNow clears a pending backfill error after a durable (fsynced) persist; true if one was cleared.
 func (b *backfillState) durableNow() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
