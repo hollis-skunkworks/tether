@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Consumer guard (`tether.consumer_guard: off|log|enforce`, default off).** Callers name themselves in `X-Tether-Consumer`. Opens stamp `context.consumer` (and are refused without one), lists and events are filtered to the caller's consumer, and reads, sends and controls of another consumer's (or an unstamped) session are refused. Break glass: `?any_consumer=1` or `X-Tether-Any-Consumer: 1`, every use logged. `log` mode records what would be refused without refusing; `/health` reports counters. Policy, not security. See docs/launch-api.md.
+- **Runtime choice on the launch route.** `POST /launch/v1/seats/{seat}/sessions` (and `POST /launch/v1/sessions` with `seat`) take `choice: {runtime, model?, effort?}` from the seat's `runtime_choices`, fingerprinted with the `launch_id` and reported in the receipt; `GET /launch/v1/seats` lists each seat's `runtimes`. Errors name what is offered. With an agy runtime in a seat's `runtime_choices`, launchers can open Agy.
+- **Steer fallback.** `mode: steer` takes `fallback: queue|interrupt` on `POST /launch/v1/sessions/{id}/send` and `POST /launch/v1/seats/{seat}/send` (which also gains `mode`), for agents without ACP steering (agy).
+
 - **List one consumer's sessions: `?consumer=` / `?context.<key>=`.** `GET /launch/v1/sessions`, `/launch/v1/events`, `/presence/v1/sessions` and `/presence/v1/events` filter by the session context stamped at open. Not an access check: it's how each system scopes to its own agents when auth is off.
 - **Docs:** `install_catalog` requires auth enforce mode; with auth off, remove it from the config.
 

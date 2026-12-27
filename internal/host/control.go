@@ -114,6 +114,69 @@ func (h *Host) SendMode(ctx context.Context, id, text, requestID, mode string) (
 	return SendResult{}, fmt.Errorf("%w: mode is now, queue or steer", ErrInvalid)
 }
 
+// Steer fallbacks: what a steer does when the agent cannot take it (no ACP steering, e.g. agy, or no
+// active run). "" refuses (unsupported / no_active_run), so the caller decides.
+const (
+	SteerFallbackQueue     = "queue"     // deliver as the next turn, after the active one
+	SteerFallbackInterrupt = "interrupt" // cancel the active turn and deliver this as the next one
+)
+
+// SteerOr steers, or applies the fallback when the agent cannot take a steer. applied names what
+// happened instead ("" : it was steered or refused): "queue", "interrupt" or "send" (idle agent).
+func (h *Host) SteerOr(ctx context.Context, id, text, requestID, fallback string) (res SendResult, applied string, err error) {
+	switch fallback {
+	case "":
+		res, err = h.Steer(ctx, id, text, requestID)
+		return res, "", err
+	case SteerFallbackQueue, SteerFallbackInterrupt:
+	default:
+		return SendResult{}, "", fmt.Errorf("%w: fallback is queue or interrupt", ErrInvalid)
+	}
+	s := h.session(id)
+	if s == nil {
+		return SendResult{}, "", chat.ErrNotFound
+	}
+	s.mu.Lock()
+	t := s.cur
+	s.mu.Unlock()
+	if t != nil && s.canSteer() {
+		res, err = h.Steer(ctx, id, text, requestID)
+		return res, "", err
+	}
+	rec := s.record()
+	res, err = h.SendToSeatOpts(ctx, rec.Seat, SendOpts{Text: text, Session: id, Queue: true, RequestID: requestID})
+	if err != nil || res.Duplicate || !res.Queued {
+		if err == nil && !res.Queued && !res.Duplicate {
+			applied = "send" // idle: it is the next turn already
+		}
+		return res, applied, err
+	}
+	if fallback == SteerFallbackQueue || t == nil {
+		return res, SteerFallbackQueue, nil
+	}
+	// Interrupt: this input goes first, then the active turn is cancelled; the queue stays running so
+	// it is delivered as soon as the run slot is free (input queued before it follows).
+	s.queueFirst(res.QueueID)
+	t.Cancel()
+	return res, SteerFallbackInterrupt, nil
+}
+
+// queueFirst moves a queued item to the front of the session's input queue.
+func (s *session) queueFirst(queueID string) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.update(func(r *Record) {
+		for i, q := range r.Queue {
+			if q.ID == queueID && i > 0 {
+				item := r.Queue[i]
+				copy(r.Queue[1:i+1], r.Queue[:i])
+				r.Queue[0] = item
+				return
+			}
+		}
+	})
+}
+
 // Steer puts text into the active run (ACP steering). It never opens a turn: with no active run
 // or no steering support it reports so, and the caller can send or queue instead.
 func (h *Host) Steer(ctx context.Context, id, text, turnID string) (SendResult, error) {

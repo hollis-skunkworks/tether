@@ -9,7 +9,7 @@ package host
 //	POST   /sessions/{id}/start|wake|stop|restart|reboot|shutdown|terminate|interrupt|checkpoint|recover
 //	POST   /sessions/{id}/close               {when: "idle", expected_incarnation?} -> closed | closing (deferred)
 //	PUT    /sessions/{id}/hold                {hold}
-//	POST   /sessions/{id}/send                {text, client_request_id?, mode?: now|queue|steer}
+//	POST   /sessions/{id}/send                {text, client_request_id?, mode?: now|queue|steer, fallback?: queue|interrupt}
 //	POST   /sessions/{id}/nudge               {text, client_request_id?}  (queued input with a receipt)
 //	GET    /sessions/{id}/checkpoints
 //	GET    /sessions/{id}/turns[/{turn}]
@@ -33,6 +33,7 @@ import (
 	chat "github.com/hollis-labs/libs/agent/chat"
 
 	"github.com/hollis-skunkworks/tether/internal/ledger"
+	"github.com/hollis-skunkworks/tether/internal/seats"
 	"github.com/hollis-skunkworks/tether/internal/workspace"
 )
 
@@ -44,6 +45,7 @@ type Receipt struct {
 	Transport      string            `json:"transport"`
 	Adapter        string            `json:"adapter,omitempty"`
 	Model          string            `json:"model,omitempty"`
+	Choice         *seats.Choice     `json:"choice,omitempty"` // the seat runtime chosen at launch (runtime_choices)
 	Cwd            string            `json:"cwd,omitempty"`
 	ConfigRevision string            `json:"config_revision,omitempty"`
 	SnapshotDigest string            `json:"snapshot_digest,omitempty"`
@@ -92,7 +94,7 @@ func (l *Launcher) receipt(st Status, en ledger.Launch, replayed bool) Receipt {
 	v := viewOf(st)
 	v.Replayed = replayed
 	rc := Receipt{LauncherView: v, Host: hostName(), Transport: "acp", LaunchState: string(en.State), LaunchError: en.Error,
-		ConfigRevision: st.ConfigRevision, Predecessor: st.Predecessor, Prepared: st.HoldStart}
+		ConfigRevision: st.ConfigRevision, Predecessor: st.Predecessor, Prepared: st.HoldStart, Choice: st.Choice}
 	if seat, ok := l.h.seatFor(st.Record); ok {
 		rc.Adapter, rc.Model, rc.Cwd = seat.ACP.Adapter, seat.Model, workDir(st.Record, seat)
 	}
@@ -141,6 +143,11 @@ func (l *Launcher) launchTerminal(w http.ResponseWriter, r *http.Request, b open
 	}
 	if b.Start != nil && !*b.Start {
 		fail(errors.New("unsupported: terminal sessions cannot be prepared without starting"))
+		return
+	}
+	var err error
+	if b.Context, err = l.h.guardOpen(r.Context(), b.Context); err != nil {
+		fail(err)
 		return
 	}
 	sp := *b.Runtime
@@ -458,8 +465,15 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 			}
 			var res SendResult
 			var err error
+			applied := ""
+			if b.Fallback != "" && mode != "steer" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "fallback (queue|interrupt) goes with mode steer"})
+				return
+			}
 			switch mode {
-			case "", "now", "queue", "steer":
+			case "steer":
+				res, applied, err = l.h.SteerOr(r.Context(), id, text, b.ClientRequestID, b.Fallback)
+			case "", "now", "queue":
 				res, err = l.h.SendMode(r.Context(), id, text, b.ClientRequestID, mode)
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "mode is now, queue or steer"})
@@ -474,8 +488,11 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 			if res.Queued {
 				out["result"], out["message_id"] = "queued", res.QueueID
 			}
-			if mode == "steer" {
+			if mode == "steer" && applied == "" {
 				out["result"] = "steered"
+			}
+			if applied != "" {
+				out["fallback"] = applied // the agent could not take a steer: queue, interrupt or send (idle)
 			}
 			if res.Duplicate {
 				out["duplicate"], out["turn_state"] = true, res.TurnState
@@ -509,9 +526,11 @@ type controlBody struct {
 	Text            string     `json:"text"`
 	ClientRequestID string     `json:"client_request_id"`
 	Mode            string     `json:"mode"`
-	Sender          string     `json:"sender"`
-	Outcome         string     `json:"outcome"`
-	GraceSeconds    int        `json:"grace_seconds"`
+	// Fallback (send with mode steer): queue or interrupt when the agent cannot take a steer.
+	Fallback     string `json:"fallback"`
+	Sender       string `json:"sender"`
+	Outcome      string `json:"outcome"`
+	GraceSeconds int    `json:"grace_seconds"`
 	// Context (start only) adds launch context before the session's first start, for example the
 	// launch's own correlation_id once the launcher has registered it.
 	Context map[string]string `json:"context"`
@@ -540,6 +559,11 @@ func sendErr(err error) (code string, status int, result string) {
 		return "run_active", http.StatusConflict, "refused"
 	case errors.Is(err, ErrConflict):
 		return "session_closed", http.StatusConflict, "refused"
+	case errors.Is(err, ErrConsumerRequired), errors.Is(err, ErrConsumerMismatch):
+		code, status := guardErrCode(err)
+		return code, status, "refused"
+	case errors.Is(err, ErrInvalid):
+		return "invalid_request", http.StatusBadRequest, "refused"
 	case errors.Is(err, ErrNoActiveRun):
 		return "no_active_run", http.StatusConflict, "refused"
 	case errors.Is(err, ErrUnsupported):

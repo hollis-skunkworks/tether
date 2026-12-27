@@ -132,7 +132,7 @@ must equal the receipt's `incarnation`, else `409 incarnation_mismatch`.
 | `GET` (the session), `GET /capabilities`, `GET /checkpoints`, `GET /turns`, `GET /turns/{turn}` | Observation never wakes or launches. |
 | `POST /start {context?}` | Starts a prepared or stopped session. `context` adds launch context before the session's first start: a retried start may repeat a value; a different value, or any new key after the session has started, is `409 context_conflict`. Entries reach the agent as `TETHER_<KEY>`. |
 | `POST /wake` | Makes an existing resumable session ready: `already_running` or `started`. It never creates a session, and refuses while prepared or while recovery is open. Like `start`, it resumes the queue: input queued while the session was stopped (a stop pauses the queue, so a queued send never restarts a stopped session on its own) is delivered once it runs. |
-| `POST /send {text, client_request_id?, mode?: now\|queue\|steer, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP `_session/steering`, promptRequired) and never opens a turn: `409 no_active_run` with nothing running, `409 unsupported` if the agent did not advertise steering (claude-agent-acp and codex-acp do). `/chat/v1` send now (`delivery: "now"`) is the same steer, and `409 steer_unsupported` for an agent that cannot take it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
+| `POST /send {text, client_request_id?, mode?: now\|queue\|steer, fallback?: queue\|interrupt, sender?}` | `now` refuses a busy agent with `409 run_active`. `queue` holds the text for the next turn. `steer` goes into the active run (ACP `_session/steering`, promptRequired) and never opens a turn: `409 no_active_run` with nothing running, `409 unsupported` if the agent did not advertise steering (claude-agent-acp and codex-acp do). `fallback: queue` delivers the text as the next turn instead, and `fallback: interrupt` cancels the active turn and delivers it next (ahead of input already queued); the result then carries `fallback: queue\|interrupt\|send` (`send`: the agent was idle). Steering-capable agents are steered as usual. `/chat/v1` send now (`delivery: "now"`) is the same steer, and `409 steer_unsupported` for an agent that cannot take it. Results are `delivered`, `queued`, `steered`, `held` or `refused`, each with a `turn_id`. |
 | `POST /nudge {text, client_request_id?}` | Explicit queued input with a receipt. |
 | `POST /interrupt {run_id?, expected_incarnation?}` | Cancels only the targeted run. Pending input stays queued and the queue is paused (reported). `POST /start` resumes draining. |
 | `PUT /hold {hold}` | Pauses or resumes admission at an idle point. |
@@ -158,6 +158,13 @@ the first turn runs after the registration. A failure between 1 and 3 closes the
 transport. ACP sessions have no `resize` or raw input. Terminal sessions have no turns, queue,
 steer, checkpoint, native resume, restart or reboot. An unsupported operation answers
 `409 {code: "unsupported"}` and is never approximated.
+
+**Steering fallback (agy and other agents without ACP steering).** agy 1.6.4 answers
+`_session/steering` with `-32601 Method not found`, so `steer` is `unsupported` for it before and after
+its first start. A launcher that must redirect it sends `mode: steer` with `fallback: queue` (next turn)
+or `fallback: interrupt` (cancel the active turn, deliver this next). The last resort, when an agent
+ignores cancellation, is `POST /sessions/{id}/terminate` then `wake` (native resume via `session/load`)
+and a send carrying the new direction; it costs a restart and some tokens and is not automated.
 
 **Turn delivery states** (`<root>/data/turns.jsonl`). Every turn is persisted before dispatch. It
 moves through `accepted`, `queued`, `dispatched`, `acknowledged` (the first agent update), then

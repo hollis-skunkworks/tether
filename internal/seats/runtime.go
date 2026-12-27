@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // Runtime is one way a seat can run. launch.json's `runtime_choices` lists them, the default first. The
@@ -49,7 +50,11 @@ func (s Seat) Resolve(c Choice) (Choice, error) {
 	i := 0
 	if c.Runtime != "" {
 		if i = slices.IndexFunc(s.Runtimes, func(r Runtime) bool { return r.ID == c.Runtime }); i < 0 {
-			return c, fmt.Errorf("seat %s has no runtime %q", s.Seat, c.Runtime)
+			ids := make([]string, len(s.Runtimes))
+			for j, r := range s.Runtimes {
+				ids[j] = r.ID
+			}
+			return c, fmt.Errorf("seat %s has no runtime %q (offered: %s)", s.Seat, c.Runtime, strings.Join(ids, ", "))
 		}
 	}
 	r := s.Runtimes[i]
@@ -61,10 +66,10 @@ func (s Seat) Resolve(c Choice) (Choice, error) {
 		c.Effort = r.Effort
 	}
 	if c.Model != r.Model && !slices.Contains(r.Models, c.Model) {
-		return c, fmt.Errorf("runtime %s has no model %q", r.ID, c.Model)
+		return c, fmt.Errorf("runtime %s has no model %q (offered: %s)", r.ID, c.Model, strings.Join(append([]string{r.Model}, r.Models...), ", "))
 	}
 	if c.Effort != r.Effort && !slices.Contains(r.Efforts, c.Effort) {
-		return c, fmt.Errorf("runtime %s has no effort %q", r.ID, c.Effort)
+		return c, fmt.Errorf("runtime %s has no effort %q (offered: %s)", r.ID, c.Effort, strings.Join(append([]string{r.Effort}, r.Efforts...), ", "))
 	}
 	return c, nil
 }

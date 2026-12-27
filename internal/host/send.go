@@ -54,6 +54,9 @@ func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (S
 		if target = h.session(sessionID); target == nil || target.record().Seat != seatID {
 			return SendResult{}, fmt.Errorf("%w: session %s of seat %s", chat.ErrNotFound, sessionID, seatID)
 		}
+		if err := h.guardSession(ctx, sessionID); err != nil {
+			return SendResult{}, err
+		}
 	} else {
 		// The most recently active live session. This is the owner's (host-token) send; peer
 		// messages never come this way: they go to one named session (routing.go, deliverPeer).
@@ -61,7 +64,7 @@ func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (S
 		h.mu.Lock()
 		for _, s := range h.sessions {
 			r := s.record()
-			if r.Seat != seatID || r.Archived {
+			if r.Seat != seatID || r.Archived || !guardPicks(ctx, r.LaunchContext) {
 				continue
 			}
 			at := r.CreatedAt

@@ -56,6 +56,8 @@ type openedByEnv struct {
 	grants      []LaunchGrant
 	ownerGuard  func(http.Handler) http.Handler
 	launchGuard func(http.Handler) http.Handler
+	// consumerGuard is Config.ConsumerGuard.
+	consumerGuard string
 }
 
 func newOpenedByEnv(t *testing.T, opts ...func(*openedByEnv)) *openedByEnv {
@@ -98,7 +100,7 @@ func (e *openedByEnv) start() {
 		return nil
 	}))
 	h, err := New(Config{BootRoot: e.boot, Root: e.root, Lifecycle: bus, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, LaunchGrants: e.grants})
+		Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}, LaunchGrants: e.grants, ConsumerGuard: e.consumerGuard})
 	if err != nil {
 		t.Fatal(err)
 	}
