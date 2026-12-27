@@ -14,9 +14,13 @@ bound with `lifecycle_bindings` (shared_host) to O.launch's principal only. The 
 docs/lifecycle-bindings.md, Adoption, says: first without bindings (keys are issued), then with them.
 
 Every case is checked from both sides: what each consumer may do (allow) and what it may not (deny). The
-case of a launch key reaching a session opened through the owner/chat routes (no launch record) is the
-known follow-up: under CW-20261227-0001 it is unreachable by any key or grant, and it is reported as
-KNOWN, not as a failure. The mailbox hook is not configured here: it needs a Messaging fake, and it is limited
+sessions opened through the owner/chat routes (no launch record) have two rows: (a) a launch key with no grant
+on the session key is denied (both O.launch and T.launch against a second session key S2); (b) T.launch,
+granted control on T.session, reads, sends to and controls T.session's chat-opened session, and O cannot.
+Row (b) needs the grants for owner/chat-opened sessions (CW-20261227-0030 item 4, branch
+fleet-ready/grants-20261227). Until that is merged, CHAT_GRANTS is False and (b) reports XFAIL (expected,
+not counted as a failure); an unexpected pass is a FAIL, so the switch is flipped when the branch lands.
+--chat-grants / --no-chat-grants override it. The mailbox hook is not configured here: it needs a Messaging fake, and it is limited
 to the sessions ops-actor selects (covered by cmd/tether/bindings_test.go and scripts/mailbox_proof.py). Prints a table and exits 1 when any check fails. Nothing outside a temp
 directory, a short shim directory under /tmp and two loopback ports is touched.
 """
@@ -39,6 +43,8 @@ REPO = Path(__file__).resolve().parents[1]
 RESERVED_PORTS = {18793}  # the home-laptop pilot; never used as a fixture port
 STRIP = ("SUBSTRATE_CONFIG", "XDG_RUNTIME_DIR")
 STRIP_PREFIX = ("TETHER_", "OPS_", "MESSAGING_", "MCP_GATEWAY_", "FLEET_")
+# Grants reach owner/chat-opened sessions (opened_by). Flip to True when fleet-ready/grants-20261227 is merged.
+CHAT_GRANTS = False
 RECEIPT_FIELDS = ("workspace", "recovery", "predecessor", "handoff", "first_turn", "controls", "cwd", "snapshot_digest")
 BANNED_TEXT = ("PRIVATE-GUIDE", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "parent-secret", "launcher-parent", "tok|")
 
@@ -107,8 +113,9 @@ class Ops:
 # ------------------------------------------------------------------ the matrix
 
 class Matrix:
-    def __init__(self, root):
+    def __init__(self, root, chat_grants=CHAT_GRANTS):
         self.root = root
+        self.chat_grants = chat_grants
         self.rows = []
         self.host = None
         self.ops = Ops()
@@ -116,21 +123,21 @@ class Matrix:
         self.origin = f"http://127.0.0.1:{self.port}"
 
     # -- reporting
-    def row(self, area, case, who, expect, ok, detail=""):
+    def row(self, area, case, who, expect, ok, detail="", xfail=False):
         status = "PASS" if ok else "FAIL"
-        if expect == "known":
-            status = "KNOWN" if ok else "FAIL"
+        if xfail:  # expected to fail until a pending change lands; an unexpected pass is a failure
+            status, detail = ("XFAIL", detail) if not ok else ("FAIL", f"unexpected pass; set CHAT_GRANTS: {detail}")
         self.rows.append({"area": area, "case": case, "who": who, "expect": expect, "result": status, "detail": detail})
-        print(f"{status:5} {area:10} {who:10} {expect:5} {case}" + (f"  [{detail}]" if detail else ""), flush=True)
+        print(f"{status:5} {area:11} {who:10} {expect:5} {case}" + (f"  [{detail}]" if detail else ""), flush=True)
 
     def table(self):
         lines = ["| result | area | who | expect | case |", "|---|---|---|---|---|"]
         for r in self.rows:
             lines.append(f"| {r['result']} | {r['area']} | {r['who']} | {r['expect']} | {r['case']} |")
         fails = sum(r["result"] == "FAIL" for r in self.rows)
-        known = sum(r["result"] == "KNOWN" for r in self.rows)
+        xfail = sum(r["result"] == "XFAIL" for r in self.rows)
         lines.append("")
-        lines.append(f"{len(self.rows) - fails - known} passed, {fails} failed, {known} known follow-up (of {len(self.rows)})")
+        lines.append(f"{len(self.rows) - fails - xfail} passed, {fails} failed, {xfail} expected-fail (of {len(self.rows)}; chat grants {'on' if self.chat_grants else 'off'})")
         return "\n".join(lines), fails
 
     # -- HTTP
@@ -323,15 +330,16 @@ esac
         cookie = cookie.split(";")[0]
         self.principal = {}
         for name, scope in (("O.launch", "tether.launch"), ("O.presence", "tether.presence"), ("T.session", "tether.session"),
-                            ("T.install", "tether.install"), ("T.launch", "tether.launch")):
+                            ("T.install", "tether.install"), ("T.launch", "tether.launch"),
+                            ("S2.session", "tether.session")):
             code, row, _ = self.call("POST", "/api/identity/keys", {"name": name.replace(".", "-"), "scopes": [scope]}, cookie=cookie)
             assert code == 201, (code, row)
             self.keys[name] = row["key"]
             self.principal[name] = "key:" + (row.get("credential") or row)["id"]
         self.stop_host()
 
-        # Phase 1 (adoption step 2): Ops hooks bound to O.launch only; shared_host refuses an unbound hook. One grant
-        # that names T.session as owner shows the known gap: no grant reaches a session without a launch record.
+        # Phase 1 (adoption step 2): Ops hooks bound to O.launch only; shared_host refuses an unbound hook. One grant:
+        # T.launch controls what T.session opens (row b). S2.session, a second owner key, has no grant (row a).
         cfg = json.loads(json.dumps(self.base))
         cfg.update(self.hooks)
         cfg["lifecycle_bindings"] = {"shared_host": True, "hooks": {h: {"principals": [self.principal["O.launch"]]} for h in ("ops-actor", "ops-close", "ops-lease")}}
@@ -347,7 +355,7 @@ esac
         self.cross(o1, t1)
         self.presence(o1, t1, tchat)
         self.ops_flows(o1, t1, tchat)
-        self.known_gap(tchat)
+        self.chat_opened(tchat)
         self.bindings(o1, t1, tchat)
         self.close(o1, t1)
         self.stop_host()
@@ -516,14 +524,34 @@ esac
         code, st = self.st("GET", f"/sessions/{tchat}", key="T.session")
         self.row("tachyon", "T's chat session is still served on the owner route after restart", "T.session", "allow", code == 200, f"{code}")
 
-    def known_gap(self, tchat):
-        # T.launch holds a control grant naming T.session as owner. The chat-opened session has no launch record, so
-        # Launcher.can answers no for every key and grant. Expected under 0001; the grant form is the follow-up.
-        code_t = self.st("GET", f"/launch/v1/sessions/{tchat}", key="T.launch")[0]
-        code_s = self.st("POST", "/launch/v1/seats/worker/send", {"text": "report", "session": tchat, "queue": True, "client_request_id": "g1"}, "T.launch")[0]
-        code_o = self.st("GET", f"/launch/v1/sessions/{tchat}", key="O.launch")[0]
-        self.row("follow-up", "launch key + control grant on T.session cannot read or send to a chat-opened session (no launch record)", "T.launch", "known",
-                 code_t == 404 and code_s == 404 and code_o == 404, f"read {code_t}, seat send {code_s}, O read {code_o}")
+    def chat_opened(self, tchat):
+        """Sessions opened through the owner/chat routes have no launch record. (a) No grant: denied. (b) T.launch with
+        a control grant on T.session: read, send, control; O still denied. tchat was opened before the host restart."""
+        code, s2 = self.st("POST", "/seats/worker/sessions", {}, "S2.session")
+        schat = s2.get("id")
+
+        def reach(who, sid, tag):
+            return {"read": self.st("GET", f"/launch/v1/sessions/{sid}", key=who)[0],
+                    "seat-send": self.st("POST", "/launch/v1/seats/worker/send", {"text": "report", "session": sid, "queue": True, "client_request_id": tag}, who)[0],
+                    "control": self.st("POST", f"/launch/v1/sessions/{sid}/checkpoint", {}, who)[0]}
+        denied = lambda r: all(c in (403, 404) for c in r.values())
+        r = reach("T.launch", schat, "a1") if code == 200 and schat else {"open": code}
+        self.row("chat-opened", "(a) no grant: T.launch cannot read, send to or control S2.session's chat-opened session", "T.launch", "deny", denied(r), json.dumps(r))
+        for sid, owner in ((tchat, "T.session"), (schat, "S2.session")):
+            r = reach("O.launch", sid, "a2")
+            self.row("chat-opened", f"(a) no grant: O.launch cannot read, send to or control {owner}'s chat-opened session", "O.launch", "deny", denied(r), json.dumps(r))
+        # (b) the grant T.launch -> T.session (control).
+        code_r, view = self.st("GET", f"/launch/v1/sessions/{tchat}", key="T.launch")
+        code_s, sent = self.st("POST", "/launch/v1/seats/worker/send", {"text": "report", "session": tchat, "client_request_id": "b1", "sender": "tachyon-child"}, "T.launch")
+        done = code_s == 202 and self.wait(lambda: self.turn_state("T.launch", tchat, "b1") == "completed", 15)
+        code_c = self.st("POST", f"/launch/v1/sessions/{tchat}/checkpoint", {}, "T.launch")[0]
+        ok = code_r == 200 and view.get("id") == tchat and code_s == 202 and bool(done) and code_c in (200, 201, 202)
+        self.row("chat-opened", "(b) grant T.launch->T.session control: reads, sends to (turn completes) and controls T's chat-opened session, after a host restart",
+                 "T.launch", "allow", ok, f"read {code_r}, send {code_s} {sent.get('result')}, turn {'completed' if done else self.turn_state('T.launch', tchat, 'b1')}, checkpoint {code_c}",
+                 xfail=not self.chat_grants)
+        ev = self.st("GET", "/launch/v1/events?after=0&limit=500", key="O.launch")[1]
+        self.row("chat-opened", "(b) O sees no events of T's chat-opened session", "O.launch", "deny",
+                 tchat not in {e.get("session") for e in ev.get("events", [])}, "")
 
     def bindings(self, o1, t1, tchat):
         o_env, t_env, c_env = self.env_names(o1), self.env_names(t1), self.env_names(tchat)
@@ -570,9 +598,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--evidence", help="write the table and the rows (JSON) to this file")
     ap.add_argument("--keep", action="store_true", help="keep the temp root (host log, config) for inspection")
+    ap.add_argument("--chat-grants", dest="chat_grants", action="store_true", default=CHAT_GRANTS,
+                    help="row (b) must pass: grants reach owner/chat-opened sessions")
+    ap.add_argument("--no-chat-grants", dest="chat_grants", action="store_false", help="row (b) is expected to fail")
     args = ap.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tether-2c-", dir="/tmp"))
-    m = Matrix(root)
+    m = Matrix(root, args.chat_grants)
     fails = 1
     try:
         m.run()

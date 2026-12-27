@@ -3,10 +3,12 @@
 ## Unreleased
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
-  **Rollback means restoring the backed-up config together with the previous binary**: an older build refuses to
-  start with `tether.launch_grants` (strict config) and silently ignores `lifecycle_bindings`. Migration order:
-  upgrade without bindings first so principals backfill; add grants and presence keys before relying on isolation;
-  write `launch_grants` only with the new binary. Proof: `scripts/rollback_config_proof.py`.
+
+- **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
+  (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a
+  rollback. Migration order: upgrade without bindings first so principals backfill; add grants and presence keys
+  before relying on isolation; write `launch_grants` only together with the new binary. Proofs:
+  `scripts/rollback_config_proof.py`, `scripts/two_consumer_matrix.py`.
 
 - **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
   `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,
