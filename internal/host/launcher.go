@@ -155,7 +155,13 @@ func (l *Launcher) ownerOf(session string) (string, bool) {
 
 // can reports whether principal me may read (control false) or control (control true) a session:
 // its owner (ownerOf), or a grantee of that owner.
+//
+// With OpenOwnership (auth not enforcing) every caller may read and control every session: the host's
+// agents all act for its one owner, and consumers scope themselves with the consumer guard.
 func (l *Launcher) can(me, session string, control bool) bool {
+	if l.h.cfg.OpenOwnership {
+		return true
+	}
 	owner, ok := l.ownerOf(session)
 	if !ok {
 		return false
@@ -164,7 +170,7 @@ func (l *Launcher) can(me, session string, control bool) bool {
 }
 
 func (l *Launcher) canOwner(me, owner string, control bool) bool {
-	if me == owner {
+	if me == owner || l.h.cfg.OpenOwnership {
 		return true
 	}
 	for _, g := range l.h.cfg.LaunchGrants {
@@ -548,6 +554,9 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 		// Access: ownerOf (ledger owner, else a verified opened_by), so grants reach chat- and MCP-opened
 		// sessions. Output shaping below (launcherEntries) deliberately keeps the ledger-only owner: only the
 		// ledgered launch owner gets the native ref. Do not unify the two.
+		if l.h.cfg.OpenOwnership {
+			return true
+		}
 		o, ok := l.ownerOf(e.Session)
 		return ok && l.canOwner(me, o, false)
 	})

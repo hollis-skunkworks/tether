@@ -233,6 +233,8 @@ func serve(ctx context.Context, app *module.App) error {
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
 		ConsumerGuard: cfg.ConsumerGuard,
+		// Auth off or permissive: launcher ownership is not enforced (policy, not auth); with enforce it is.
+		OpenOwnership: auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce",
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()

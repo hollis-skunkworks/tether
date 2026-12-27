@@ -62,6 +62,8 @@ scopes keep the two surfaces apart and runs the contract. CI runs it.
 
 ## Isolation (CW-20261227-0001)
 
+Isolation applies only when auth is in enforce mode. With auth off (or permissive) launcher ownership is open: every caller, with any key or none, reads and controls every session, and consumers scope themselves with the consumer guard below.
+
 Access follows the authenticated principal (the ledger's owner of a session) and explicit grants, never a consumer's name.
 On the launch API (`tether.launch`), for sessions of every transport, seat or runtime:
 
