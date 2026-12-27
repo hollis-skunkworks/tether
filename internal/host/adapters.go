@@ -23,7 +23,11 @@ type adapterProfile struct {
 }
 
 var adapterProfiles = map[string]adapterProfile{
-	"agy":    {Provider: "agy-acp", ModelOption: "model", EffortOption: "thought_level", AskMode: "default"},
+	"agy": {Provider: "agy-acp", ModelOption: "model", EffortOption: "thought_level", AskMode: "default"},
+	// nanite acp (hollis-labs/nanite >= v0.22.0): options model and effort (low|medium|high), modes
+	// default, accept-edits, plan and yolo. Steering is advertised at initialize from v0.23.0
+	// (_meta.steering.supported), which takes precedence over this profile once it has started.
+	"nanite": {Provider: "nanite-acp", ModelOption: "model", EffortOption: "effort", AskMode: "default"},
 	"claude": {Provider: "claude-agent-acp", EffortOption: "effort", AskMode: "default", ClaudeMeta: true, Steering: true},
 	// codex-acp (agentclientprotocol/codex-acp): modes read-only, workspace-write, agent,
 	// agent-full-access; options model, reasoning_effort. NO_BROWSER keeps it from offering a

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Nanite adapter profile.** `adapters.nanite: [<nanite>, "acp"]` (nanite >= v0.22.0) now sets the seat's model and effort through the ACP options `model` and `effort`, with ask mode `default`. Steering follows what nanite advertises at initialize (v0.23.0 and later). Note: in a private workspace session nanite needs its provider key reachable without the host's HOME and XDG config (see CW-20261227-0015).
+
 - **A turn in flight keeps its run id across a host restart.** Reattach rebuilt the in-flight turn with an empty run id, so the launch view showed `active_run: null` while the agent worked and a steer answered `steered` with an empty `message_id` (the steer itself was delivered). It now keeps the recorded `active_run`.
 
 - **Auth off: launcher ownership is open (fixes a regression on auth-off hosts).** When auth is not enforcing, every launch-API caller (any key, or none) reads, lists, steers, sends to, controls and closes every session; launcher ownership and grants apply only under auth enforce. Scoping between consumers is the consumer guard. Before, a presented key still authenticated with auth off, so one personal agent's key got 404 on sessions another key launched.
