@@ -685,18 +685,42 @@ func TestOpenedByInvalidStoredOpenerIsNeverMatched(t *testing.T) {
 	e.checkGranted(opened, "skills", "restored")
 }
 
-// Known follow-up, pinned so a change is deliberate: the MCP tool tether_session_launch (cmd/tether/tools.go)
-// calls h.OpenSession with a context that carries a guard-verified tether.session principal, but no opened_by
-// is recorded for it yet, so its sessions are unreachable even by a control grant on that opener.
-func TestOpenedByMCPOpenIsUnreachableToday(t *testing.T) {
+// The MCP tool tether_session_launch (cmd/tether/tools.go) opens through OpenSessionByCaller with the MCP
+// request's context. A guard-verified opener on that context is recorded as opened_by, the same rule as the
+// owner routes, so a control grant on that opener reads and closes the session. An unrelated key, and
+// opens whose context carries no principal, an unverified one or the auth-off synthetic one, get nothing.
+func TestOpenedByMCPOpenRecordsVerifiedOpener(t *testing.T) {
 	e := newOpenedByEnv(t)
-	ctx := libauth.WithPrincipal(context.Background(), libauth.Principal{Verified: true, ID: pSession, Scopes: []string{"tether.session"}})
-	st, err := e.h.OpenSession(ctx, "skills")
+	mcpCtx := func(p libauth.Principal) context.Context { return libauth.WithPrincipal(context.Background(), p) }
+	st, err := e.h.OpenSessionByCaller(mcpCtx(libauth.Principal{Verified: true, ID: pSession, Scopes: []string{"tether.mcp", "tether.session"}}), "skills")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := e.h.Status(st.ID); got.OpenedBy != "" || got.Principal != "" {
-		t.Fatalf("MCP open recorded opened_by %q principal %q", got.OpenedBy, got.Principal)
+	if got, _ := e.h.Status(st.ID); got.OpenedBy != pSession || got.Principal != "" {
+		t.Fatalf("MCP open: opened_by %q principal %q", got.OpenedBy, got.Principal)
 	}
-	e.checkUnreachable(pLaunchT, st.ID, "skills", "mcp open")
+	e.checkGranted(st.ID, "skills", "mcp")
+	e.checkUnreachable(pLaunchO, st.ID, "skills", "mcp-unrelated")
+	if c, _ := e.asLauncher(pLaunchT, "DELETE", "/sessions/"+st.ID, ""); c != 204 {
+		t.Fatalf("control grantee close of MCP-opened session: %d", c)
+	}
+	// No opener: a background context, an unverified principal, and the auth-off synthetic operator
+	// (unverified as the guard stamps it, and even if something marked it verified).
+	for name, ctx := range map[string]context.Context{
+		"background":        context.Background(),
+		"unverified":        mcpCtx(libauth.Principal{Verified: false, ID: pSession}),
+		"off-mode":          mcpCtx(libauth.Principal{Verified: false, ID: libauth.OffModePrincipalID, Kind: libauth.KindOperator}),
+		"off-mode verified": mcpCtx(libauth.Principal{Verified: true, ID: libauth.OffModePrincipalID, Kind: libauth.KindOperator}),
+	} {
+		st, err := e.h.OpenSessionByCaller(ctx, "skills")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := e.h.Status(st.ID); got.OpenedBy != "" {
+			t.Fatalf("%s: opened_by %q", name, got.OpenedBy)
+		}
+		for _, who := range []string{pLaunchT, pReader, pLaunchO, pSession, libauth.OffModePrincipalID} {
+			e.checkUnreachable(who, st.ID, "skills", "mcp "+name)
+		}
+	}
 }

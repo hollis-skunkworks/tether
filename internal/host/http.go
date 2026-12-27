@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -74,7 +75,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
-			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: sessionOpener(r)})
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: sessionOpener(r.Context())})
 		if errors.Is(err, ErrNoOpenSession) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
 			return
@@ -111,7 +112,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		// The guard-verified caller is recorded as opened_by, so a launch grant can name it as owner.
-		lo := LaunchOpts{OpenedBy: sessionOpener(r)}
+		lo := LaunchOpts{OpenedBy: sessionOpener(r.Context())}
 		if body != (seats.Choice{}) {
 			lo.Choice = &body
 		}
@@ -315,13 +316,13 @@ func writeErr(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
 }
 
-// sessionOpener is the opened_by an owner or chat open records: the principal the guard verified
-// (Verified true) and nothing else. It is "" with no guard, for an unverified principal (permissive
-// mode), and for the synthetic principal an auth-off guard stamps (libauth.OffModePrincipalID, not
-// verified) or the "anonymous" test namespace, so such an open belongs to no one. Kept separate from the
-// launch Principal's helper so that one can change without moving opened_by.
-func sessionOpener(r *http.Request) string {
-	p, ok := libauth.FromContext(r.Context())
+// sessionOpener is the opened_by an owner, chat or MCP open records: the principal the guard verified
+// (Verified true) on the caller's context and nothing else. It is "" with no guard, for an unverified
+// principal (permissive mode), and for the synthetic principal an auth-off guard stamps
+// (libauth.OffModePrincipalID, not verified) or the "anonymous" test namespace, so such an open belongs to
+// no one. Kept separate from the launch Principal's helper so that one can change without moving opened_by.
+func sessionOpener(ctx context.Context) string {
+	p, ok := libauth.FromContext(ctx)
 	if !ok || !p.Verified || !validOpener(p.ID) {
 		return ""
 	}
@@ -333,4 +334,10 @@ func sessionOpener(r *http.Request) string {
 // so a record carrying such an id (hand-edited, or from a build without this check) reaches no one.
 func validOpener(id string) bool {
 	return id != "" && id != "anonymous" && id != libauth.OffModePrincipalID
+}
+
+// OpenSessionByCaller is OpenSession for an authenticated tool call (the MCP tether_session_launch): the
+// guard-verified principal on ctx, if any, is recorded as opened_by, the same rule as the owner routes.
+func (h *Host) OpenSessionByCaller(ctx context.Context, seatID string) (Status, error) {
+	return h.OpenSessionWith(ctx, seatID, LaunchOpts{OpenedBy: sessionOpener(ctx)})
 }

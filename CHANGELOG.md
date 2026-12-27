@@ -4,8 +4,8 @@
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
-- **Launch grants reach owner- and chat-opened sessions (`opened_by`).** A session opened through `POST /seats/{seat}/sessions`
-  or a seat send that opens one now records the guard-verified `tether.session` principal as `opened_by`. With no launch
+- **Launch grants reach owner- and chat-opened sessions (`opened_by`).** A session opened through `POST /seats/{seat}/sessions`,
+  a seat send that opens one, or the MCP tool `tether_session_launch` now records the guard-verified `tether.session` principal as `opened_by`. With no launch
   record, the launch API treats that principal as the owner, so a `tether.launch_grants` entry naming it (for example
   Tachyon's launch key granted `control` on its own session key) can read, send to and control the session. Nothing is
   implicit. Background opens (mailbox, monitor), unauthenticated opens and records from before the upgrade stay
