@@ -82,3 +82,5 @@ Run `go test -race ./...`, `go vet ./...` and `python3 scripts/smoke_substrate.p
 ## Tools for created agents
 
 `default_mcp` in the host settings names a `.mcp.json`-shaped file: this machine's tool set. Every agent created from a template gets it, and agents created earlier without one are given it at host start. A template may narrow it with `"mcp": ["name", ...]`; names the host does not have are left out. Without `default_mcp`, created agents have no tools.
+
+**Auth mode.** The installation catalog (`install_catalog`) requires enforced authentication; an engine with auth off refuses to start with it ("installation catalog requires enforced authentication"). On an auth-off host, remove `install_catalog` from the config.
