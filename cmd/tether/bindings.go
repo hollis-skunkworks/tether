@@ -130,8 +130,9 @@ func loadBindings(app *module.App) (bindingSettings, bool, error) {
 // This re-parse may only ADD that one refusal. It reads the same source as the config module
 // (SUBSTRATE_CONFIG; no variable, no file: nothing to check). When the file decodes into map[string]any,
 // as the config module decodes it (merge keys included), that decode is authoritative: a present nil or
-// blank string refuses, anything else is accepted. Only when that decode fails (odd keys elsewhere, which
-// would otherwise hide a null) does it fall back to finding the one key's YAML node (effectiveKey).
+// blank string refuses, anything else is accepted. Only when that decode fails (odd keys elsewhere) does it
+// fall back to finding the one key's YAML node (effectiveKey). Substrate's own decode already refuses such a
+// file at start, so the fallback is hardening: this helper's verdict never depends on that.
 // Anything else it cannot read (an unreadable or unparsable file, a document that is not a mapping) is the
 // config module's business: it is logged at debug and the start continues.
 //

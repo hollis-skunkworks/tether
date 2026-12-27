@@ -58,7 +58,9 @@
     it); otherwise the owner-handoff or loss-acceptance fallback applies (docs/engine.md, Rollback).
   - The start-up backfill trusts the ledger namespace of legacy records, which assumes the stock libauth guard.
     Follow-up: mark modern launches in the ledger.
-  - The `lifecycle_bindings` null check re-reads `SUBSTRATE_CONFIG`, so it assumes a stable regular file.
+  - The `lifecycle_bindings` null check re-reads `SUBSTRATE_CONFIG`, so it assumes a stable regular file. It
+    follows Substrate's own map decode (merge keys included); for a file with keys that decode rejects, which
+    Substrate already refuses at start, it falls back to the key's YAML node as hardening of the helper.
     Follow-up: Substrate's config module should keep explicit nulls, so the re-parse can be removed.
   - Older builds ignore `lifecycle_bindings`: rolling back a shared host with bindings must first close (archive)
     the second consumer's sessions (docs/engine.md, Rollback).

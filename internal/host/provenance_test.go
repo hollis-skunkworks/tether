@@ -49,8 +49,8 @@ func TestLaunchPrincipalNeverSyntheticOrUnverified(t *testing.T) {
 				t.Fatalf("launch: %d %v", c, v)
 			}
 			id := v["id"].(string)
-			if st, _ := e.h.Status(id); st.Principal != "" {
-				t.Fatalf("launch Principal %q recorded", st.Principal)
+			if st, err := e.h.Status(id); err != nil || st.ID != id || st.Principal != "" {
+				t.Fatalf("launch record %q (err %v): Principal %q recorded", st.ID, err, st.Principal)
 			}
 			// Replay is unchanged: the same caller and launch_id return the same session.
 			if c, v := e.asLauncher("", "POST", "/seats/skills/sessions", body); c != 200 || v["id"] != id || v["replayed"] != true {
@@ -78,8 +78,8 @@ func TestLaunchPrincipalNeverSyntheticOrUnverified(t *testing.T) {
 			if name == "unverified" {
 				want = pLaunchO // the scoped behaviour, asserted so a change to it is deliberate
 			}
-			if st, _ := e.h.Status(id); st.Principal != want {
-				t.Fatalf("after restart: Principal %q, want %q", st.Principal, want)
+			if st, err := e.h.Status(id); err != nil || st.ID != id || st.Principal != want {
+				t.Fatalf("after restart: record %q (err %v): Principal %q, want %q", st.ID, err, st.Principal, want)
 			}
 		})
 	}
@@ -102,7 +102,10 @@ func TestBackfillSkipsUnverifiableNamespaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, id := range ids {
-		st, _ := e.h.Status(id)
+		st, err := e.h.Status(id)
+		if err != nil || st.ID != id {
+			t.Fatalf("record %s missing: %v", id, err)
+		}
 		want := ""
 		if i == 3 {
 			want = pLaunchO
