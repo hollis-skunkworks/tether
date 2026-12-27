@@ -128,10 +128,12 @@ func loadBindings(app *module.App) (bindingSettings, bool, error) {
 // tell such a block from an absent one, and absent means "every hook, every session".
 //
 // This re-parse may only ADD that one refusal. It reads the same source as the config module
-// (SUBSTRATE_CONFIG; no variable, no file: nothing to check) and looks at the one key's YAML node without
-// decoding any other key. Anything else it cannot read (an unreadable or unparsable file, a document that
-// is not a mapping, odd types under other keys) is the config module's business: it is logged at debug
-// and the start continues.
+// (SUBSTRATE_CONFIG; no variable, no file: nothing to check). When the file decodes into map[string]any,
+// as the config module decodes it (merge keys included), that decode is authoritative: a present nil or
+// blank string refuses, anything else is accepted. Only when that decode fails (odd keys elsewhere, which
+// would otherwise hide a null) does it fall back to finding the one key's YAML node (effectiveKey).
+// Anything else it cannot read (an unreadable or unparsable file, a document that is not a mapping) is the
+// config module's business: it is logged at debug and the start continues.
 //
 // TODO(follow-up): substrate modules/config should preserve explicit nulls; remove this re-parse when it
 // does. The file is read twice, so this assumes a stable regular file.
@@ -145,6 +147,23 @@ func nullBindingsInConfigFile() error {
 		slog.Debug("lifecycle_bindings null check skipped: config file not readable", "err", err)
 		return nil
 	}
+	nullErr := fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+	emptyErr := fmt.Errorf("lifecycle_bindings is empty in %s: remove the key to apply every hook to every session, or give it hooks", path)
+	var top map[string]any
+	if err := yaml.Unmarshal(raw, &top); err == nil {
+		v, present := top["lifecycle_bindings"]
+		switch s, isString := v.(string); {
+		case !present:
+			return nil
+		case v == nil:
+			return nullErr
+		case isString && strings.TrimSpace(s) == "":
+			return emptyErr
+		}
+		return nil
+	} else {
+		slog.Debug("lifecycle_bindings null check: map decode failed, reading the key's node instead", "path", path, "err", err)
+	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		slog.Debug("lifecycle_bindings null check skipped: config file not parsable", "path", path, "err", err)
@@ -153,20 +172,20 @@ func nullBindingsInConfigFile() error {
 	if len(doc.Content) == 0 {
 		return nil // an empty document has no key
 	}
-	top := doc.Content[0]
-	if top.Kind != yaml.MappingNode {
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
 		slog.Debug("lifecycle_bindings null check skipped: config file is not a mapping", "path", path)
 		return nil
 	}
-	v, ok := effectiveKey(top, "lifecycle_bindings", 0)
+	v, ok := effectiveKey(root, "lifecycle_bindings", 0)
 	if !ok || v.Kind != yaml.ScalarNode {
 		return nil // absent, or a mapping (the block) or anything else: loadBindings judges what the config module kept
 	}
 	switch {
 	case v.ShortTag() == "!!null":
-		return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+		return nullErr
 	case strings.TrimSpace(v.Value) == "":
-		return fmt.Errorf("lifecycle_bindings is empty in %s: remove the key to apply every hook to every session, or give it hooks", path)
+		return emptyErr
 	}
 	return nil
 }
@@ -175,6 +194,7 @@ func nullBindingsInConfigFile() error {
 // explicit key wins over merged ones wherever it appears; a `<<` value is a mapping, an alias to one or a
 // sequence of them, and among those the earlier wins (the precedence yaml.v3 uses when Substrate's config
 // module decodes the file). Aliases are resolved; anything that is not a mapping contributes nothing.
+// It is only the fallback for files the map decode refuses; its depth cap (32) applies only there.
 func effectiveKey(m *yaml.Node, key string, depth int) (*yaml.Node, bool) {
 	m = resolveAlias(m)
 	if m == nil || m.Kind != yaml.MappingNode || depth > 32 {

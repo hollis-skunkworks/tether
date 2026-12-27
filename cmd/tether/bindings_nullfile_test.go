@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -166,6 +167,42 @@ func TestNullBindingsReparseResolvesMergeKeys(t *testing.T) {
 		}
 		if _, err := startBus(t, cfg); c.refused == (err == nil) {
 			t.Errorf("%s: start err %v, want refused=%v", c.name, err, c.refused)
+		}
+	}
+}
+
+// When the file decodes as map[string]any (what Substrate's config module does) that decode is
+// authoritative, so the re-parse never disagrees with Substrate on a decodable file, however deep its
+// merge chain: the node walk's depth cap only applies in the fallback for files the map decode refuses.
+func TestNullBindingsReparseFollowsTheMapDecode(t *testing.T) {
+	chain := func(leaf string, depth int) string {
+		var b strings.Builder
+		b.WriteString("a0: &a0 {lifecycle_bindings: " + leaf + "}\n")
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&b, "a%d: &a%d {<<: *a%d}\n", i, i, i-1)
+		}
+		fmt.Fprintf(&b, "<<: *a%d\n", depth)
+		return b.String()
+	}
+	for _, c := range []struct {
+		name, text string
+		refused    bool
+	}{
+		{"null at the end of a 40-deep merge chain", chain("null", 40), true},
+		{"valid block at the end of a 40-deep merge chain", chain(`{hooks: {ops-actor: {principals: ["`+opsWho+`"]}}}`, 40), false},
+		{"odd keys elsewhere: map decode fails, node walk finds the null", "other: {1: a, [x]: b}\nlifecycle_bindings: null\n", true},
+	} {
+		var top map[string]any
+		mapErr := yaml.Unmarshal([]byte(c.text), &top)
+		if mapErr == nil {
+			v, present := top["lifecycle_bindings"]
+			if (present && v == nil) != c.refused {
+				t.Fatalf("%s: map decode null=%v, test expects %v", c.name, present && v == nil, c.refused)
+			}
+		}
+		t.Setenv("SUBSTRATE_CONFIG", writeConfig(t, c.text))
+		if err := nullBindingsInConfigFile(); (err != nil) != c.refused {
+			t.Errorf("%s (map decode err %v): err %v, want refused=%v", c.name, mapErr, err, c.refused)
 		}
 	}
 }
