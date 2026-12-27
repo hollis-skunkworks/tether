@@ -440,49 +440,61 @@ func TestOpenedByLeavesLifecyclePrincipalEmpty(t *testing.T) {
 	}
 }
 
-// What a grantee reads from GET /launch/v1/events for a chat-opened session: the owner's events, exactly as
-// the journal holds them (the existing grantee semantics), with no launch principal or launch id, since
-// the session has none, and no opened_by (events do not carry it).
+// What a grantee reads from GET /launch/v1/events for a chat-opened session, against what the same grantee
+// reads for a ledgered session of the same owner (the existing grantee semantics): both are the journal's
+// entries verbatim, and the chat-opened session's carry no more keys than the ledgered one's. They have no
+// launch principal or launch id, since the session has none, and no opened_by (events do not carry it).
+// Both pass the native transcript reference through, as current grantee semantics do.
 //
 // TODO(TFR Worker worker.my5gkwrm0ce97d, presence redaction): the worker's rule is that an owner launch key
 // reading its own events keeps the transcript ref's #native= part, and a grantee gets no more than the
 // existing semantics give it. If that change redacts the native ref (or principal) for non-owner readers on
-// this route, update the transcript_ref assertion below to match: a grantee reaching a session through
-// opened_by is a grantee, not the owner.
+// this route, update the #native= assertions below for both sessions alike: a grantee reaching a session
+// through opened_by is a grantee, not the owner.
 func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 	e := newOpenedByEnv(t)
 	opened, _ := e.chatOpened()
-	// Let the agent start so the session has a native reference, then close it (a control grant may),
-	// so its Closed event carries the transcript ref.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if st, _ := e.h.Status(opened); st.NativeRef != "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("session never got a native reference")
-		}
-		time.Sleep(20 * time.Millisecond)
+	// A ledgered session of the same owner: pSession launching on /launch/v1 (a key holding both scopes).
+	c, v := e.asLauncher(pSession, "POST", "/seats/skills/sessions", `{"launch_id":"launch-ledg-1"}`)
+	if c != 200 {
+		t.Fatalf("ledgered launch: %d %v", c, v)
 	}
-	if c, _ := e.asLauncher(pLaunchT, "DELETE", "/sessions/"+opened, ""); c != 204 {
-		t.Fatalf("close: %d", c)
+	ledgered := v["id"].(string)
+	deadline := time.Now().Add(10 * time.Second)
+	// Let each agent start so it has a native reference, then close it (a control grant may), so its
+	// Closed event carries the transcript ref.
+	for _, id := range []string{opened, ledgered} {
+		for {
+			if st, _ := e.h.Status(id); st.NativeRef != "" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never got a native reference", id)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if c, _ := e.asLauncher(pLaunchT, "DELETE", "/sessions/"+id, ""); c != 204 {
+			t.Fatalf("close %s: %d", id, c)
+		}
 	}
-	var want []lifecycle.Entry
+	want := map[string][]lifecycle.Entry{}
 	for {
 		all, _, _ := e.journal.Since(0, 500, nil)
-		want = want[:0]
-		closed := false
+		want = map[string][]lifecycle.Entry{}
+		closed := 0
 		for _, en := range all {
-			if en.Session == opened {
-				want = append(want, en)
-				closed = closed || en.Kind == lifecycle.Closed
+			if en.Session == opened || en.Session == ledgered {
+				want[en.Session] = append(want[en.Session], en)
+				if en.Kind == lifecycle.Closed {
+					closed++
+				}
 			}
 		}
-		if closed {
+		if closed == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("closed event not journaled")
+			t.Fatal("closed events not journaled")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -501,36 +513,53 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got []json.RawMessage
-		sawNative := false
+		got := map[string][]json.RawMessage{}
+		keys := map[string]map[string]bool{opened: {}, ledgered: {}}
+		native := map[string]bool{}
 		for _, raw := range body.Events {
 			var m map[string]any
 			_ = json.Unmarshal(raw, &m)
-			if m["session"] != opened {
+			id, _ := m["session"].(string)
+			if id != opened && id != ledgered {
 				continue
 			}
-			got = append(got, raw)
-			for _, k := range []string{"principal", "launch_id", "opened_by"} {
-				if _, ok := m[k]; ok {
-					t.Errorf("%s: event %v carries %s", who, m["kind"], k)
-				}
+			got[id] = append(got[id], raw)
+			for k := range m {
+				keys[id][k] = true
 			}
 			if ref, _ := m["transcript_ref"].(string); strings.Contains(ref, "#native=") {
-				sawNative = true
+				native[id] = true
+			}
+			if id == ledgered && (m["principal"] != pSession || m["launch_id"] != "launch-ledg-1") {
+				t.Errorf("%s: ledgered event %v: principal %v launch_id %v", who, m["kind"], m["principal"], m["launch_id"])
 			}
 		}
-		if len(got) != len(want) {
-			t.Fatalf("%s: %d events of the chat-opened session, journal has %d", who, len(got), len(want))
-		}
-		for i := range want {
-			w, _ := json.Marshal(want[i])
-			if string(w) != string(got[i]) {
-				t.Errorf("%s: event %d differs from the journal:\n got %s\nwant %s", who, i, got[i], w)
+		for _, id := range []string{opened, ledgered} {
+			if len(got[id]) != len(want[id]) || len(got[id]) == 0 {
+				t.Fatalf("%s: %d events of %s, journal has %d", who, len(got[id]), id, len(want[id]))
+			}
+			for i := range want[id] {
+				w, _ := json.Marshal(want[id][i])
+				if string(w) != string(got[id][i]) {
+					t.Errorf("%s: event %d of %s differs from the journal:\n got %s\nwant %s", who, i, id, got[id][i], w)
+				}
+			}
+			// Current grantee semantics pass the native transcript reference through (see the TODO).
+			if !native[id] {
+				t.Errorf("%s: no transcript_ref with #native= on %s", who, id)
 			}
 		}
-		// Current semantics: a grantee's entry is the journal's, native transcript reference included.
-		if !sawNative {
-			t.Errorf("%s: no transcript_ref with #native= (current semantics pass it through)", who)
+		// No more than a grantee gets on a ledgered session: every key of the chat-opened events also
+		// appears on the ledgered ones, and the launch principal, launch id and opener are absent.
+		for k := range keys[opened] {
+			if !keys[ledgered][k] {
+				t.Errorf("%s: chat-opened events carry %q, which a grantee's ledgered events do not", who, k)
+			}
+		}
+		for _, k := range []string{"principal", "launch_id", "opened_by"} {
+			if keys[opened][k] {
+				t.Errorf("%s: chat-opened events carry %s", who, k)
+			}
 		}
 	}
 }
