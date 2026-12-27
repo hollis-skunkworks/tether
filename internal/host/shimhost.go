@@ -143,7 +143,13 @@ func (s *session) reattach() {
 		s.rec.Incarnation = now
 	}
 	if rec.ActivePrompt != 0 && rec.ConversationID != "" && s.h.svc != nil {
-		t = newTurn(s, c, rec.NativeRef, "", profileFor(seat.ACP.Adapter).Provider, seat.Model)
+		// Keep the run id the turn was dispatched under (launch view active_run, steer message_id,
+		// interrupt by run). The chat service names the observed run itself.
+		runID := rec.ActiveRun
+		if runID == "" { // a record from before active_run was kept
+			runID = "run_reattached_" + newToken()[:16]
+		}
+		t = newTurn(s, c, rec.NativeRef, runID, profileFor(seat.ACP.Adapter).Provider, seat.Model)
 		t.turnID, t.acked = rec.ActiveTurn, true
 		t.prevCost = s.lastCost
 		s.cur = t

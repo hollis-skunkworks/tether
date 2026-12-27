@@ -104,6 +104,10 @@ func TestAgentOutlivesHostRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(400 * time.Millisecond) // "part one" is out; " part two" comes later
+	runBefore := s.status().ActiveRun
+	if runBefore == "" {
+		t.Fatal("no active run before the restart")
+	}
 	a.restart()
 
 	if err := syscall.Kill(pid, 0); err != nil {
@@ -127,6 +131,11 @@ func TestAgentOutlivesHostRestart(t *testing.T) {
 	s2 := b.h.session(st.ID)
 	if got := s2.status(); got.PID != pid || got.State == StateStopped {
 		t.Fatalf("after restart: pid %d state %s, want pid %d running", got.PID, got.State, pid)
+	}
+	// The turn in flight keeps its run id across the reattach (the launch view's active_run, a steer's
+	// message_id), instead of an empty one.
+	if got := s2.status(); got.State == StateRunning && got.ActiveRun != runBefore {
+		t.Fatalf("after reattach: active_run %q, want %q", got.ActiveRun, runBefore)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) && !strings.Contains(b.finalTexts(t, st.ConversationID), "part two") {

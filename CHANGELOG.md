@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A turn in flight keeps its run id across a host restart.** Reattach rebuilt the in-flight turn with an empty run id, so the launch view showed `active_run: null` while the agent worked and a steer answered `steered` with an empty `message_id` (the steer itself was delivered). It now keeps the recorded `active_run`.
+
 - **Auth off: launcher ownership is open (fixes a regression on auth-off hosts).** When auth is not enforcing, every launch-API caller (any key, or none) reads, lists, steers, sends to, controls and closes every session; launcher ownership and grants apply only under auth enforce. Scoping between consumers is the consumer guard. Before, a presented key still authenticated with auth off, so one personal agent's key got 404 on sessions another key launched.
 
 - **Consumer guard (`tether.consumer_guard: off|log|enforce`, default off).** Callers name themselves in `X-Tether-Consumer`. Opens stamp `context.consumer` (and are refused without one), lists and events are filtered to the caller's consumer, and reads, sends and controls of another consumer's (or an unstamped) session are refused. Break glass: `?any_consumer=1` or `X-Tether-Any-Consumer: 1`, every use logged. `log` mode records what would be refused without refusing; `/health` reports counters. Policy, not security. See docs/launch-api.md.
