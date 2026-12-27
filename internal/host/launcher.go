@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -404,6 +405,7 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request, me string) {
 func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence bool) {
 	q := r.URL.Query()
 	includeClosed := q.Get("include_closed") == "1"
+	cf := contextFilter(q)
 	views := []LauncherView{}
 	l.h.mu.Lock()
 	ss := make([]*session, 0, len(l.h.sessions))
@@ -432,6 +434,9 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence
 			continue
 		}
 		if v := q.Get("correlation_id"); v != "" && st.LaunchContext["correlation_id"] != v {
+			continue
+		}
+		if !matchContext(st.LaunchContext, cf) {
 			continue
 		}
 		views = append(views, viewOf(st))
@@ -483,7 +488,11 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 	after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	me := principalID(r)
+	cf := contextFilter(r.URL.Query())
 	evs, last, missed := l.journal.Since(after, limit, func(e lifecycle.Event) bool {
+		if !matchContext(e.Context, cf) {
+			return false
+		}
 		if all {
 			return true
 		}
@@ -1020,4 +1029,30 @@ func healthError(err error) string {
 		return "sessions.json not durable: " + le.Op + " " + filepath.Base(le.Old) + ": " + le.Err.Error()
 	}
 	return "sessions.json not durable"
+}
+
+// contextFilter is the session-context query filter on the session lists and event feeds of
+// /launch/v1 and /presence/v1: context.<key>=<value> (key [a-z][a-z0-9_]*), with consumer=<value> as
+// shorthand for context.consumer. It scopes a listing to one consumer's sessions; it is not an access check.
+func contextFilter(q url.Values) map[string]string {
+	f := map[string]string{}
+	for k, vs := range q {
+		if key, ok := strings.CutPrefix(k, "context."); ok && ctxKeyRE.MatchString(key) && len(vs) > 0 {
+			f[key] = vs[0]
+		}
+	}
+	if v := q.Get("consumer"); v != "" {
+		f["consumer"] = v
+	}
+	return f
+}
+
+// matchContext is true when every filtered key has exactly that value in the session's context.
+func matchContext(c, f map[string]string) bool {
+	for k, v := range f {
+		if c[k] != v {
+			return false
+		}
+	}
+	return true
 }

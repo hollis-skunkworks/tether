@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **List one consumer's sessions: `?consumer=` / `?context.<key>=`.** `GET /launch/v1/sessions`, `/launch/v1/events`, `/presence/v1/sessions` and `/presence/v1/events` filter by the session context stamped at open. Not an access check: it's how each system scopes to its own agents when auth is off.
+- **Docs:** `install_catalog` requires auth enforce mode; with auth off, remove it from the config.
+
 - **Owner and chat opens accept `context`.** `POST /seats/{seat}/sessions` (owner) and `POST /seats/{seat}/send` when it opens a session take an optional `context` object, with the launch rules ([a-z][a-z0-9_]* keys, at most 16, one-line values). It's stored like launch context, shown in session and presence views, and given to the agent as `TETHER_<KEY>`. Pass-through for consumer stamping (for example `consumer: tachyon`); no access checks.
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
