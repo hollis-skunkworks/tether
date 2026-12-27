@@ -383,7 +383,9 @@ Notes for either case:
   startup (for example `tether.launch_grants`), except top-level blocks it never reads, such as `lifecycle_bindings`.
   Those are silently ignored. See docs/launch-api.md, Isolation, and `scripts/rollback_config_proof.py`.
 - Seat-less sessions (`spec`) can't be started by the old binary because their label is not a
-  seat. Archive them before the rollback, or leave them stopped.
+  seat. Before a config-plus-binary rollback (bindings not enabled, or a single-consumer host), archive
+  them or leave them stopped. A second consumer's sessions on a shared host with bindings, seat-less or
+  not, must be closed (archived) by the ordered steps above: stop is never enough.
 - Launch-ledger lines written by the engine use `namespace` where the old reader expects
   `principal`, so the old binary does not dedupe a retry of a launch made after the upgrade.
   Avoid launches during the rollback window, or have Ops use a fresh `launch_id`.
