@@ -73,6 +73,7 @@ func (h *Host) NewLauncher(journal lifecycle.Reader) (*Launcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("launch ledger: %w", err)
 	}
+	h.backfillPrincipals(launches)
 	if journal != nil {
 		h.SetJournal(journal)
 	}
@@ -188,6 +189,15 @@ func principalID(r *http.Request) string {
 		return p.ID
 	}
 	return "anonymous"
+}
+
+// verifiedPrincipal is the guard-authenticated principal only: "" when no guard authenticated the request
+// (the "anonymous" namespace of a local test is never a principal an integration hook can be bound to).
+func verifiedPrincipal(r *http.Request) string {
+	if p, ok := libauth.FromContext(r.Context()); ok && p.ID != "" {
+		return p.ID
+	}
+	return ""
 }
 
 // LauncherView is a session as a launcher sees it. It carries no credential, shim path, native
@@ -650,7 +660,7 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	}
 	// With a first turn the session is created held, the turn's text is resolved (a file from the
 	// planted work tree), and only then is the agent started: incomplete input fails before any process.
-	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Context: b.Context, Instance: true, SessionID: en.Session,
+	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Principal: verifiedPrincipal(r), Context: b.Context, Instance: true, SessionID: en.Session,
 		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
 	if err != nil {
 		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
@@ -833,4 +843,31 @@ func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
 		return "", fmt.Errorf("first_turn.file %s is unreadable, empty or larger than 1 MiB", ft.File)
 	}
 	return string(b), nil
+}
+
+// backfillPrincipals records the ledger's namespace as the principal of sessions opened before the
+// session record carried one. The ledger namespace is the guard's principal id at launch time, so this
+// adds no new authority; "anonymous" (a guardless local launch) is not a principal and is skipped.
+func (h *Host) backfillPrincipals(launches *ledger.Launches) {
+	h.mu.Lock()
+	all := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		all = append(all, s)
+	}
+	h.mu.Unlock()
+	changed := false
+	for _, s := range all {
+		if s.record().Principal != "" {
+			continue
+		}
+		en, ok := launches.BySession(s.record().ID)
+		if !ok || en.Namespace == "" || en.Namespace == "anonymous" {
+			continue
+		}
+		s.update(func(r *Record) { r.Principal = en.Namespace })
+		changed = true
+	}
+	if changed {
+		_ = h.persist()
+	}
 }

@@ -81,8 +81,12 @@ type Event struct {
 	// TranscriptRef is a restricted pointer (host, log path, native conversation id), never content.
 	TranscriptRef string `json:"transcript_ref,omitempty"`
 	// Actor is who caused a Closed or stop: a principal id, "system" or "owner".
-	Actor string    `json:"actor,omitempty"`
-	At    time.Time `json:"at"`
+	Actor string `json:"actor,omitempty"`
+	// Principal is the host-verified principal that launched the session (the authenticated launch-API
+	// caller recorded by the host at open), "" for an owner-opened session or one the host never
+	// recorded a principal for. It is never taken from Context, the session name or the seat name.
+	Principal string    `json:"principal,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 // Key identifies an event for once-each delivery.
@@ -96,6 +100,8 @@ type PreStart struct {
 	Seat     string
 	LaunchID string
 	Context  map[string]string
+	// Principal: see Event.Principal.
+	Principal string
 	// Resumed is true when the session already has a native session to resume.
 	Resumed bool
 	// Facts records an identifier about this start on the session (for example "token_jti", the
@@ -135,6 +141,17 @@ type SubscriberFunc func(context.Context, Event) error
 
 func (f SubscriberFunc) Handle(ctx context.Context, e Event) error { return f(ctx, e) }
 
+// Subject is what a Selector is given: only host-recorded facts about a session.
+type Subject struct {
+	Session   string
+	Seat      string
+	Principal string
+}
+
+// Selector decides whether a hook or subscriber applies to a session. A nil Selector selects every
+// session (the dedicated-host behaviour). It must be cheap, side-effect free and safe for concurrent use.
+type Selector func(Subject) bool
+
 // Options tune a Bus. Zero values give the defaults.
 type Options struct {
 	Log           *slog.Logger
@@ -150,11 +167,13 @@ var envName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 type hook struct {
 	name string
 	h    PreStartHook
+	sel  Selector
 }
 
 type sub struct {
 	name  string
 	s     Subscriber
+	sel   Selector
 	kinds map[Kind]bool
 	ch    chan Event
 	seen  map[string]bool
@@ -197,21 +216,31 @@ func New(opt Options) *Bus {
 
 // AddPreStart registers a hook. Hooks run in registration order; later hooks may not override
 // an environment name an earlier hook set.
-func (b *Bus) AddPreStart(name string, h PreStartHook) {
+func (b *Bus) AddPreStart(name string, h PreStartHook) { b.AddPreStartFor(name, h, nil) }
+
+// AddPreStartFor registers a hook that runs only for sessions the selector accepts.
+func (b *Bus) AddPreStartFor(name string, h PreStartHook, sel Selector) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.hooks = append(b.hooks, hook{name, h})
+	b.hooks = append(b.hooks, hook{name, h, sel})
 }
 
 // Subscribe registers a subscriber for the given kinds (none: every kind).
 func (b *Bus) Subscribe(name string, s Subscriber, kinds ...Kind) {
+	b.SubscribeFor(name, s, nil, kinds...)
+}
+
+// SubscribeFor registers a subscriber that receives only events of sessions the selector accepts. The
+// selector is evaluated at Emit, from the event's own recorded principal, so a delayed or replayed
+// event is judged by what the host recorded, not by the state of a later caller.
+func (b *Bus) SubscribeFor(name string, s Subscriber, sel Selector, kinds ...Kind) {
 	if b == nil {
 		return
 	}
-	sb := &sub{name: name, s: s, kinds: map[Kind]bool{}, ch: make(chan Event, b.opt.Buffer), seen: map[string]bool{}}
+	sb := &sub{name: name, s: s, sel: sel, kinds: map[Kind]bool{}, ch: make(chan Event, b.opt.Buffer), seen: map[string]bool{}}
 	for _, k := range kinds {
 		sb.kinds[k] = true
 	}
@@ -232,7 +261,11 @@ func (b *Bus) PreStart(ctx context.Context, p PreStart) map[string]string {
 	hooks := append([]hook(nil), b.hooks...)
 	b.mu.Unlock()
 	env := map[string]string{}
+	subj := Subject{Session: p.Session, Seat: p.Seat, Principal: p.Principal}
 	for _, h := range hooks {
+		if h.sel != nil && !h.sel(subj) {
+			continue
+		}
 		hctx, cancel := context.WithTimeout(ctx, b.opt.PreStartLimit)
 		add, err := h.h.PreStart(hctx, p)
 		cancel()
@@ -272,8 +305,12 @@ func (b *Bus) Emit(e Event) {
 	if shut {
 		return
 	}
+	subj := Subject{Session: e.Session, Seat: e.Seat, Principal: e.Principal}
 	for _, s := range subs {
 		if len(s.kinds) > 0 && !s.kinds[e.Kind] {
+			continue
+		}
+		if s.sel != nil && !s.sel(subj) {
 			continue
 		}
 		select {

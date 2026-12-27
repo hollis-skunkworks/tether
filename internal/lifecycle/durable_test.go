@@ -353,7 +353,7 @@ func TestDurableConcurrentHandleAndSince(t *testing.T) {
 // on purpose that it is not a credential (tokens, secrets and keys never go in Event).
 func TestEventFieldsCarryNoCredential(t *testing.T) {
 	want := []string{"kind", "session", "seat", "launch_id", "context", "incarnation", "reason", "last_status",
-		"exit_code", "signal", "transcript_ref", "actor", "at"}
+		"exit_code", "signal", "transcript_ref", "actor", "principal", "at"}
 	var got []string
 	ty := reflect.TypeFor[Event]()
 	for i := range ty.NumField() {

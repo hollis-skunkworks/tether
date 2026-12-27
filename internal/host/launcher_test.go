@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -382,5 +383,71 @@ func TestPresenceHandlerIsReadOnlyAndSeesEveryLaunch(t *testing.T) {
 	}
 	if n := len(e.h.seatSessions("skills")); n != 0 {
 		t.Fatalf("a presence call changed state: %d open sessions", n)
+	}
+}
+
+// The session records the guard's principal, not anything the request body says, and every lifecycle
+// event of the session carries it (so a hook binding sees host-verified provenance).
+func TestLaunchRecordsVerifiedPrincipalOnSessionAndEvents(t *testing.T) {
+	h, _ := lifecycleHost(t)
+	var mu sync.Mutex
+	var evs []lifecycle.Event
+	h.Lifecycle().Subscribe("probe", lifecycle.SubscriberFunc(func(_ context.Context, e lifecycle.Event) error {
+		mu.Lock()
+		evs = append(evs, e)
+		mu.Unlock()
+		return nil
+	}))
+	l, err := h.NewLauncher(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := l.Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if who := r.Header.Get("X-Test-Principal"); who != "" {
+			r = r.WithContext(libauth.WithPrincipal(r.Context(), libauth.Principal{Verified: true, ID: who}))
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	e := &launchEnv{t: t, h: h, srv: srv, launcher: l}
+	body := `{"launch_id":"launch-pp01","context":{"principal":"agent:ops/launcher","workstream_id":"workstream:x"}}`
+	_, a, _ := e.do("agent:personal/me", "POST", "/seats/skills/sessions", body)
+	_, b, _ := e.do("agent:ops/launcher", "POST", "/seats/skills/sessions", `{"launch_id":"launch-pp02"}`)
+	_, c, _ := e.do("", "POST", "/seats/skills/sessions", `{"launch_id":"launch-pp03"}`)
+	want := map[string]string{a["id"].(string): "agent:personal/me", b["id"].(string): "agent:ops/launcher", c["id"].(string): ""}
+	for id, p := range want {
+		st, err := h.Status(id)
+		if err != nil || st.Principal != p {
+			t.Fatalf("%s: principal %q, want %q (%v)", id, st.Principal, p, err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	seen := 0
+	for _, ev := range evs {
+		if p, ok := want[ev.Session]; ok {
+			seen++
+			if ev.Principal != p {
+				t.Fatalf("%s %s: event principal %q, want %q", ev.Kind, ev.Session, ev.Principal, p)
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no events observed")
+	}
+}
+
+// Sessions recorded before Record.Principal existed take the ledger namespace once, at launcher start.
+func TestBackfillPrincipalsFromLedger(t *testing.T) {
+	e := newLaunchEnv(t)
+	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
+	id := st["id"].(string)
+	s := e.h.session(id)
+	s.update(func(r *Record) { r.Principal = "" }) // as a record written by the previous version
+	e.h.backfillPrincipals(e.launcher.launches)
+	if got, _ := e.h.Status(id); got.Principal != "agent:ops/a" {
+		t.Fatalf("backfill: %q", got.Principal)
 	}
 }

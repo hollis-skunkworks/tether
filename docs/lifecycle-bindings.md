@@ -1,0 +1,73 @@
+# Lifecycle hook bindings (shared hosts)
+
+Optional integration hooks (`ops_actor`, `ops_close`, `mailbox`, `ops_lease`) hang on the lifecycle bus
+(`docs/lifecycle.md`). Without bindings each applies to every session on the host. That is right for a
+host dedicated to one consumer, and wrong for a host shared by several: a personal session would get an
+Ops actor enrollment, token paths, lease traffic and a close/revoke. `lifecycle_bindings` selects, per
+hook, which sessions it applies to.
+
+## Trusted provenance
+
+A session's selector input is `Record.Principal`: the principal the auth guard authenticated on the
+launch API call that opened the session (the same value as the launch ledger's namespace). It is stored on
+the session record, so it survives restart, reattach and delayed events, and it is copied onto every
+lifecycle event and onto the pre-start call. Nothing the caller writes (launch `context`, session id,
+seat name, label) is consulted. Owner-opened sessions and launches with no authenticated principal have an
+empty principal and are never selected by a binding.
+
+## Config
+
+```json
+"lifecycle_bindings": {
+  "shared_host": true,
+  "hooks": {
+    "ops-actor": {"principals": ["agent:ops/launcher"]},
+    "ops-close": {"principals": ["agent:ops/launcher"]},
+    "mailbox":   {"principals": ["agent:ops/launcher"]},
+    "ops-lease": {"principals": ["agent:ops/launcher"]}
+  }
+}
+```
+
+- Block absent: unchanged behaviour (every hook, every session). This is the default.
+- Block present: a hook applies only to the listed principals. A hook without an entry applies to nothing.
+- `shared_host: true`: a hook whose own config is enabled but which has no entry stops the start
+  (instead of silently being off, or silently applying to all).
+- `mailbox` and `ops-lease` use the session's own ops-actor token, so they are also limited to the sessions
+  `ops-actor` selects.
+- Invalid blocks (unknown field or hook, empty list, `*`, `anonymous`, malformed principal) stop the start,
+  even when no hook is enabled. A half-valid binding never runs.
+- Personal and shared integrations are independent: bind each hook to its own consumer's principal.
+
+## What is scoped
+
+pre-start env/paths and holder start; exit/close/detach/reattach handling, including `warden actor revoke`
+(ops-actor); Ops `session_close_system` and checkpoint signals (ops-close); the mailbox pump, including the
+pumps resumed at startup; the Ops lease renewal list (ops-lease). Events are judged at emit time by the
+principal recorded on the event, so a delayed event is not re-judged by later state.
+
+## Adoption (existing Ops host to shared host)
+
+1. Deploy this version with no `lifecycle_bindings`. At start the launcher copies the ledger namespace
+   into `principal` on sessions recorded before this field existed (`backfillPrincipals`). Behaviour is
+   unchanged. Restart once and let it finish.
+2. Add the block with the consumer's principal(s) as shown above. Restart. Sessions of other principals now
+   get no hooks.
+3. Only then admit the second consumer. Check: its session has no `actors/<id>` dir under `state_root`, no
+   `OPS_*` env, and no warden calls in the holder log.
+
+Prerequisite not provided here: the principal must be one the guard authenticates (enforce mode, a key
+per consumer). On a host with no enforced guard every launch is anonymous and no binding can select it.
+A shared host without enforced per-consumer authentication must not be enabled.
+
+## Rollback
+
+Remove `lifecycle_bindings` and restart: every hook returns to all sessions. The `principal` field on
+records is ignored by older builds (unknown JSON field); no data migration is needed either way. If a
+session was launched while bindings were on and had no hook, it keeps none after rollback until it is
+restarted (the holder starts at pre-start or reattach).
+
+## Limits
+
+Sessions that predate the field and are not in the launch ledger have no principal; under bindings they are
+unbound. Terminal-transport launches do not run the pre-start hooks and are unchanged.

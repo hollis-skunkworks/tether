@@ -62,8 +62,13 @@ func startOpsActor(app *module.App, bus *lifecycle.Bus) error {
 		return err
 	}
 	opsActorSource = source
+	sel, err := hookSelector(app, "ops-actor", true)
+	if err != nil {
+		return err
+	}
+	opsActorSelector = sel
 	h := &opsactor.Holder{Source: source}
-	bus.AddPreStart("ops-actor", h)
-	bus.Subscribe("ops-actor", h, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Reattached)
+	bus.AddPreStartFor("ops-actor", h, sel)
+	bus.SubscribeFor("ops-actor", h, sel, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Reattached)
 	return nil
 }

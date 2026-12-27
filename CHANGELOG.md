@@ -4,6 +4,12 @@
 
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
+- **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
+  `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,
+  guard-verified principals; other sessions get no actor, token paths, lease traffic or revoke. The session
+  record and every lifecycle event now carry the launching `principal`. No block: unchanged. See
+  `docs/lifecycle-bindings.md`.
+
 - **Choose the provider, model and effort per session (`runtime_choices` in `launch.json`).** A seat can list the
   runtimes it offers, the default first. `GET /seats` reports them, and `POST /seats/{seat}/sessions` takes
   `{runtime?, model?, effort?}`. The session records its choice (`choice`) and keeps it through restarts and
