@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Owner and chat opens accept `context`.** `POST /seats/{seat}/sessions` (owner) and `POST /seats/{seat}/send` when it opens a session take an optional `context` object, with the launch rules ([a-z][a-z0-9_]* keys, at most 16, one-line values). It's stored like launch context, shown in session and presence views, and given to the agent as `TETHER_<KEY>`. Pass-through for consumer stamping (for example `consumer: tachyon`); no access checks.
+
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
 - **Lifecycle events are redacted per reader (fixes a leak that predates this release).** `GET /presence/v1/events`
