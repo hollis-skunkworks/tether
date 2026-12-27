@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
+
 - **Choose the provider, model and effort per session (`runtime_choices` in `launch.json`).** A seat can list the
   runtimes it offers, the default first. `GET /seats` reports them, and `POST /seats/{seat}/sessions` takes
   `{runtime?, model?, effort?}`. The session records its choice (`choice`) and keeps it through restarts and

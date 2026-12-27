@@ -15,8 +15,9 @@ package host
 //	GET    /sessions/{id}/turns[/{turn}]
 //	POST   /sessions/{id}/turns/{turn}/reconcile {outcome: completed|not_run|retry}
 //
-// Control routes act only on sessions this principal launched (403 otherwise). Reads are open to
-// the launcher scope like GET /sessions/{id}.
+// Control routes act only on sessions this principal launched, or holds a control grant on (403
+// otherwise). Reads (view, capabilities, readiness, checkpoints, turns) need the same ownership or a
+// grant (read or control) and answer 404 not_found otherwise, as for a session that does not exist.
 
 import (
 	"context"
@@ -224,6 +225,9 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("GET /sessions/{id}/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if !l.readable(w, r, id) {
+			return
+		}
 		if l.term != nil && l.h.session(id) == nil {
 			if _, err := l.term.TerminalStatus(r.Context(), id); err == nil {
 				writeJSON(w, 200, map[string]any{"session": id, "transport": "terminal", "controls": l.term.TerminalCapabilities()})
@@ -240,6 +244,9 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 	// The capability matrix (CW-20261218-0056): what the session can prove it can do (inbox, receipt,
 	// reply, wake from runtime probes; read and post are Ops's to prove with the session's own token).
 	mux.HandleFunc("GET /sessions/{id}/readiness", func(w http.ResponseWriter, r *http.Request) {
+		if !l.readable(w, r, r.PathValue("id")) {
+			return
+		}
 		v, err := l.h.Readiness(r.PathValue("id"))
 		if err != nil {
 			writeErr(w, err)
@@ -248,6 +255,9 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, v)
 	})
 	mux.HandleFunc("GET /sessions/{id}/checkpoints", func(w http.ResponseWriter, r *http.Request) {
+		if !l.readable(w, r, r.PathValue("id")) {
+			return
+		}
 		st, err := l.h.Status(r.PathValue("id"))
 		if err != nil {
 			writeErr(w, err)
@@ -261,6 +271,9 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("GET /sessions/{id}/turns", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if !l.readable(w, r, id) {
+			return
+		}
 		if l.h.session(id) == nil {
 			writeErr(w, chat.ErrNotFound)
 			return
@@ -272,6 +285,9 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"session": id, "open": open})
 	})
 	mux.HandleFunc("GET /sessions/{id}/turns/{turn}", func(w http.ResponseWriter, r *http.Request) {
+		if !l.readable(w, r, r.PathValue("id")) {
+			return
+		}
 		t, ok := l.h.TurnStatus(r.PathValue("id"), r.PathValue("turn"))
 		if !ok {
 			writeErr(w, chat.ErrNotFound)
@@ -283,9 +299,8 @@ func (l *Launcher) engineRoutes(mux *http.ServeMux) {
 	ctl := func(path string, fn func(w http.ResponseWriter, r *http.Request, id string, body controlBody)) {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			id, me := r.PathValue("id"), principalID(r)
-			e, ok := l.owner(id)
-			if !ok || e.Namespace != me {
-				writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": "a launcher controls only sessions it launched"})
+			if !l.can(me, id, true) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": "a launcher controls only sessions it launched or holds a control grant on"})
 				return
 			}
 			var body controlBody

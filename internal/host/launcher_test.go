@@ -230,7 +230,11 @@ func TestLaunchPresenceIsAuthoritativeAndNeverWakes(t *testing.T) {
 	}
 	_, st, _ := e.do("agent:ops/a", "POST", "/seats/skills/sessions", openA)
 	id := st["id"].(string)
-	_, list, _ := e.do("agent:ops/b", "GET", "/sessions?workstream_id=workstream:01ABC", "")
+	// The launch API lists only the caller's own sessions; routers and monitors read the presence surface.
+	if _, others, _ := e.do("agent:ops/b", "GET", "/sessions?workstream_id=workstream:01ABC", ""); len(others["sessions"].([]any)) != 0 {
+		t.Fatalf("another launcher listed this principal's sessions: %v", others)
+	}
+	_, list, _ := e.do("agent:ops/a", "GET", "/sessions?workstream_id=workstream:01ABC", "")
 	rows := list["sessions"].([]any)
 	if len(rows) != 1 {
 		t.Fatalf("presence by workstream: %v", list)
@@ -240,7 +244,7 @@ func TestLaunchPresenceIsAuthoritativeAndNeverWakes(t *testing.T) {
 	if row["id"] != id || row["seat"] != "skills" || ctx["correlation_id"] != "correlation:01XYZ" || row["launch_id"] != "launch-aaa1" || row["observed_at"] == nil {
 		t.Fatalf("address fields: %v", row)
 	}
-	if _, other, _ := e.do("agent:ops/b", "GET", "/sessions?correlation_id=correlation:nope", ""); len(other["sessions"].([]any)) != 0 {
+	if _, other, _ := e.do("agent:ops/a", "GET", "/sessions?correlation_id=correlation:nope", ""); len(other["sessions"].([]any)) != 0 {
 		t.Fatalf("filter: %v", other)
 	}
 	// Reading presence never starts a stopped session.

@@ -108,6 +108,9 @@ type Config struct {
 	// /presence/v1/workspaces may report on (internal/wsfacts). Empty: the route answers 404
 	// not_configured.
 	WorkspaceFactRoots []string
+	// LaunchGrants are explicit cross-principal grants on the launch API (see LaunchGrant). Empty
+	// (default): a launcher reads and controls only the sessions it launched.
+	LaunchGrants []LaunchGrant
 }
 
 // Seat workspace modes.

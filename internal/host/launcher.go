@@ -107,6 +107,64 @@ func (l *Launcher) follow(_ context.Context, e lifecycle.Event) error {
 
 func (l *Launcher) owner(session string) (ledger.Launch, bool) { return l.launches.BySession(session) }
 
+// LaunchGrant lets one authenticated principal act on sessions another principal launched. It is
+// explicit configuration (tether.launch_grants), never inferred from a key's name or a consumer's
+// kind. Access is "read" (view, checkpoints, turns, events) or "control" (read plus every control
+// route, seat send and close). A grant is not an administrator or installation right and does not
+// reach sessions the owner did not launch.
+type LaunchGrant struct {
+	Grantee string `json:"grantee"`
+	Owner   string `json:"owner"`
+	Access  string `json:"access"`
+}
+
+// Validate refuses a grant that is incomplete, wildcard or of an unknown access level.
+func (g LaunchGrant) Validate() error {
+	if g.Grantee == "" || g.Owner == "" || strings.ContainsAny(g.Grantee+g.Owner, "*?") {
+		return fmt.Errorf("%w: a launch grant names one grantee and one owner principal, no wildcard", ErrInvalid)
+	}
+	if g.Grantee == g.Owner {
+		return fmt.Errorf("%w: a launch grant to the owner itself is meaningless", ErrInvalid)
+	}
+	if g.Access != "read" && g.Access != "control" {
+		return fmt.Errorf("%w: launch grant access is read or control", ErrInvalid)
+	}
+	return nil
+}
+
+// can reports whether principal me may read (control false) or control (control true) a session:
+// the principal that launched it, or a grantee of that principal. A session with no launch
+// record belongs to no launcher.
+func (l *Launcher) can(me, session string, control bool) bool {
+	e, ok := l.owner(session)
+	if !ok {
+		return false
+	}
+	return l.canOwner(me, e.Namespace, control)
+}
+
+func (l *Launcher) canOwner(me, owner string, control bool) bool {
+	if me == owner {
+		return true
+	}
+	for _, g := range l.h.cfg.LaunchGrants {
+		if g.Grantee == me && g.Owner == owner && (g.Access == "control" || !control) {
+			return true
+		}
+	}
+	return false
+}
+
+// readable gates a read of one session; a session the caller cannot read answers exactly like one
+// that does not exist, so ids are not probed across consumers.
+func (l *Launcher) readable(w http.ResponseWriter, r *http.Request, id string) bool {
+	if l.can(principalID(r), id, false) {
+		return true
+	}
+	writeErr(w, chat.ErrNotFound)
+	return false
+}
+
 func (l *Launcher) launchLock(key string) *sync.Mutex {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -183,7 +241,7 @@ type sessionRef struct {
 // Handler serves the launch API with its paths relative to /launch/v1.
 func (l *Launcher) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /seats", l.seats)
+	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) { l.seats(w, r, principalID(r)) })
 	mux.HandleFunc("POST /seats/{seat}/sessions", l.open)
 	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -201,6 +259,12 @@ func (l *Launcher) Handler() http.Handler {
 		text := body.Text
 		if body.Sender != "" {
 			text = "[from " + body.Sender + "]\n" + text
+		}
+		// A launcher steers only a session it launched (or holds a control grant on); anything else
+		// answers as a session that does not exist.
+		if !l.can(principalID(r), body.Session, true) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"result": "refused", "code": "not_found", "message": "no such session of this seat"})
+			return
 		}
 		// A launcher steers an existing session; it never opens one through send.
 		result, err := l.h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: text, Session: body.Session, Queue: body.Queue, Start: false, RequestID: body.ClientRequestID})
@@ -232,16 +296,15 @@ func (l *Launcher) Handler() http.Handler {
 			writeJSON(w, 202, out)
 		}
 	})
-	mux.HandleFunc("GET /sessions", l.sessionsList)
-	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
+	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) { l.sessionsList(w, r, false) })
+	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) { l.sessionGet(w, r, false) })
 	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "no query on close"})
 			return
 		}
 		id, me := r.PathValue("id"), principalID(r)
-		e, ok := l.owner(id)
-		if !ok || e.Namespace != me {
+		if !l.can(me, id, true) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": "a launcher closes only sessions it opened"})
 			return
 		}
@@ -262,9 +325,9 @@ func (l *Launcher) Handler() http.Handler {
 // closes or otherwise changes anything.
 func (l *Launcher) PresenceHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /seats", l.seats)
-	mux.HandleFunc("GET /sessions", l.sessionsList)
-	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
+	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) { l.seats(w, r, "") })
+	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) { l.sessionsList(w, r, true) })
+	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) { l.sessionGet(w, r, true) })
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, true) })
 	mux.HandleFunc("GET /workspaces", l.workspaceFacts)
 	return mux
@@ -291,7 +354,9 @@ func (l *Launcher) workspaceFacts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
+// seats lists the seats. Capacity (open_sessions) is host-wide so a launcher can tell whether a launch
+// fits; the session ids are those the caller may read, or every one for the presence surface (me "").
+func (l *Launcher) seats(w http.ResponseWriter, r *http.Request, me string) {
 	views, err := l.h.Seats()
 	if err != nil {
 		writeErr(w, err)
@@ -301,11 +366,14 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
 	for _, v := range views {
 		row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Sessions: []sessionRef{}}
 		for _, s := range v.Sessions {
-			if !s.Archived {
+			if s.Archived {
+				continue
+			}
+			row.Open++
+			if me == "" || l.can(me, s.ID, false) {
 				row.Sessions = append(row.Sessions, sessionRef{ID: s.ID, State: s.State})
 			}
 		}
-		row.Open = len(row.Sessions)
 		rows = append(rows, row)
 	}
 	host, _ := os.Hostname()
@@ -315,7 +383,7 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
 // sessionsList is presence: every open session of this host with its state and when it was observed. It
 // reads the host's own table, so an empty list means none is live (not "unknown"), and it never starts
 // or wakes a session.
-func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
+func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence bool) {
 	q := r.URL.Query()
 	includeClosed := q.Get("include_closed") == "1"
 	views := []LauncherView{}
@@ -328,6 +396,9 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	for _, s := range ss {
 		st := s.status()
 		if st.Archived && !includeClosed {
+			continue
+		}
+		if !presence && !l.can(principalID(r), st.ID, false) {
 			continue
 		}
 		if v := q.Get("seat"); v != "" && st.Seat != v {
@@ -352,20 +423,32 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
 }
 
-// sessionGet is inspection: the full receipt (launcher view plus engine facts), never a wake.
-func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request) {
+// sessionGet is inspection, never a wake. A launcher gets the full receipt of a session it may read;
+// the presence surface (presence true) gets only the redacted launcher view.
+func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request, presence bool) {
 	id := r.PathValue("id")
+	if !presence && !l.readable(w, r, id) {
+		return
+	}
 	st, err := l.h.Status(id)
 	if err != nil {
 		if l.term != nil {
 			if ts, terr := l.term.TerminalStatus(r.Context(), id); terr == nil {
 				en, _ := l.owner(id)
+				if presence {
+					writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State, "observed_at": time.Now().UTC()})
+					return
+				}
 				writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State,
 					"terminal": ts, "controls": l.term.TerminalCapabilities(), "observed_at": time.Now().UTC()})
 				return
 			}
 		}
 		writeErr(w, err)
+		return
+	}
+	if presence {
+		writeJSON(w, 200, viewOf(st))
 		return
 	}
 	en, _ := l.owner(id)
@@ -387,7 +470,7 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 			return true
 		}
 		o, ok := l.owner(e.Session)
-		return ok && o.Namespace == me
+		return ok && l.canOwner(me, o.Namespace, false)
 	})
 	if evs == nil {
 		evs = []lifecycle.Entry{}

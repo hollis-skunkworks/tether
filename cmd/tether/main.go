@@ -108,6 +108,9 @@ type settings struct {
 	// WorkspaceFactRoots are the absolute directories whose prepared sources the presence route
 	// GET /presence/v1/workspaces reports on. Empty (default): the route answers 404 not_configured.
 	WorkspaceFactRoots []string `json:"workspace_fact_roots"`
+	// LaunchGrants let one authenticated principal read or control sessions another launched
+	// (docs/launch-api.md, Isolation). Empty (default): each launcher sees only its own sessions.
+	LaunchGrants []host.LaunchGrant `json:"launch_grants"`
 	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
 	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
 	// Empty (default): no restriction.
@@ -189,6 +192,11 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: workspace_fact_roots entries must be absolute paths, got %q", r)
 		}
 	}
+	for _, g := range cfg.LaunchGrants {
+		if err := g.Validate(); err != nil {
+			return cfg, fmt.Errorf("tether: launch_grants: %w", err)
+		}
+	}
 	if cfg.allowedPeers, err = parseAllowedPeers(cfg.AllowedPeers); err != nil {
 		return cfg, err
 	}
@@ -214,7 +222,7 @@ func serve(ctx context.Context, app *module.App) error {
 		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
-		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots,
+		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()

@@ -220,7 +220,7 @@ a hold) remains for consumers that want in-place native replacement.
 
 - **Launch key scope.** `tether.launch` can run any configured adapter with caller-chosen `env`, `env_files`, `mcp_config`, `permission_mode` and host-local `workspace.source`/`resources[].source` paths, as the host user. Under the homelab posture that is the intended trust for a launcher such as Ops. Give the key only to trusted launchers; allowlisted roots are a follow-up.
 - **Shared uid.** Workspaces are private by mode, not by user: one agent can read another's files. `protection.enforced` stays `false`.
-- **Reads by other launchers.** `GET .../checkpoints` (handoff text included) and `.../turns` are readable by any `tether.launch` principal, like `GET /sessions/{id}`.
+- **API-level isolation only.** Launcher reads and controls follow the owning principal (see docs/launch-api.md, Isolation), but every agent still runs as the host's one OS user, so an agent or an operator with shell access can read other sessions' workspaces and runtime state. Separate OS users, containers or hosts are the only boundary against that.
 - **Run id after reattach.** A turn in flight across a host restart is published under a new run with an empty `active_run`. Interrupt it without `run_id`.
 - **Journal back-pressure.** If the journal subscriber's queue (256) overflows, events are dropped with a log line and no `missed` gap.
 - **Separate counts.** Admission counts ACP and terminal processes separately. `auto-` launch-ledger entries (launches without a `launch_id`) and staged file sets are not pruned yet.
