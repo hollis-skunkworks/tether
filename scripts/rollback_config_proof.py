@@ -42,6 +42,18 @@ def free_port():
             return port
 
 
+def revision():
+    """The commit this run is on and whether the tree differs from it, for the report header."""
+    def git(*a):
+        r = subprocess.run(["git", "-C", str(REPO), *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    sha = git("rev-parse", "HEAD")
+    if not sha:
+        return "revision: unknown (not a git checkout)"
+    dirty = git("status", "--porcelain")
+    return f"revision: {sha} tree: {'DIRTY' if dirty else 'clean'}"
+
+
 def build(root, old_ref):
     new, old, fake = root / "tether-new", root / "tether-old", root / "fake-acp"
     subprocess.run(["go", "build", "-o", new, "./cmd/tether"], cwd=REPO, check=True)
@@ -55,6 +67,8 @@ def build(root, old_ref):
 
 
 def main(root, old_ref):
+    old_sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", old_ref], capture_output=True, text=True).stdout.strip() or "unresolved"
+    print(f"rollback_config_proof {revision()}; old ref {old_ref} = {old_sha}", flush=True)
     new, old, fake = build(root, old_ref)
     port = free_port()
     origin = f"http://127.0.0.1:{port}"

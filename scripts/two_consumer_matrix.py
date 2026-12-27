@@ -48,6 +48,18 @@ RECEIPT_FIELDS = ("workspace", "recovery", "predecessor", "handoff", "first_turn
 BANNED_TEXT = ("#native=", "PRIVATE-GUIDE", "skill_text", "mcp_token", "send_keys", "native_ref", "shim", "parent-secret", "launcher-parent", "tok|")
 
 
+def revision():
+    """The commit this run is on and whether the tree differs from it, for the report header."""
+    def git(*a):
+        r = subprocess.run(["git", "-C", str(REPO), *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    sha = git("rev-parse", "HEAD")
+    if not sha:
+        return "revision: unknown (not a git checkout)"
+    dirty = git("status", "--porcelain")
+    return f"revision: {sha} tree: {'DIRTY' if dirty else 'clean'}"
+
+
 def free_port():
     while True:
         with socket.socket() as s:
@@ -648,6 +660,8 @@ def main():
                     help="row (b) must pass: grants reach owner/chat-opened sessions")
     ap.add_argument("--no-chat-grants", dest="chat_grants", action="store_false", help="row (b) is expected to fail")
     args = ap.parse_args()
+    rev = revision()
+    print(f"two_consumer_matrix {rev}", flush=True)
     root = Path(tempfile.mkdtemp(prefix="tether-2c-", dir="/tmp"))
     m = Matrix(root, args.chat_grants)
     fails = 1
@@ -660,9 +674,9 @@ def main():
     finally:
         m.cleanup()
         table, fails = m.table()
-        print("\n" + table, flush=True)
+        print("\n" + table + "\n" + rev, flush=True)
         if args.evidence:
-            Path(args.evidence).write_text(table + "\n\n" + json.dumps(m.rows, indent=1) + "\n")
+            Path(args.evidence).write_text(f"two_consumer_matrix {rev}\n\n" + table + "\n\n" + json.dumps(m.rows, indent=1) + "\n")
         if args.keep:
             print(f"kept {root}")
         else:
