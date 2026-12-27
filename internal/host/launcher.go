@@ -611,10 +611,16 @@ func (b *openBody) validate(needLaunchID bool) error {
 	if (needLaunchID || b.LaunchID != "") && !launchIDRE.MatchString(b.LaunchID) {
 		return errors.New("launch_id 3 to 127 characters of A-Z a-z 0-9 . _ : -")
 	}
-	if len(b.Context) > MaxContextEntries {
+	return ValidateContext(b.Context)
+}
+
+// ValidateContext is the one rule for caller-supplied session context (launch, owner and chat opens):
+// at most MaxContextEntries keys of [a-z][a-z0-9_]*, each value one line of at most 200 characters.
+func ValidateContext(c map[string]string) error {
+	if len(c) > MaxContextEntries {
 		return fmt.Errorf("at most %d context entries", MaxContextEntries)
 	}
-	for k, v := range b.Context {
+	for k, v := range c {
 		if !ctxKeyRE.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
 			return errors.New("context keys are [a-z][a-z0-9_]*, values one line of at most 200 characters")
 		}

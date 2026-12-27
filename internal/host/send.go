@@ -39,6 +39,8 @@ type SendOpts struct {
 	// OpenedBy is recorded on a session this send opens (Start): the guard-verified principal of the
 	// owner or chat call, never a body field. Empty for background senders.
 	OpenedBy string
+	// Context is stored on a session this send opens (Start), like launch context; ignored otherwise.
+	Context map[string]string
 }
 
 // SendToSeatOpts is SendToSeatQueued with the options above.
@@ -77,7 +79,7 @@ func (h *Host) SendToSeatOpts(ctx context.Context, seatID string, o SendOpts) (S
 		return SendResult{}, ErrNoOpenSession
 	}
 	if target == nil {
-		st, err := h.OpenSessionWith(ctx, seatID, LaunchOpts{OpenedBy: o.OpenedBy})
+		st, err := h.OpenSessionWith(ctx, seatID, LaunchOpts{OpenedBy: o.OpenedBy, Context: o.Context})
 		if err != nil {
 			return SendResult{}, err
 		}

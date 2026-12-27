@@ -68,13 +68,19 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			Queue           bool   `json:"queue"`
 			Start           *bool  `json:"start"`             // false: 409 no_open_session instead of opening a session
 			ClientRequestID string `json:"client_request_id"` // a retried send lands once
+			// Context is applied when this send opens the session (start), like an owner open's context.
+			Context map[string]string `json:"context"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?}"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?, context?}"})
+			return
+		}
+		if err := ValidateContext(body.Context); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
-			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: VerifiedPrincipal(r.Context())})
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: VerifiedPrincipal(r.Context()), Context: body.Context})
 		if errors.Is(err, ErrNoOpenSession) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
 			return
@@ -105,15 +111,25 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 	})
 	mux.HandleFunc("POST /seats/{seat}/sessions", func(w http.ResponseWriter, r *http.Request) {
 		// The body is optional, and a client may send fields this host does not know.
-		var body seats.Choice
+		var body struct {
+			seats.Choice
+			// Context is caller-supplied session context (for example consumer), stored like launch context
+			// and given to the agent as TETHER_<KEY>. Pass-through: same shape rules, no other checks.
+			Context map[string]string `json:"context"`
+		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {runtime?, model?, effort?}"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {runtime?, model?, effort?, context?}"})
+			return
+		}
+		if err := ValidateContext(body.Context); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": err.Error()})
 			return
 		}
 		// The guard-verified caller is recorded as opened_by, so a launch grant can name it as owner.
-		lo := LaunchOpts{OpenedBy: VerifiedPrincipal(r.Context())}
-		if body != (seats.Choice{}) {
-			lo.Choice = &body
+		lo := LaunchOpts{OpenedBy: VerifiedPrincipal(r.Context()), Context: body.Context}
+		if body.Choice != (seats.Choice{}) {
+			c := body.Choice
+			lo.Choice = &c
 		}
 		st, err := h.OpenSessionWith(r.Context(), r.PathValue("seat"), lo)
 		if err != nil {
