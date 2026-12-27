@@ -172,3 +172,51 @@ func TestConsumerGuardLogOnly(t *testing.T) {
 		t.Fatalf("health: %v", hl)
 	}
 }
+
+// filter mode refuses only an open with no consumer at all, filters lists to the header's consumer
+// (none: everything), and never refuses session reads, sends or controls.
+func TestConsumerGuardFilter(t *testing.T) {
+	e := consumerGuardEnv(t, ConsumerGuardFilter)
+	L := func(consumer, method, path, body string) (int, map[string]any) {
+		t.Helper()
+		return guarded(t, e.launch.URL, consumer, method, path, body)
+	}
+	if c, v := L("", "POST", "/seats/skills/sessions", `{"launch_id":"f-none","wait_seconds":0}`); c != 400 || v["code"] != "consumer_required" {
+		t.Fatalf("open with no consumer: %d %v", c, v)
+	}
+	c, v := L("ops", "POST", "/seats/skills/sessions", `{"launch_id":"f-ops","wait_seconds":0}`)
+	if c != 200 || v["context"].(map[string]any)["consumer"] != "ops" {
+		t.Fatalf("stamped open: %d %v", c, v)
+	}
+	ops := v["id"].(string)
+	// A header/body disagreement is logged, not refused (only enforce refuses it).
+	c, v = L("ops", "POST", "/seats/skills/sessions", `{"launch_id":"f-tach","wait_seconds":0,"context":{"consumer":"tachyon"}}`)
+	if c != 200 {
+		t.Fatalf("mismatched open in filter mode: %d %v", c, v)
+	}
+	tach := v["id"].(string)
+	if c, v = L("ops", "GET", "/sessions", ""); c != 200 || !listIDs(t, v)[ops] || listIDs(t, v)[tach] {
+		t.Fatalf("header list is filtered: %d %v", c, v)
+	}
+	if c, v = L("", "GET", "/sessions", ""); c != 200 || !listIDs(t, v)[ops] || !listIDs(t, v)[tach] {
+		t.Fatalf("no header: everything: %d %v", c, v)
+	}
+	if c, v = L("ops", "GET", "/sessions?any_consumer=1", ""); c != 200 || !listIDs(t, v)[tach] {
+		t.Fatalf("break glass with a header: %d %v", c, v)
+	}
+	c, v = L("ops", "GET", "/events", "")
+	for _, ev := range v["events"].([]any) {
+		if ev.(map[string]any)["session"] == tach {
+			t.Fatalf("filtered events include another consumer's session")
+		}
+	}
+	if c, _ = L("ops", "GET", "/sessions/"+tach, ""); c != 200 {
+		t.Fatalf("cross-consumer read is not refused in filter mode: %d", c)
+	}
+	if c, v = L("ops", "POST", "/seats/skills/send", `{"text":"hi","session":"`+tach+`","queue":true}`); c != 202 {
+		t.Fatalf("cross-consumer send is not refused in filter mode: %d %v", c, v)
+	}
+	if hl := e.h.ConsumerGuardHealth(); hl["mode"] != "filter" || hl["refused"].(int64) != 1 || hl["would_refuse"].(int64) < 3 {
+		t.Fatalf("health: %v", hl)
+	}
+}

@@ -32,7 +32,7 @@ workspace, launch_state, incarnation, recovery, predecessor, handoff, controls`;
 
 **Scoping a listing to one consumer.** `GET /sessions`, `GET /events` (launch and presence) take `context.<key>=<value>` filters on the session context stamped at open (launch, owner or chat open), and `consumer=<name>` as shorthand for `context.consumer`. With auth off every caller shares one launch namespace, so this is how Tachyon, Ops or any other consumer lists only its own agents. It filters; it does not restrict access.
 
-## Consumer guard (`tether.consumer_guard`: `off` | `log` | `enforce`)
+## Consumer guard (`tether.consumer_guard`: `off` | `log` | `filter` | `enforce`)
 
 Policy, not security: it keeps each consumer of a shared host (Tachyon, Ops, ...) to its own sessions by default, with no auth and no keys. A caller names itself in the `X-Tether-Consumer` header, planted in its own configuration (launch-mcp, Tachyon chat, Ops), not chosen by an agent. It applies to the launch, presence and owner/chat surfaces:
 
@@ -40,6 +40,8 @@ Policy, not security: it keeps each consumer of a shared host (Tachyon, Ops, ...
 - **Lists and events** (`GET /sessions`, `GET /events`, `GET /seats` session ids, `GET /seats/{seat}/archived`) show only the header's consumer. With no header, `?consumer=` names it; with neither the call is `400 consumer_required`; a query consumer that differs from the header is `403 consumer_mismatch`.
 - **One session** (any `/sessions/{id}/...`, `/chat/v1/agents/{id}/...`, `/chat/v1/conversations/{conv}/...`, and seat send by body `session`): the session's `context.consumer` must equal the header's. An unstamped session or another consumer's is `403 consumer_mismatch`. An owner send with no `session` picks only among the caller's sessions.
 - **Break glass:** `?any_consumer=1` or `X-Tether-Any-Consumer: 1` skips all of the above. Every use is logged (`consumer_guard break_glass`) with surface, consumer, principal, peer, method and path.
+
+`filter` sits between `log` and `enforce`. It refuses only an open that names no consumer (neither the header nor `context.consumer`: `400 consumer_required`). Lists and events are filtered to the header's consumer when there is a header; without one they return everything, logged. Break glass returns everything even with a header. Session reads, sends and controls, and a header that disagrees with a body or query consumer, are logged and never refused. An owner send with no `session` reaches the same session as before (only `enforce` narrows that pick).
 
 `log` refuses and filters nothing but still stamps opens and logs each call `enforce` would refuse (`consumer_guard would_refuse`, one line per distinct caller and route per minute). `GET /health` reports `consumer_guard: {mode, would_refuse, refused, break_glass, stamped}` since start. Roll out in `log`, stamp every caller, then switch to `enforce` once `would_refuse` stays flat. Not covered: the approvals queue (`/approvals`), the MCP `tether_session_*` tools, terminal sessions by id, and internal opens (mailbox, monitors).
 
