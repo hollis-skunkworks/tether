@@ -40,7 +40,8 @@
   applies when a principal is written, backfilled and matched. `tether.launch_grants` naming either id is refused.
   A host with `launch_grants` or a `lifecycle_bindings` block refuses to start unless its auth guard is in enforce
   mode (`launch_grants/lifecycle_bindings require auth enforce mode`). Launch replay is unchanged. See
-  docs/launch-api.md, Isolation (Provenance).
+  docs/launch-api.md, Isolation (Provenance). An empty `lifecycle_bindings` block next to a configured
+  bindable hook is refused too, since it would silently turn Ops hooks off.
 
 - **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
   `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,

@@ -32,6 +32,9 @@ carry for launch grants (docs/launch-api.md, Isolation) is a separate field and 
 
 - Block absent: unchanged behaviour (every hook, every session). This is the default.
 - Block present: a hook applies only to the listed principals. A hook without an entry applies to nothing.
+- An empty block (`{}` or `"hooks": {}`, binding no hook) while any bindable hook is configured stops the start
+  (`lifecycle_bindings is empty and ops-actor is configured but has no binding`): it would quietly turn that
+  hook off for every session, Ops sessions included. With no bindable hook configured, an empty block starts.
 - `shared_host: true`: a hook whose own config is enabled but which has no entry stops the start
   (instead of silently being off, or silently applying to all).
 - `mailbox` and `ops-lease` use the session's own ops-actor token, so they are also limited to the sessions

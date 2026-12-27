@@ -102,3 +102,32 @@ func TestBindingsRefuseUnverifiablePrincipals(t *testing.T) {
 }
 
 func subjectOf(p string) lifecycle.Subject { return lifecycle.Subject{Session: "s", Principal: p} }
+
+// An empty lifecycle_bindings block binds no hook. Next to a configured bindable hook it would quietly turn
+// that hook off for every session, Ops sessions included, so the start is refused. With no bindable hook
+// configured it changes nothing and starts.
+func TestEmptyBindingsBlockWithConfiguredHookRefused(t *testing.T) {
+	t.Setenv("SUBSTRATE_CONFIG", "")
+	dir := t.TempDir()
+	fakeWarden(t, dir)
+	actor := actorConfig(dir)
+	closeCfg := map[string]any{"url": "http://127.0.0.1:1/mcp", "token_file": "/nonexistent"}
+	for _, empty := range []map[string]any{{}, {"hooks": map[string]any{}}} {
+		for name, cfg := range map[string]map[string]any{
+			"ops_actor": {"ops_actor": actor, "lifecycle_bindings": empty},
+			"ops_close": {"ops_close": closeCfg, "lifecycle_bindings": empty},
+		} {
+			_, err := startBus(t, cfg)
+			if err == nil || !strings.Contains(err.Error(), "lifecycle_bindings is empty and") || !strings.Contains(err.Error(), "is configured but has no binding") {
+				t.Errorf("%v + %s: err %v", empty, name, err)
+			}
+		}
+		if _, err := startBus(t, map[string]any{"lifecycle_bindings": empty}); err != nil {
+			t.Errorf("%v with no bindable hook refused: %v", empty, err)
+		}
+	}
+	// A block that binds some hook keeps the existing rule: an unlisted, configured hook selects nothing.
+	if _, err := startBus(t, map[string]any{"ops_actor": actor, "lifecycle_bindings": bindingBlock(false, map[string][]string{"ops-close": {opsWho}})}); err != nil {
+		t.Errorf("non-empty block with an unlisted hook refused: %v", err)
+	}
+}

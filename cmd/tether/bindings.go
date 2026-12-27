@@ -67,6 +67,12 @@ func hookSelector(app *module.App, name string, enabled bool) (lifecycle.Selecto
 		if b.SharedHost && enabled {
 			return nil, fmt.Errorf("lifecycle_bindings: shared_host is set and %s is configured but has no binding", name)
 		}
+		// An empty block (no hook bound at all) next to a configured hook would quietly turn that hook off
+		// for every session, the Ops sessions included: a silent outage, so it is refused. An empty block
+		// with no bindable hook configured changes nothing and starts.
+		if len(b.Hooks) == 0 && enabled {
+			return nil, fmt.Errorf("lifecycle_bindings is empty and %s is configured but has no binding", name)
+		}
 		return func(lifecycle.Subject) bool { return false }, nil
 	}
 	set := make(map[string]bool, len(e.Principals))
