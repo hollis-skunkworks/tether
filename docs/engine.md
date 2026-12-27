@@ -361,11 +361,14 @@ it reattaches or starts. Before swapping binaries, in this order:
 
 1. **Checkpoint** each of the second consumer's open sessions: `POST /launch/v1/sessions/{id}/checkpoint`
    with `{"handoff": "<what a successor needs>"}` (200, `checkpoint.id` in the response), using a launch
-   key that owns the session or holds a `control` grant on it. The owner can resume afterwards as a linked
+   key that owns the session or holds a `control` grant on its owner. The owner can resume afterwards as a linked
    successor (`predecessor {session, checkpoint}`, see [Changing model, provider or
-   machine](#changing-model-provider-or-machine)). Terminal-transport sessions return 409 on checkpoint:
-   ask the owner to capture its own handoff, or confirm the live state can be lost, then close. Treat a
-   session no launch key can reach the same way.
+   machine](#changing-model-provider-or-machine)). Terminal-transport sessions return 409 on checkpoint
+   (unsupported): ask the owner to capture its own handoff, or confirm the live state can be lost, then
+   close. Do the same if no available launch key can checkpoint the session. Checkpoint needs ownership or
+   a `control` grant: a `read` grantee can view the session but gets 403 on checkpoint. For a chat-opened
+   session, a separate launch key needs a `control` grant on the opener, and a key holding both scopes
+   whose own principal opened it can checkpoint it directly. The owner routes have no checkpoint route.
 2. **Notify or ask** that consumer's owner. This step ends their live work; a rollback of a shared host
    is not silent for Tachyon.
 3. **Close (archive)** those sessions: `DELETE /launch/v1/sessions/{id}` (204; an owner-opened session:
