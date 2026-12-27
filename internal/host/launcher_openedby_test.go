@@ -446,16 +446,26 @@ func TestOpenedByLeavesLifecyclePrincipalEmpty(t *testing.T) {
 // launch principal or launch id, since the session has none, and no opened_by (events do not carry it).
 // Both pass the native transcript reference through, as current grantee semantics do.
 //
-// TODO(TFR Worker worker.my5gkwrm0ce97d, presence redaction): the worker's rule is that an owner launch key
-// reading its own events keeps the transcript ref's #native= part, and a grantee gets no more than the
-// existing semantics give it. If that change redacts the native ref (or principal) for non-owner readers on
-// this route, update the #native= assertions below for both sessions alike: a grantee reaching a session
-// through opened_by is a grantee, not the owner.
+// Grantees on ledgered sessions already see #native= on this route (reviewer baseline), so the expected
+// result for a chat-opened session reached through a grant is the same: parity, no stripping. The grantee
+// sees events of authorized sessions only. TFR Worker's (worker.my5gkwrm0ce97d) presence redaction is
+// a separate surface (/presence/v1) and is not asserted here.
 func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 	e := newOpenedByEnv(t)
-	opened, _ := e.chatOpened()
+	opened, sent := e.chatOpened()
+	// Sessions the grantees are not authorized on: an Ops launch and another session key's chat.
+	c, v := e.asLauncher(pLaunchO, "POST", "/seats/skills/sessions", `{"launch_id":"launch-ops-ev1"}`)
+	if c != 200 {
+		t.Fatalf("ops launch: %d %v", c, v)
+	}
+	foreignLaunch := v["id"].(string)
+	c, v = e.asOwner("agent:other/session", "POST", "/seats/skills/sessions", "")
+	if c != 200 {
+		t.Fatalf("foreign chat open: %d %v", c, v)
+	}
+	foreignChat := v["id"].(string)
 	// A ledgered session of the same owner: pSession launching on /launch/v1 (a key holding both scopes).
-	c, v := e.asLauncher(pSession, "POST", "/seats/skills/sessions", `{"launch_id":"launch-ledg-1"}`)
+	c, v = e.asLauncher(pSession, "POST", "/seats/skills/sessions", `{"launch_id":"launch-ledg-1"}`)
 	if c != 200 {
 		t.Fatalf("ledgered launch: %d %v", c, v)
 	}
@@ -481,8 +491,11 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 	for {
 		all, _, _ := e.journal.Since(0, 500, nil)
 		want = map[string][]lifecycle.Entry{}
-		closed := 0
+		closed, foreign := 0, 0
 		for _, en := range all {
+			if en.Session == foreignLaunch || en.Session == foreignChat {
+				foreign++
+			}
 			if en.Session == opened || en.Session == ledgered {
 				want[en.Session] = append(want[en.Session], en)
 				if en.Kind == lifecycle.Closed {
@@ -490,7 +503,7 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 				}
 			}
 		}
-		if closed == 2 {
+		if closed == 2 && foreign > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -520,7 +533,12 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 			var m map[string]any
 			_ = json.Unmarshal(raw, &m)
 			id, _ := m["session"].(string)
-			if id != opened && id != ledgered {
+			// Only authorized sessions: the owner's chat-opened and ledgered ones, nothing of anyone else.
+			if id != opened && id != sent && id != ledgered {
+				t.Errorf("%s: sees event %v of unauthorized session %s", who, m["kind"], id)
+				continue
+			}
+			if id == sent {
 				continue
 			}
 			got[id] = append(got[id], raw)
@@ -544,7 +562,8 @@ func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
 					t.Errorf("%s: event %d of %s differs from the journal:\n got %s\nwant %s", who, i, id, got[id][i], w)
 				}
 			}
-			// Current grantee semantics pass the native transcript reference through (see the TODO).
+			// Parity with a grantee on a ledgered session: the native transcript reference passes through for
+			// both (the reviewer's baseline); nothing is stripped here.
 			if !native[id] {
 				t.Errorf("%s: no transcript_ref with #native= on %s", who, id)
 			}
