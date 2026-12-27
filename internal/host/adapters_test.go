@@ -11,3 +11,10 @@ func TestAgyProfile(t *testing.T) {
 		t.Fatalf("unknown profile = %+v", p)
 	}
 }
+
+func TestNaniteProfile(t *testing.T) {
+	p := profileFor("nanite")
+	if p.Provider != "nanite-acp" || p.ModelOption != "model" || p.EffortOption != "effort" || p.AskMode != "default" || p.Steering {
+		t.Fatalf("nanite profile = %+v", p)
+	}
+}
