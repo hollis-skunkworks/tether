@@ -41,13 +41,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			writeErr(w, err)
 			return
 		}
-		mine := v[:0]
-		for _, a := range v { // only approvals of sessions the caller may read (owner scope)
-			if h.AllowSession(r.Context(), a.Session, false) {
-				mine = append(mine, a)
-			}
-		}
-		writeJSON(w, 200, map[string]any{"approvals": mine})
+		writeJSON(w, 200, map[string]any{"approvals": v})
 	})
 	mux.HandleFunc("POST /approvals/answer", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -65,20 +59,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		if body.Scope != "" {
 			d.Scope = chat.Scope(body.Scope)
 		}
-		var allowed []ApprovalRef
-		var refused []ApprovalResult
-		for _, ref := range body.Approvals { // answering is control on the approval's session
-			if s := h.sessionByConversation(ref.ConversationID); s != "" && !h.AllowSession(r.Context(), s, true) {
-				refused = append(refused, ApprovalResult{ApprovalRef: ref, Error: "not_found"})
-				continue
-			}
-			allowed = append(allowed, ref)
-		}
-		results := refused
-		if len(allowed) > 0 {
-			results = append(h.AnswerApprovals(r.Context(), allowed, d), refused...)
-		}
-		writeJSON(w, 200, map[string]any{"results": results})
+		writeJSON(w, 200, map[string]any{"results": h.AnswerApprovals(r.Context(), body.Approvals, d)})
 	})
 	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -90,10 +71,6 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {text, session?}"})
-			return
-		}
-		if body.Session != "" && !h.AllowSession(r.Context(), body.Session, true) {
-			writeErr(w, chat.ErrNotFound)
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
@@ -269,14 +246,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		writeJSON(w, 200, u)
 	})
 	mux.HandleFunc("GET /seats/{seat}/archived", func(w http.ResponseWriter, r *http.Request) {
-		all := h.ArchivedSessions(r.PathValue("seat"))
-		mine := all[:0]
-		for _, s := range all {
-			if h.AllowSession(r.Context(), s.ID, false) {
-				mine = append(mine, s)
-			}
-		}
-		writeJSON(w, 200, map[string]any{"sessions": mine})
+		writeJSON(w, 200, map[string]any{"sessions": h.ArchivedSessions(r.PathValue("seat"))})
 	})
 	mux.HandleFunc("POST /sessions/{id}/restore", func(w http.ResponseWriter, r *http.Request) {
 		st, err := h.Restore(r.PathValue("id"))
@@ -309,7 +279,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 		}
 		writeJSON(w, 200, map[string]any{"lines": lines})
 	})
-	return h.ownerScope(mux)
+	return mux
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

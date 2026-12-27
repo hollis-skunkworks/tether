@@ -77,7 +77,6 @@ func (h *Host) NewLauncher(journal lifecycle.Reader) (*Launcher, error) {
 		h.SetJournal(journal)
 	}
 	l := &Launcher{h: h, journal: journal, launches: launches, locks: map[string]*sync.Mutex{}}
-	h.setOwnerAccess(l.ownerScopeCan)
 	// The ledger follows the session: started, failed to start, closed.
 	h.cfg.Lifecycle.Subscribe("launch-ledger", lifecycle.SubscriberFunc(l.follow), lifecycle.Started, lifecycle.Closed)
 	return l, nil

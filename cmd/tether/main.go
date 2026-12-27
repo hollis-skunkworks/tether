@@ -111,9 +111,6 @@ type settings struct {
 	// LaunchGrants let one authenticated principal read or control sessions another launched
 	// (docs/launch-api.md, Isolation). Empty (default): each launcher sees only its own sessions.
 	LaunchGrants []host.LaunchGrant `json:"launch_grants"`
-	// OwnerPrincipals are verified principals with full access on the owner and chat surfaces (the host's
-	// operator). Empty (default): owner and chat access follow session ownership and launch_grants.
-	OwnerPrincipals []string `json:"owner_principals"`
 	// AllowedPeers are the CIDR prefixes (a bare address is one host) whose TCP peers the HTTP
 	// server answers; any other peer gets 403 peer_not_allowed before identity, auth or scopes.
 	// Empty (default): no restriction.
@@ -200,11 +197,6 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: launch_grants: %w", err)
 		}
 	}
-	for _, p := range cfg.OwnerPrincipals {
-		if !host.ValidPrincipal(p) || strings.ContainsAny(p, "*?") {
-			return cfg, fmt.Errorf("tether: owner_principals: %q is not a verified principal id", p)
-		}
-	}
 	if err := requireEnforceForIsolation(app, cfg); err != nil {
 		return cfg, err
 	}
@@ -234,7 +226,6 @@ func serve(ctx context.Context, app *module.App) error {
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
 		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
-		OwnerPrincipals: cfg.OwnerPrincipals,
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()
