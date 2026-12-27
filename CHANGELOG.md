@@ -49,6 +49,25 @@
   record and every lifecycle event now carry the launching `principal`. No block: unchanged. See
   `docs/lifecycle-bindings.md`.
 
+- **Known limitations and follow-ups (launch isolation, grants, lifecycle bindings).** Agreed with tether for
+  this release:
+  - `last_status` may carry an agent's resume-error text verbatim; if an agent puts its native session id there,
+    presence can show it. The scrub is deferred.
+  - The owner and chat routes have no checkpoint route. A chat-opened session can be checkpointed only by a
+    launch key holding a grant on its opener; otherwise the terminal-style fallback applies (docs/engine.md, Rollback).
+  - The start-up backfill trusts the ledger namespace of legacy records, which assumes the stock libauth guard.
+    Follow-up: mark modern launches in the ledger.
+  - The `lifecycle_bindings` null check re-reads `SUBSTRATE_CONFIG`, so it assumes a stable regular file.
+    Follow-up: Substrate's config module should keep explicit nulls, so the re-parse can be removed.
+  - Older builds ignore `lifecycle_bindings`: rolling back a shared host with bindings must first close (archive)
+    the second consumer's sessions (docs/engine.md, Rollback).
+  - Not in this release: chat isolation between two chat consumers on one host; OS-user and workspace isolation
+    (every session runs as the host's OS user); per-seat Tachyon launch keys on the pilot.
+  - CI follow-ups: `scripts/two_consumer_matrix.py` and `scripts/rollback_config_proof.py` are not yet in
+    `build.yml`. F6 (the matrix exit code on an unlisted KNOWN, an environment allowlist for fixtures) goes with
+    that, and GitHub CI's shallow checkout means the rollback proof needs a fetch-depth input on the Substrate
+    go-app-build test job.
+
 - **Choose the provider, model and effort per session (`runtime_choices` in `launch.json`).** A seat can list the
   runtimes it offers, the default first. `GET /seats` reports them, and `POST /seats/{seat}/sessions` takes
   `{runtime?, model?, effort?}`. The session records its choice (`choice`) and keeps it through restarts and
