@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // captureDebug routes slog's default logger to a buffer at debug level for the test.
@@ -121,5 +123,49 @@ func TestNullBindingsReparseOnlyAddsTheNullRefusal(t *testing.T) {
 	}
 	if strings.Contains(out, "level=ERROR") || strings.Contains(out, "level=WARN") {
 		t.Errorf("re-parse skip logged above debug:\n%s", out)
+	}
+}
+
+// Merge keys: Substrate's config module decodes the file into map[string]any, which applies YAML `<<`
+// merges, so a null lifecycle_bindings inherited through a merge is dropped like an explicit one. The
+// re-parse resolves merges the same way (explicit keys win, earlier merge sources win) and refuses it.
+func TestNullBindingsReparseResolvesMergeKeys(t *testing.T) {
+	valid := bindingBlock(false, map[string][]string{"ops-actor": {opsWho}})
+	cases := []struct {
+		name, text string
+		refused    bool
+	}{
+		{"null inherited via <<", "base: &b {lifecycle_bindings: null}\ntether: {}\n<<: *b\n", true},
+		{"tilde inherited via << sequence", "a: &a {x: 1}\nb: &b {lifecycle_bindings: ~}\n<<: [*a, *b]\n", true},
+		{"null through a nested merge", "inner: &i {lifecycle_bindings: null}\nouter: &o {<<: *i}\n<<: *o\n", true},
+		{"explicit O-only binding overrides a merged null", "base: &b {lifecycle_bindings: null}\n<<: *b\nlifecycle_bindings:\n  hooks:\n    ops-actor:\n      principals: [\"" + opsWho + "\"]\n", false},
+		{"explicit binding before the merge also wins", "base: &b {lifecycle_bindings: null}\nlifecycle_bindings: {hooks: {ops-actor: {principals: [\"" + opsWho + "\"]}}}\n<<: *b\n", false},
+		{"merged valid block", "base: &b {lifecycle_bindings: {hooks: {ops-actor: {principals: [\"" + opsWho + "\"]}}}}\n<<: *b\n", false},
+		{"earlier merge source wins over a later null", "a: &a {lifecycle_bindings: {hooks: {ops-actor: {principals: [\"" + opsWho + "\"]}}}}\nb: &b {lifecycle_bindings: null}\n<<: [*a, *b]\n", false},
+		{"merge of a non-mapping is ignored", "<<: 5\ntether: {}\n", false},
+		{"merge of an unknown alias is a parse error, skipped", "<<: *nope\n", false},
+	}
+	for _, c := range cases {
+		t.Setenv("SUBSTRATE_CONFIG", writeConfig(t, c.text))
+		err := nullBindingsInConfigFile()
+		if c.refused != (err != nil) {
+			t.Errorf("%s: refused=%v (err %v), want refused=%v", c.name, err != nil, err, c.refused)
+		}
+		// Differential: wherever the config module's own decode succeeds, the walk agrees with it on
+		// whether lifecycle_bindings is an explicit null.
+		var top map[string]any
+		if yaml.Unmarshal([]byte(c.text), &top) == nil {
+			v, present := top["lifecycle_bindings"]
+			if dropped := present && v == nil; dropped != c.refused {
+				t.Errorf("%s: map decode says null=%v, test expects refused=%v", c.name, dropped, c.refused)
+			}
+		}
+		cfg := map[string]any{}
+		if !c.refused && strings.Contains(c.text, "principals") {
+			cfg["lifecycle_bindings"] = valid
+		}
+		if _, err := startBus(t, cfg); c.refused == (err == nil) {
+			t.Errorf("%s: start err %v, want refused=%v", c.name, err, c.refused)
+		}
 	}
 }

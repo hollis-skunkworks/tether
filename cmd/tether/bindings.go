@@ -158,25 +158,59 @@ func nullBindingsInConfigFile() error {
 		slog.Debug("lifecycle_bindings null check skipped: config file is not a mapping", "path", path)
 		return nil
 	}
-	for i := 0; i+1 < len(top.Content); i += 2 {
-		k, v := top.Content[i], top.Content[i+1]
-		if k.Kind != yaml.ScalarNode || k.Value != "lifecycle_bindings" {
-			continue
-		}
-		if v.Kind == yaml.AliasNode && v.Alias != nil {
-			v = v.Alias
-		}
-		if v.Kind != yaml.ScalarNode {
-			continue // a mapping (the block) or anything else: loadBindings judges what the config module kept
-		}
-		switch {
-		case v.Tag == "!!null":
-			return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
-		case strings.TrimSpace(v.Value) == "":
-			return fmt.Errorf("lifecycle_bindings is empty in %s: remove the key to apply every hook to every session, or give it hooks", path)
-		}
+	v, ok := effectiveKey(top, "lifecycle_bindings", 0)
+	if !ok || v.Kind != yaml.ScalarNode {
+		return nil // absent, or a mapping (the block) or anything else: loadBindings judges what the config module kept
+	}
+	switch {
+	case v.ShortTag() == "!!null":
+		return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+	case strings.TrimSpace(v.Value) == "":
+		return fmt.Errorf("lifecycle_bindings is empty in %s: remove the key to apply every hook to every session, or give it hooks", path)
 	}
 	return nil
+}
+
+// effectiveKey is the value node of key in mapping m as a YAML map decode sees it, merge keys included: an
+// explicit key wins over merged ones wherever it appears; a `<<` value is a mapping, an alias to one or a
+// sequence of them, and among those the earlier wins (the precedence yaml.v3 uses when Substrate's config
+// module decodes the file). Aliases are resolved; anything that is not a mapping contributes nothing.
+func effectiveKey(m *yaml.Node, key string, depth int) (*yaml.Node, bool) {
+	m = resolveAlias(m)
+	if m == nil || m.Kind != yaml.MappingNode || depth > 32 {
+		return nil, false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if k := m.Content[i]; k.Kind == yaml.ScalarNode && k.ShortTag() != "!!merge" && k.Value == key {
+			return resolveAlias(m.Content[i+1]), true
+		}
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if k := m.Content[i]; k.Kind != yaml.ScalarNode || k.ShortTag() != "!!merge" {
+			continue
+		}
+		src := resolveAlias(m.Content[i+1])
+		if src == nil {
+			continue
+		}
+		sources := []*yaml.Node{src}
+		if src.Kind == yaml.SequenceNode {
+			sources = src.Content
+		}
+		for _, s := range sources {
+			if v, ok := effectiveKey(s, key, depth+1); ok {
+				return v, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for i := 0; n != nil && n.Kind == yaml.AliasNode && i < 32; i++ {
+		n = n.Alias
+	}
+	return n
 }
 
 // both selects what two selectors both select; nil is "everything".
