@@ -446,7 +446,9 @@ func TestBackfillPrincipalsFromLedger(t *testing.T) {
 	id := st["id"].(string)
 	s := e.h.session(id)
 	s.update(func(r *Record) { r.Principal = "" }) // as a record written by the previous version
-	e.h.backfillPrincipals(e.launcher.launches)
+	if err := e.h.backfillPrincipals(map[string]string{id: "agent:ops/a"}); err != nil {
+		t.Fatal(err)
+	}
 	if got, _ := e.h.Status(id); got.Principal != "agent:ops/a" {
 		t.Fatalf("backfill: %q", got.Principal)
 	}

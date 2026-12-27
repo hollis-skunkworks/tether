@@ -23,7 +23,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /session-mcp/{id}", h.mcpProxy)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
-		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version})
+		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version, "principal_backfill": h.PrincipalBackfill()})
 	})
 	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
 		v, err := h.seatsWithKind()

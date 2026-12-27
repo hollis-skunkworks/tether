@@ -104,6 +104,11 @@ type Config struct {
 	// JournalDir, when set, keeps the lifecycle journal and the launch and turn ledgers durable
 	// there (default Root/data).
 	JournalDir string
+	// RequireDurablePrincipals (set when lifecycle_bindings is configured) makes New refuse to start
+	// when the principal backfill cannot be persisted: a reattach with an unbound principal would drop
+	// the bound hooks silently. Without it a persist failure is logged, reported on GET /health and
+	// retried by the next persist and the next start; every hook applies anyway (docs/lifecycle-bindings.md).
+	RequireDurablePrincipals bool
 	// WorkspaceFactRoots are the absolute directories whose prepared sources GET
 	// /presence/v1/workspaces may report on (internal/wsfacts). Empty: the route answers 404
 	// not_configured.
@@ -143,6 +148,7 @@ type Host struct {
 	telMu      sync.Mutex
 	telClosed  bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
 	persistMu  sync.Mutex
+	backfill   backfillState // principal backfill outcome, for GET /health
 	background sync.WaitGroup
 
 	answersStop chan struct{}
@@ -235,6 +241,18 @@ func New(cfg Config) (*Host, error) {
 		for _, r := range recs {
 			h.sessions[r.ID] = newSession(h, r)
 		}
+	}
+	// Principals of sessions recorded before Record.Principal existed, from the launch ledger (read
+	// only), before anything can reattach, start or bind a hook to them; durable or the host does not start.
+	owners, err := ledger.ReadLaunchOwners(filepath.Join(cfg.JournalDir, "launches.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("launch ledger: %w", err)
+	}
+	if err := h.backfillPrincipals(owners); err != nil {
+		if cfg.RequireDurablePrincipals {
+			return nil, fmt.Errorf("%w (lifecycle_bindings is configured, so the host does not start until %s is writable)", err, h.storePath())
+		}
+		h.log.Error("principal backfill not durable; serving, retried by the next persist and the next start", "err", err)
 	}
 	h.settleTurnsAfterRestart(len(cfg.Shim) > 0)
 	return h, nil
@@ -338,8 +356,12 @@ func (h *Host) persistMode(durable bool) error {
 	}
 	if err != nil {
 		h.log.Error("persist sessions", "err", err)
+		return err
 	}
-	return err
+	if h.backfill.durableNow() {
+		h.log.Info("backfilled session principals are now durable")
+	}
+	return nil
 }
 
 // Agents is chat.Config.Agents: a session id is the agent name.

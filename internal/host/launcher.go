@@ -73,7 +73,6 @@ func (h *Host) NewLauncher(journal lifecycle.Reader) (*Launcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("launch ledger: %w", err)
 	}
-	h.backfillPrincipals(launches)
 	if journal != nil {
 		h.SetJournal(journal)
 	}
@@ -891,29 +890,90 @@ func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
 	return string(b), nil
 }
 
-// backfillPrincipals records the ledger's namespace as the principal of sessions opened before the
-// session record carried one. The ledger namespace is the guard's principal id at launch time, so this
-// adds no new authority; "anonymous" (a guardless local launch) is not a principal and is skipped.
-func (h *Host) backfillPrincipals(launches *ledger.Launches) {
+// backfillPrincipals records the launch ledger's namespace as the principal of sessions recorded
+// before Record.Principal existed (owners: session id -> namespace, from ledger.ReadLaunchOwners).
+// New runs it right after loading sessions.json, before any reattach, start or hook binding, and
+// persists the change durably (fsync). A persist failure is returned (New decides whether the host may
+// start) and stays on GET /health until a later persist succeeds; the backfilled principals are already
+// in memory, so any later successful persist makes them durable.
+func (h *Host) backfillPrincipals(owners map[string]string) error {
 	h.mu.Lock()
 	all := make([]*session, 0, len(h.sessions))
 	for _, s := range h.sessions {
 		all = append(all, s)
 	}
 	h.mu.Unlock()
-	changed := false
+	backfilled, skipped := 0, 0
 	for _, s := range all {
 		if s.record().Principal != "" {
 			continue
 		}
-		en, ok := launches.BySession(s.record().ID)
-		if !ok || en.Namespace == "" || en.Namespace == "anonymous" {
+		ns := owners[s.record().ID]
+		if ns == "" || ns == "anonymous" {
+			skipped++ // no launch record (owner- or chat-opened) or no authenticated launcher
 			continue
 		}
-		s.update(func(r *Record) { r.Principal = en.Namespace })
-		changed = true
+		s.update(func(r *Record) { r.Principal = ns })
+		backfilled++
 	}
-	if changed {
-		_ = h.persist()
+	var err error
+	if backfilled > 0 {
+		if err = h.persistDurable(); err != nil {
+			err = fmt.Errorf("principal backfill of %d sessions not durable: %s: %w", backfilled, h.storePath(), err)
+		} else {
+			h.log.Info("backfilled session principals from the launch ledger", "sessions", backfilled)
+		}
 	}
+	h.backfill.set(backfilled, skipped, err)
+	return err
+}
+
+// backfillState is the principal backfill outcome GET /health reports (principal_backfill), so a deploy
+// can check "principals durable" before it enables lifecycle_bindings.
+type backfillState struct {
+	mu         sync.Mutex
+	backfilled int
+	skipped    int
+	err        string // "" when durable
+}
+
+func (b *backfillState) set(backfilled, skipped int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.backfilled, b.skipped, b.err = backfilled, skipped, ""
+	if err != nil {
+		b.err = healthError(err)
+	}
+}
+
+// durableNow clears a pending backfill error after a successful persist; true if one was cleared.
+func (b *backfillState) durableNow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err == "" {
+		return false
+	}
+	b.err = ""
+	return true
+}
+
+// PrincipalBackfill is the backfill outcome: {backfilled, skipped, durable, error}.
+func (h *Host) PrincipalBackfill() map[string]any {
+	b := &h.backfill
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return map[string]any{"backfilled": b.backfilled, "skipped": b.skipped, "durable": b.err == "", "error": b.err}
+}
+
+// healthError names the failed write without absolute paths (GET /health needs no key).
+func healthError(err error) string {
+	var pe *os.PathError
+	var le *os.LinkError
+	switch {
+	case errors.As(err, &pe):
+		return "sessions.json not durable: " + pe.Op + " " + filepath.Base(pe.Path) + ": " + pe.Err.Error()
+	case errors.As(err, &le):
+		return "sessions.json not durable: " + le.Op + " " + filepath.Base(le.Old) + ": " + le.Err.Error()
+	}
+	return "sessions.json not durable"
 }
