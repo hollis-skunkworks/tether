@@ -81,12 +81,17 @@ func startMailbox(ctx context.Context, app *module.App, bus *lifecycle.Bus, h *h
 	if opsActorSource == nil {
 		return fmt.Errorf("mailbox needs ops_actor with a messaging audience (the session's own token)")
 	}
+	sel, err := hookSelector(app, "mailbox", true)
+	if err != nil {
+		return err
+	}
+	sel = both(opsActorSelector, sel) // the pump runs on the session's own token: only ops-actor sessions have one
 	m := newMailboxModule(ctx, h, s, opsActorSource)
-	bus.Subscribe("mailbox", m, lifecycle.Started, lifecycle.Reattached, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached)
+	bus.SubscribeFor("mailbox", m, sel, lifecycle.Started, lifecycle.Reattached, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached)
 	h.SetReadinessSource(m)
 	// Sessions reattached while the host was built (before this subscription) resume their pumps.
 	for _, st := range h.LiveSessions() {
-		if st.PID != 0 {
+		if st.PID != 0 && selectsStatus(sel, st) {
 			m.ensure(st.Seat, st.ID)
 		}
 	}

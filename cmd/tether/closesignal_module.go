@@ -52,10 +52,14 @@ func startOpsClose(app *module.App, bus *lifecycle.Bus) error {
 	if cfg.URL == "" || cfg.TokenFile == "" {
 		return errors.New("ops_close: url and token_file are both required")
 	}
+	sel, err := hookSelector(app, "ops-close", true)
+	if err != nil {
+		return err
+	}
 	// The bus retries with backoff; the spool makes a signal survive a host restart.
 	c := closesignal.New(closesignal.Config{URL: cfg.URL, TokenFile: cfg.TokenFile, Actor: cfg.Actor, SpoolDir: cfg.SpoolDir, Attempts: 1})
 	go c.Run(context.Background(), 30*time.Second)
-	bus.Subscribe("ops-close", &opsCloseSubscriber{c: c, exited: map[string]bool{}}, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Checkpoint)
+	bus.SubscribeFor("ops-close", &opsCloseSubscriber{c: c, exited: map[string]bool{}}, sel, lifecycle.Exited, lifecycle.Closed, lifecycle.Detached, lifecycle.Checkpoint)
 	return nil
 }
 

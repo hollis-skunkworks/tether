@@ -107,6 +107,82 @@ func (l *Launcher) follow(_ context.Context, e lifecycle.Event) error {
 
 func (l *Launcher) owner(session string) (ledger.Launch, bool) { return l.launches.BySession(session) }
 
+// LaunchGrant lets one authenticated principal act on sessions another principal launched. It is
+// explicit configuration (tether.launch_grants), never inferred from a key's name or a consumer's
+// kind. Access is "read" (view, checkpoints, turns, events) or "control" (read plus every control
+// route, seat send and close). A grant is not an administrator or installation right and does not
+// reach sessions the owner did not launch.
+type LaunchGrant struct {
+	Grantee string `json:"grantee"`
+	Owner   string `json:"owner"`
+	Access  string `json:"access"`
+}
+
+// Validate refuses a grant that is incomplete, wildcard or of an unknown access level.
+func (g LaunchGrant) Validate() error {
+	if g.Grantee == "" || g.Owner == "" || strings.ContainsAny(g.Grantee+g.Owner, "*?") {
+		return fmt.Errorf("%w: a launch grant names one grantee and one owner principal, no wildcard", ErrInvalid)
+	}
+	if !ValidPrincipal(g.Grantee) || !ValidPrincipal(g.Owner) {
+		return fmt.Errorf("%w: a launch grant names authenticated principals, not %q or %q", ErrInvalid, "anonymous", libauth.OffModePrincipalID)
+	}
+	if g.Grantee == g.Owner {
+		return fmt.Errorf("%w: a launch grant to the owner itself is meaningless", ErrInvalid)
+	}
+	if g.Access != "read" && g.Access != "control" {
+		return fmt.Errorf("%w: launch grant access is read or control", ErrInvalid)
+	}
+	return nil
+}
+
+// ownerOf is the principal a session belongs to for access: the launch ledger's owner, or, for a
+// session with no launch record, the guard-verified tether.session principal that opened it through
+// the owner or chat routes (Record.OpenedBy). A session with neither (a background open, a record
+// from before opened_by existed, an open with no authenticated guard) belongs to no one.
+func (l *Launcher) ownerOf(session string) (string, bool) {
+	if e, ok := l.owner(session); ok {
+		return e.Namespace, true
+	}
+	if s := l.h.session(session); s != nil {
+		if by := s.record().OpenedBy; ValidPrincipal(by) {
+			return by, true
+		}
+	}
+	return "", false
+}
+
+// can reports whether principal me may read (control false) or control (control true) a session:
+// its owner (ownerOf), or a grantee of that owner.
+func (l *Launcher) can(me, session string, control bool) bool {
+	owner, ok := l.ownerOf(session)
+	if !ok {
+		return false
+	}
+	return l.canOwner(me, owner, control)
+}
+
+func (l *Launcher) canOwner(me, owner string, control bool) bool {
+	if me == owner {
+		return true
+	}
+	for _, g := range l.h.cfg.LaunchGrants {
+		if g.Grantee == me && g.Owner == owner && (g.Access == "control" || !control) {
+			return true
+		}
+	}
+	return false
+}
+
+// readable gates a read of one session; a session the caller cannot read answers exactly like one
+// that does not exist, so ids are not probed across consumers.
+func (l *Launcher) readable(w http.ResponseWriter, r *http.Request, id string) bool {
+	if l.can(principalID(r), id, false) {
+		return true
+	}
+	writeErr(w, chat.ErrNotFound)
+	return false
+}
+
 func (l *Launcher) launchLock(key string) *sync.Mutex {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -183,7 +259,7 @@ type sessionRef struct {
 // Handler serves the launch API with its paths relative to /launch/v1.
 func (l *Launcher) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /seats", l.seats)
+	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) { l.seats(w, r, principalID(r)) })
 	mux.HandleFunc("POST /seats/{seat}/sessions", l.open)
 	mux.HandleFunc("POST /seats/{seat}/send", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -201,6 +277,12 @@ func (l *Launcher) Handler() http.Handler {
 		text := body.Text
 		if body.Sender != "" {
 			text = "[from " + body.Sender + "]\n" + text
+		}
+		// A launcher steers only a session it launched (or holds a control grant on); anything else
+		// answers as a session that does not exist.
+		if !l.can(principalID(r), body.Session, true) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"result": "refused", "code": "not_found", "message": "no such session of this seat"})
+			return
 		}
 		// A launcher steers an existing session; it never opens one through send.
 		result, err := l.h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: text, Session: body.Session, Queue: body.Queue, Start: false, RequestID: body.ClientRequestID})
@@ -232,16 +314,15 @@ func (l *Launcher) Handler() http.Handler {
 			writeJSON(w, 202, out)
 		}
 	})
-	mux.HandleFunc("GET /sessions", l.sessionsList)
-	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
+	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) { l.sessionsList(w, r, false) })
+	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) { l.sessionGet(w, r, false) })
 	mux.HandleFunc("DELETE /sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "no query on close"})
 			return
 		}
 		id, me := r.PathValue("id"), principalID(r)
-		e, ok := l.owner(id)
-		if !ok || e.Namespace != me {
+		if !l.can(me, id, true) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": "a launcher closes only sessions it opened"})
 			return
 		}
@@ -262,9 +343,9 @@ func (l *Launcher) Handler() http.Handler {
 // closes or otherwise changes anything.
 func (l *Launcher) PresenceHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /seats", l.seats)
-	mux.HandleFunc("GET /sessions", l.sessionsList)
-	mux.HandleFunc("GET /sessions/{id}", l.sessionGet)
+	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) { l.seats(w, r, "") })
+	mux.HandleFunc("GET /sessions", func(w http.ResponseWriter, r *http.Request) { l.sessionsList(w, r, true) })
+	mux.HandleFunc("GET /sessions/{id}", func(w http.ResponseWriter, r *http.Request) { l.sessionGet(w, r, true) })
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) { l.eventsList(w, r, true) })
 	mux.HandleFunc("GET /workspaces", l.workspaceFacts)
 	return mux
@@ -291,7 +372,9 @@ func (l *Launcher) workspaceFacts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
+// seats lists the seats. Capacity (open_sessions) is host-wide so a launcher can tell whether a launch
+// fits; the session ids are those the caller may read, or every one for the presence surface (me "").
+func (l *Launcher) seats(w http.ResponseWriter, r *http.Request, me string) {
 	views, err := l.h.Seats()
 	if err != nil {
 		writeErr(w, err)
@@ -301,11 +384,14 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
 	for _, v := range views {
 		row := seatRow{Seat: v.Seat, Shape: v.Shape, Model: v.Model, MaxSessions: v.MaxSessions, Sessions: []sessionRef{}}
 		for _, s := range v.Sessions {
-			if !s.Archived {
+			if s.Archived {
+				continue
+			}
+			row.Open++
+			if me == "" || l.can(me, s.ID, false) {
 				row.Sessions = append(row.Sessions, sessionRef{ID: s.ID, State: s.State})
 			}
 		}
-		row.Open = len(row.Sessions)
 		rows = append(rows, row)
 	}
 	host, _ := os.Hostname()
@@ -315,7 +401,7 @@ func (l *Launcher) seats(w http.ResponseWriter, r *http.Request) {
 // sessionsList is presence: every open session of this host with its state and when it was observed. It
 // reads the host's own table, so an empty list means none is live (not "unknown"), and it never starts
 // or wakes a session.
-func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
+func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence bool) {
 	q := r.URL.Query()
 	includeClosed := q.Get("include_closed") == "1"
 	views := []LauncherView{}
@@ -328,6 +414,9 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	for _, s := range ss {
 		st := s.status()
 		if st.Archived && !includeClosed {
+			continue
+		}
+		if !presence && !l.can(principalID(r), st.ID, false) {
 			continue
 		}
 		if v := q.Get("seat"); v != "" && st.Seat != v {
@@ -352,20 +441,32 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"host": host, "observed_at": time.Now().UTC(), "stale_after_seconds": 30, "complete": true, "sessions": views})
 }
 
-// sessionGet is inspection: the full receipt (launcher view plus engine facts), never a wake.
-func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request) {
+// sessionGet is inspection, never a wake. A launcher gets the full receipt of a session it may read;
+// the presence surface (presence true) gets only the redacted launcher view.
+func (l *Launcher) sessionGet(w http.ResponseWriter, r *http.Request, presence bool) {
 	id := r.PathValue("id")
+	if !presence && !l.readable(w, r, id) {
+		return
+	}
 	st, err := l.h.Status(id)
 	if err != nil {
 		if l.term != nil {
 			if ts, terr := l.term.TerminalStatus(r.Context(), id); terr == nil {
 				en, _ := l.owner(id)
+				if presence {
+					writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State, "observed_at": time.Now().UTC()})
+					return
+				}
 				writeJSON(w, 200, map[string]any{"id": id, "transport": "terminal", "launch_id": en.LaunchID, "launch_state": en.State,
 					"terminal": ts, "controls": l.term.TerminalCapabilities(), "observed_at": time.Now().UTC()})
 				return
 			}
 		}
 		writeErr(w, err)
+		return
+	}
+	if presence {
+		writeJSON(w, 200, viewOf(st))
 		return
 	}
 	en, _ := l.owner(id)
@@ -386,13 +487,62 @@ func (l *Launcher) eventsList(w http.ResponseWriter, r *http.Request, all bool) 
 		if all {
 			return true
 		}
-		o, ok := l.owner(e.Session)
-		return ok && o.Namespace == me
+		// Access: ownerOf (ledger owner, else a verified opened_by), so grants reach chat- and MCP-opened
+		// sessions. Output shaping below (launcherEntries) deliberately keeps the ledger-only owner: only the
+		// ledgered launch owner gets the native ref. Do not unify the two.
+		o, ok := l.ownerOf(e.Session)
+		return ok && l.canOwner(me, o, false)
 	})
 	if evs == nil {
 		evs = []lifecycle.Entry{}
 	}
+	if all {
+		evs = presenceEntries(evs)
+	} else {
+		evs = l.launcherEntries(me, evs)
+	}
 	writeJSON(w, 200, map[string]any{"events": evs, "next": last, "epoch": l.journal.Epoch(), "missed": missed})
+}
+
+// Event redaction by reader (the journal itself is never changed):
+//   - the launch owner (the principal that launched the session, per the ledger) reads the event as recorded;
+//   - any other launch-API reader (a grantee) gets the transcript locator without its native session
+//     reference (the "#native=" fragment);
+//   - a presence reader additionally gets no principal, and a closing principal in actor reads "launcher"
+//     ("owner" and "system" are kept).
+
+// launcherEntries shapes entries for launch-API reader me.
+func (l *Launcher) launcherEntries(me string, evs []lifecycle.Entry) []lifecycle.Entry {
+	out := make([]lifecycle.Entry, len(evs))
+	for i, e := range evs {
+		if o, ok := l.owner(e.Session); !ok || o.Namespace != me {
+			e.TranscriptRef = withoutNativeRef(e.TranscriptRef)
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// presenceEntries shapes entries for a presence reader, who owns none of them.
+func presenceEntries(evs []lifecycle.Entry) []lifecycle.Entry {
+	out := make([]lifecycle.Entry, len(evs))
+	for i, e := range evs {
+		e.TranscriptRef = withoutNativeRef(e.TranscriptRef)
+		e.Principal = ""
+		if e.Actor != "" && e.Actor != "owner" && e.Actor != "system" {
+			e.Actor = "launcher"
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// withoutNativeRef keeps a transcript locator's host and log path and drops its fragment (#native=<ref>).
+func withoutNativeRef(ref string) string {
+	if j := strings.Index(ref, "#"); j >= 0 {
+		return ref[:j]
+	}
+	return ref
 }
 
 type openBody struct {
@@ -567,7 +717,7 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	}
 	// With a first turn the session is created held, the turn's text is resolved (a file from the
 	// planted work tree), and only then is the agent started: incomplete input fails before any process.
-	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Context: b.Context, Instance: true, SessionID: en.Session,
+	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Principal: VerifiedPrincipal(r.Context()), Context: b.Context, Instance: true, SessionID: en.Session,
 		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
 	if err != nil {
 		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
@@ -750,4 +900,118 @@ func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
 		return "", fmt.Errorf("first_turn.file %s is unreadable, empty or larger than 1 MiB", ft.File)
 	}
 	return string(b), nil
+}
+
+// backfillPrincipals records the launch ledger's namespace as the principal of sessions recorded
+// before Record.Principal existed (owners: session id -> namespace, from ledger.ReadLaunchOwners).
+// New runs it right after loading sessions.json, before any reattach, start or hook binding, and
+// persists the change durably (fsync); with nothing to backfill it fsyncs sessions.json and its directory
+// as found (syncSnapshot), so principals an earlier process wrote but never synced count only once synced. A persist failure is returned (New decides whether the host may
+// start) and stays on GET /health until a later persist succeeds; the backfilled principals are already
+// in memory, so any later successful persist makes them durable.
+//
+// It trusts the ledger namespace for records without a principal (legacy records). That is sound with the
+// stock libauth guard, which stamps a non-reserved principal id only after verifying it, so a namespace
+// other than "", "anonymous" and the auth-off operator (ValidPrincipal) only exists for a verified caller.
+// A custom guard that stamps non-reserved ids with Verified=false would break this: such a launch records
+// no Principal when it opens, but its namespace is promoted to Principal here at the next start.
+// TODO(follow-up): mark modern launches in the ledger so backfill only touches legacy records.
+func (h *Host) backfillPrincipals(owners map[string]string) error {
+	h.mu.Lock()
+	all := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		all = append(all, s)
+	}
+	h.mu.Unlock()
+	backfilled, skipped := 0, 0
+	for _, s := range all {
+		if s.record().Principal != "" {
+			continue
+		}
+		ns := owners[s.record().ID]
+		if !ValidPrincipal(ns) { // the shared provenance rule: never "", "anonymous" or the auth-off operator
+			skipped++ // no launch record (owner- or chat-opened) or no authenticated launcher
+			continue
+		}
+		s.update(func(r *Record) { r.Principal = ns })
+		backfilled++
+	}
+	var err error
+	if backfilled > 0 {
+		if err = h.persistDurable(); err != nil {
+			err = fmt.Errorf("principal backfill of %d sessions not durable: %s: %w", backfilled, h.storePath(), err)
+		} else {
+			h.log.Info("backfilled session principals from the launch ledger", "sessions", backfilled)
+		}
+	} else if err = h.syncSnapshot(); err != nil {
+		// Nothing to backfill, but the principals on disk may come from a snapshot an earlier process
+		// renamed into place and never synced: one sync per start before durable can be reported.
+		err = fmt.Errorf("principals on disk not durable: %s: %w", h.storePath(), err)
+	}
+	h.backfill.set(backfilled, skipped, err)
+	return err
+}
+
+// backfillState is the principal backfill outcome GET /health reports (principal_backfill), so a deploy
+// can check "principals durable" before it enables lifecycle_bindings.
+type backfillState struct {
+	mu         sync.Mutex
+	backfilled int
+	skipped    int
+	err        string // "" when durable
+}
+
+func (b *backfillState) set(backfilled, skipped int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.backfilled, b.skipped, b.err = backfilled, skipped, ""
+	if err != nil {
+		b.err = healthError(err)
+	}
+}
+
+// pending reports a backfill whose principals are not yet durable.
+func (b *backfillState) pending() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err != ""
+}
+
+// fail records the error of a durable retry that did not succeed.
+func (b *backfillState) fail(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.err = healthError(err)
+}
+
+// durableNow clears a pending backfill error after a durable (fsynced) persist; true if one was cleared.
+func (b *backfillState) durableNow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err == "" {
+		return false
+	}
+	b.err = ""
+	return true
+}
+
+// PrincipalBackfill is the backfill outcome: {backfilled, skipped, durable, error}.
+func (h *Host) PrincipalBackfill() map[string]any {
+	b := &h.backfill
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return map[string]any{"backfilled": b.backfilled, "skipped": b.skipped, "durable": b.err == "", "error": b.err}
+}
+
+// healthError names the failed write without absolute paths (GET /health needs no key).
+func healthError(err error) string {
+	var pe *os.PathError
+	var le *os.LinkError
+	switch {
+	case errors.As(err, &pe):
+		return "sessions.json not durable: " + pe.Op + " " + filepath.Base(pe.Path) + ": " + pe.Err.Error()
+	case errors.As(err, &le):
+		return "sessions.json not durable: " + le.Op + " " + filepath.Base(le.Old) + ": " + le.Err.Error()
+	}
+	return "sessions.json not durable"
 }

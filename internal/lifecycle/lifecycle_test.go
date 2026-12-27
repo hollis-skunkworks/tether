@@ -145,3 +145,51 @@ func TestFullQueueDropsInsteadOfBlocking(t *testing.T) {
 	close(release)
 	b.Close(2 * time.Second)
 }
+
+func TestSelectorsScopeHooksAndSubscribers(t *testing.T) {
+	b := New(Options{Log: quiet()})
+	sel := Selector(func(s Subject) bool { return s.Principal == "agent:ops/a" })
+	all, scoped := &rec{}, &rec{}
+	b.Subscribe("all", all)
+	b.SubscribeFor("scoped", scoped, sel, Started, Closed)
+	var mu sync.Mutex
+	var started []string
+	b.AddPreStartFor("scoped", PreStartFunc(func(_ context.Context, p PreStart) (map[string]string, error) {
+		mu.Lock()
+		started = append(started, p.Session)
+		mu.Unlock()
+		return map[string]string{"OPS_TOKEN_FILE": "/x/" + p.Session}, nil
+	}), sel)
+	// The caller-supplied context names an Ops principal; only the host-recorded Principal counts.
+	spoof := map[string]string{"principal": "agent:ops/a"}
+	var wg sync.WaitGroup
+	for i, who := range []string{"agent:ops/a", "agent:personal/b", "", "agent:ops/a"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := string(rune('a' + i))
+			env := b.PreStart(context.Background(), PreStart{Session: id, Principal: who, Context: spoof})
+			if (who == "agent:ops/a") != (len(env) == 1) {
+				t.Errorf("%q: env %v", who, env)
+			}
+			b.Emit(Event{Kind: Started, Session: id, Principal: who, Context: spoof, Incarnation: time.Unix(int64(i+1), 0)})
+			b.Emit(Event{Kind: Closed, Session: id, Principal: who, Context: spoof, Incarnation: time.Unix(int64(i+1), 0), Reason: ReasonClosed})
+		}()
+	}
+	wg.Wait()
+	b.Close(2 * time.Second)
+	if n := len(all.kinds()); n != 8 {
+		t.Fatalf("unselected subscriber got %d events", n)
+	}
+	for _, e := range scoped.ev {
+		if e.Principal != "agent:ops/a" {
+			t.Fatalf("scoped subscriber saw %q", e.Principal)
+		}
+	}
+	if n := len(scoped.kinds()); n != 4 {
+		t.Fatalf("scoped events: %d", n)
+	}
+	if len(started) != 2 {
+		t.Fatalf("pre-start ran for %v", started)
+	}
+}

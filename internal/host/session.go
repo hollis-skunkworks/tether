@@ -39,6 +39,17 @@ type Record struct {
 	// LaunchID and LaunchContext come from the open call of a launched session.
 	LaunchID      string            `json:"launch_id,omitempty"`
 	LaunchContext map[string]string `json:"launch_context,omitempty"`
+	// Principal is the authenticated launch-API principal that opened the session, recorded by the host
+	// from the guard (never from the request body or LaunchContext). It is what optional lifecycle
+	// hooks are bound to. Empty for owner-opened sessions.
+	Principal string `json:"principal,omitempty"`
+	// OpenedBy is the guard-verified tether.session principal whose owner or chat call opened the
+	// session (owner POST /seats/{seat}/sessions, or a seat send that opened one). It is taken from the
+	// request's authenticated principal, never from a body, and is empty for launches, background opens
+	// (mailbox, monitor) and records written before the field existed. It only names the owner that
+	// tether.launch_grants refer to for a session with no launch record; it is not the launch
+	// Principal and no lifecycle hook or binding reads it.
+	OpenedBy string `json:"opened_by,omitempty"`
 	// LaunchFacts are identifiers pre-start hooks recorded (for example token_jti).
 	LaunchFacts map[string]string `json:"launch_facts,omitempty"`
 	// Incarnation is when the current (or last) agent run started; it survives a host restart
@@ -171,7 +182,7 @@ var launchEnvName = regexp.MustCompile(`^TETHER_[A-Z][A-Z0-9_]{0,40}$`)
 func (s *session) event(kind lifecycle.Kind, reason string, mut func(*lifecycle.Event)) lifecycle.Event {
 	s.mu.Lock()
 	r := s.rec
-	e := lifecycle.Event{Kind: kind, Session: r.ID, Seat: r.Seat, LaunchID: r.LaunchID, Context: cloneContext(r.LaunchContext),
+	e := lifecycle.Event{Kind: kind, Session: r.ID, Seat: r.Seat, LaunchID: r.LaunchID, Context: cloneContext(r.LaunchContext), Principal: r.Principal,
 		Incarnation: r.Incarnation, Reason: reason, TranscriptRef: s.h.transcriptRef(r)}
 	s.mu.Unlock()
 	if mut != nil {
@@ -431,7 +442,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 	}
 	// Hooks (for example the per-launch token holder) add environment paths before the agent
 	// exists; a failing hook never fails the start.
-	for k, v := range s.h.cfg.Lifecycle.PreStart(context.Background(), lifecycle.PreStart{Session: rec.ID, Seat: rec.Seat, LaunchID: rec.LaunchID, Context: rec.LaunchContext, Resumed: rec.NativeRef != "", Facts: func(k, v string) { s.setFact(k, v) }}) {
+	for k, v := range s.h.cfg.Lifecycle.PreStart(context.Background(), lifecycle.PreStart{Session: rec.ID, Seat: rec.Seat, LaunchID: rec.LaunchID, Context: rec.LaunchContext, Principal: rec.Principal, Resumed: rec.NativeRef != "", Facts: func(k, v string) { s.setFact(k, v) }}) {
 		env = withDefaultEnv(env, k, v)
 	}
 	mcp, err := seat.MCPServers()

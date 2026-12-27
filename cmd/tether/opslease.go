@@ -11,6 +11,7 @@ import (
 	"github.com/hollis-labs/substrate/module"
 
 	"github.com/hollis-skunkworks/tether/internal/host"
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 	"github.com/hollis-skunkworks/tether/internal/opslease"
 )
 
@@ -50,6 +51,11 @@ func startOpsLease(ctx context.Context, app *module.App, h *host.Host) error {
 		return fmt.Errorf("ops_lease needs ops_actor (the session's own ops token)")
 	}
 	src := opsActorSource
+	sel, err := hookSelector(app, "ops-lease", true)
+	if err != nil {
+		return err
+	}
+	sel = both(opsActorSelector, sel)
 	always := map[string]bool{}
 	for _, seat := range s.AlwaysSeats {
 		always[seat] = true
@@ -57,7 +63,7 @@ func startOpsLease(ctx context.Context, app *module.App, h *host.Host) error {
 	hb, err := opslease.New(opslease.Config{
 		URL:      s.URL,
 		Interval: time.Duration(s.IntervalSeconds) * time.Second,
-		Active:   func() []string { return leaseTargets(liveStatuses(h), always) },
+		Active:   func() []string { return leaseTargets(selectedStatuses(liveStatuses(h), sel), always) },
 		TokenFile: func(id string) string {
 			c, _ := src()
 			return c.TokenFile(id)
@@ -89,6 +95,20 @@ func leaseTargets(sts []host.Status, always map[string]bool) []string {
 			out = append(out, st.ID)
 		case always[st.Seat] && st.PID != 0:
 			out = append(out, st.ID)
+		}
+	}
+	return out
+}
+
+// selectedStatuses keeps the sessions the lease hook is bound to.
+func selectedStatuses(sts []host.Status, sel lifecycle.Selector) []host.Status {
+	if sel == nil {
+		return sts
+	}
+	var out []host.Status
+	for _, st := range sts {
+		if selectsStatus(sel, st) {
+			out = append(out, st)
 		}
 	}
 	return out

@@ -220,7 +220,7 @@ a hold) remains for consumers that want in-place native replacement.
 
 - **Launch key scope.** `tether.launch` can run any configured adapter with caller-chosen `env`, `env_files`, `mcp_config`, `permission_mode` and host-local `workspace.source`/`resources[].source` paths, as the host user. Under the homelab posture that is the intended trust for a launcher such as Ops. Give the key only to trusted launchers; allowlisted roots are a follow-up.
 - **Shared uid.** Workspaces are private by mode, not by user: one agent can read another's files. `protection.enforced` stays `false`.
-- **Reads by other launchers.** `GET .../checkpoints` (handoff text included) and `.../turns` are readable by any `tether.launch` principal, like `GET /sessions/{id}`.
+- **API-level isolation only.** Launcher reads and controls follow the owning principal (see docs/launch-api.md, Isolation), but every agent still runs as the host's one OS user, so an agent or an operator with shell access can read other sessions' workspaces and runtime state. Separate OS users, containers or hosts are the only boundary against that.
 - **Run id after reattach.** A turn in flight across a host restart is published under a new run with an empty `active_run`. Interrupt it without `run_id`.
 - **Journal back-pressure.** If the journal subscriber's queue (256) overflows, events are dropped with a log line and no `missed` gap.
 - **Separate counts.** Admission counts ACP and terminal processes separately. `auto-` launch-ledger entries (launches without a `launch_id`) and staged file sets are not pruned yet.
@@ -347,14 +347,48 @@ Behavior changes for consumers (Ops, Chat Agent, router):
 | Standalone engine (compiled binary, fixture ACP and terminal, host restart, recovery, explicit unsupported) | `python3 scripts/engine_proof.py` |
 | Launch contract (Ops surface) | `python3 scripts/launch_contract_local.py` |
 | Substrate identity and scopes | `python3 scripts/smoke_substrate.py` |
+| Two consumers on one shared host (isolation, presence, Ops flows, hook bindings) | `python3 scripts/two_consumer_matrix.py [--evidence FILE]` |
+| Rollback (previous binary + restored config) | `python3 scripts/rollback_config_proof.py [--old-ref REF]` |
 
 ## Rollback
 
-Stop the host. Restore the previous binary and config. Start it again. Shims keep agents running
-across the swap.
+Until `lifecycle_bindings` is enabled, rollback is config plus binary only: stop the host, restore the
+backed-up config, then the previous binary, and start it again. Shims keep agents running across the swap.
+
+**Shared host with bindings enabled (a second consumer on the host).** The previous build ignores
+`lifecycle_bindings` and applies every hook to every session, including the second consumer's sessions
+it reattaches or starts. Before swapping binaries, in this order:
+
+1. **Checkpoint** each of the second consumer's open sessions: `POST /launch/v1/sessions/{id}/checkpoint`
+   with `{"handoff": "<what a successor needs>"}` (200, `checkpoint.id` in the response), using a launch
+   key that owns the session or holds a `control` grant on its owner. The owner can resume afterwards as a linked
+   successor (`predecessor {session, checkpoint}`, see [Changing model, provider or
+   machine](#changing-model-provider-or-machine)). A chat-opened session (the owner routes have no
+   checkpoint route): checkpoint it through the launch API using the opener's own launch-authorized
+   principal (a dual-scope key), or a launch key with a `control` grant on that opener. A `read` grant
+   alone gets 403. If neither is available, use the owner-handoff / loss-acceptance fallback: ask the
+   owner to capture its own handoff, or confirm the live state can be lost, then close. Terminal sessions
+   return 409 on checkpoint (unsupported, a separate case): use the same fallback.
+2. **Notify or ask** that consumer's owner. This step ends their live work; a rollback of a shared host
+   is not silent for Tachyon.
+3. **Close (archive)** those sessions: `DELETE /launch/v1/sessions/{id}` (204; an owner-opened session:
+   `DELETE /sessions/{id}` with the owner's key). Closing ends the agent and keeps the workspace, the
+   checkpoint and the evidence. Stop is NOT enough: a stopped session stays open, so the previous host can
+   reattach a surviving shim or start it again, and then applies every hook to it.
+4. **Restore** the backed-up config, then the previous binary, then restart the host.
+5. **Verify** that none of the second consumer's sessions came back with Ops hooks: no `actors/<id>`
+   under `ops_actor.state_root` and no process with `OPS_*` environment for any of them. Keep the second
+   consumer off this host until the upgrade is redone.
+
+Notes for either case:
 - The old binary ignores the new record fields and files.
+- Restoring the config is required, not optional. Config keys an older build does not know are refused at
+  startup (for example `tether.launch_grants`), except top-level blocks it never reads, such as `lifecycle_bindings`.
+  Those are silently ignored. See docs/launch-api.md, Isolation, and `scripts/rollback_config_proof.py`.
 - Seat-less sessions (`spec`) can't be started by the old binary because their label is not a
-  seat. Archive them before the rollback, or leave them stopped.
+  seat. Before a config-plus-binary rollback (bindings not enabled, or a single-consumer host), archive
+  them or leave them stopped. A second consumer's sessions on a shared host with bindings, seat-less or
+  not, must be closed (archived) by the ordered steps above: stop is never enough.
 - Launch-ledger lines written by the engine use `namespace` where the old reader expects
   `principal`, so the old binary does not dedupe a retry of a launch made after the upgrade.
   Avoid launches during the rollback window, or have Ops use a fresh `launch_id`.

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,7 +24,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /session-mcp/{id}", h.mcpProxy)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
-		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version})
+		writeJSON(w, 200, map[string]any{"ok": true, "host": host, "version": Version, "principal_backfill": h.PrincipalBackfill()})
 	})
 	mux.HandleFunc("GET /seats", func(w http.ResponseWriter, r *http.Request) {
 		v, err := h.seatsWithKind()
@@ -73,7 +74,7 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			return
 		}
 		result, err := h.SendToSeatOpts(r.Context(), r.PathValue("seat"), SendOpts{Text: body.Text, Session: body.Session, Queue: body.Queue,
-			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID})
+			Start: body.Start == nil || *body.Start, RequestID: body.ClientRequestID, OpenedBy: VerifiedPrincipal(r.Context())})
 		if errors.Is(err, ErrNoOpenSession) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "no_open_session", "message": "the seat has no open session and start is false"})
 			return
@@ -109,7 +110,8 @@ func (h *Host) SessionHandler(chatHandler http.Handler) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "message": "body: {runtime?, model?, effort?}"})
 			return
 		}
-		lo := LaunchOpts{}
+		// The guard-verified caller is recorded as opened_by, so a launch grant can name it as owner.
+		lo := LaunchOpts{OpenedBy: VerifiedPrincipal(r.Context())}
 		if body != (seats.Choice{}) {
 			lo.Choice = &body
 		}
@@ -311,4 +313,10 @@ func writeErr(w http.ResponseWriter, err error) {
 		code, status = "lease", http.StatusConflict
 	}
 	writeJSON(w, status, map[string]any{"code": code, "message": err.Error()})
+}
+
+// OpenSessionByCaller is OpenSession for an authenticated tool call (the MCP tether_session_launch): the
+// guard-verified principal on ctx, if any, is recorded as opened_by, the same rule as the owner routes.
+func (h *Host) OpenSessionByCaller(ctx context.Context, seatID string) (Status, error) {
+	return h.OpenSessionWith(ctx, seatID, LaunchOpts{OpenedBy: VerifiedPrincipal(ctx)})
 }

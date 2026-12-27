@@ -104,10 +104,20 @@ type Config struct {
 	// JournalDir, when set, keeps the lifecycle journal and the launch and turn ledgers durable
 	// there (default Root/data).
 	JournalDir string
+	// RequireDurablePrincipals (set when lifecycle_bindings is configured) makes New refuse to start
+	// when the principal backfill cannot be persisted: a reattach with an unbound principal would drop
+	// the bound hooks silently. Without it a persist failure is logged, reported on GET /health and
+	// retried by the next persist and the next start; every hook applies anyway (docs/lifecycle-bindings.md).
+	RequireDurablePrincipals bool
+	// syncFile is the test seam for fsync, copied to Host.syncFile (nil: (*os.File).Sync).
+	syncFile func(*os.File) error
 	// WorkspaceFactRoots are the absolute directories whose prepared sources GET
 	// /presence/v1/workspaces may report on (internal/wsfacts). Empty: the route answers 404
 	// not_configured.
 	WorkspaceFactRoots []string
+	// LaunchGrants are explicit cross-principal grants on the launch API (see LaunchGrant). Empty
+	// (default): a launcher reads and controls only the sessions it launched.
+	LaunchGrants []LaunchGrant
 }
 
 // Seat workspace modes.
@@ -135,11 +145,15 @@ type Host struct {
 	shapesMu sync.Mutex
 	shapes   map[string]string // seat -> shape, as of the last scan (routing.go reads it without disk access)
 
-	mu         sync.Mutex
-	sessions   map[string]*session
-	telMu      sync.Mutex
-	telClosed  bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
-	persistMu  sync.Mutex
+	mu        sync.Mutex
+	sessions  map[string]*session
+	telMu     sync.Mutex
+	telClosed bool // set by Shutdown under telMu: no telemetry write after Shutdown returns
+	persistMu sync.Mutex
+	backfill  backfillState // principal backfill outcome, for GET /health
+	// syncFile is fsync for the durable snapshot path (the file and its directory); nil is (*os.File).Sync.
+	// A test seam for injecting sync failures.
+	syncFile   func(*os.File) error
 	background sync.WaitGroup
 
 	answersStop chan struct{}
@@ -215,7 +229,7 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, fmt.Errorf("staging store: %w", err)
 	}
-	h := &Host{floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{},
+	h := &Host{syncFile: cfg.syncFile, floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{},
 		turns: turns, staging: staging}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
@@ -232,6 +246,18 @@ func New(cfg Config) (*Host, error) {
 		for _, r := range recs {
 			h.sessions[r.ID] = newSession(h, r)
 		}
+	}
+	// Principals of sessions recorded before Record.Principal existed, from the launch ledger (read
+	// only), before anything can reattach, start or bind a hook to them; durable or the host does not start.
+	owners, err := ledger.ReadLaunchOwners(filepath.Join(cfg.JournalDir, "launches.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("launch ledger: %w", err)
+	}
+	if err := h.backfillPrincipals(owners); err != nil {
+		if cfg.RequireDurablePrincipals {
+			return nil, fmt.Errorf("%w (lifecycle_bindings is configured, so the host does not start until %s is writable)", err, h.storePath())
+		}
+		h.log.Error("principal backfill not durable; serving, retried by the next persist and the next start", "err", err)
 	}
 	h.settleTurnsAfterRestart(len(cfg.Shim) > 0)
 	return h, nil
@@ -312,12 +338,19 @@ func (h *Host) persistMode(durable bool) error {
 	if err != nil {
 		return err
 	}
+	// While a principal backfill is not yet durable, every write takes the durable path: only a snapshot
+	// that is fsynced (file and directory) may clear the error GET /health reports.
+	pending := h.backfill.pending()
+	if pending {
+		durable = true
+	}
+	sync := h.syncer()
 	tmp := h.storePath() + ".tmp"
 	if durable {
 		var f *os.File
 		if f, err = os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
 			if _, err = f.Write(b); err == nil {
-				err = f.Sync()
+				err = sync(f)
 			}
 			err = errors.Join(err, f.Close())
 		}
@@ -330,13 +363,50 @@ func (h *Host) persistMode(durable bool) error {
 	if err == nil && durable {
 		var d *os.File
 		if d, err = os.Open(filepath.Dir(h.storePath())); err == nil {
-			err = errors.Join(d.Sync(), d.Close())
+			err = errors.Join(sync(d), d.Close())
 		}
 	}
 	if err != nil {
 		h.log.Error("persist sessions", "err", err)
+		if pending {
+			h.backfill.fail(err)
+		}
+		return err
 	}
-	return err
+	if pending && h.backfill.durableNow() {
+		h.log.Info("backfilled session principals are now durable")
+	}
+	return nil
+}
+
+func (h *Host) syncer() func(*os.File) error {
+	if h.syncFile != nil {
+		return h.syncFile
+	}
+	return (*os.File).Sync
+}
+
+// syncSnapshot fsyncs sessions.json and its directory as they are on disk. At start it makes a snapshot
+// durable that an earlier process renamed into place but could not sync (a failed directory sync after
+// the rename), so GET /health never reports principals durable that were never synced. No file: nothing
+// to sync.
+func (h *Host) syncSnapshot() error {
+	sync := h.syncer()
+	f, err := os.Open(h.storePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(sync(f), f.Close()); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(h.storePath()))
+	if err != nil {
+		return err
+	}
+	return errors.Join(sync(d), d.Close())
 }
 
 // Agents is chat.Config.Agents: a session id is the agent name.
@@ -516,6 +586,12 @@ func (h *Host) OpenSession(ctx context.Context, seatID string) (Status, error) {
 type LaunchOpts struct {
 	// LaunchID names the launch (Ops's launch id). Empty for an owner-opened session.
 	LaunchID string
+	// Principal is the host-verified launch-API principal (the guard's, via the ledger namespace). It is
+	// recorded on the session and travels with every lifecycle event. Empty: owner-opened.
+	Principal string
+	// OpenedBy is the guard-verified tether.session principal of an owner or chat open (Record.OpenedBy).
+	// Empty for launches and background opens.
+	OpenedBy string
 	// Context is small string facts about the launch (workstream_id, correlation_id). They are
 	// stored on the session record and given to the agent as TETHER_<NAME> environment variables.
 	Context map[string]string
@@ -646,7 +722,7 @@ func (h *Host) OpenSessionWith(ctx context.Context, seatID string, lo LaunchOpts
 	}
 	now := time.Now().UTC()
 	rec := Record{ID: id, Seat: seatID, CreatedAt: now, StrictResume: seat.RequireResume && lo.Spec == nil,
-		LaunchID: lo.LaunchID, LaunchContext: cloneContext(lo.Context),
+		LaunchID: lo.LaunchID, Principal: lo.Principal, OpenedBy: lo.OpenedBy, LaunchContext: cloneContext(lo.Context),
 		Unassigned: &Assignment{At: now, By: UnassignedByCreated},
 		Choice:     lo.Choice,
 		Spec:       lo.Spec, Workspace: ws, Predecessor: lo.Predecessor, PendingHandoff: lo.Handoff, HoldStart: lo.HoldStart}

@@ -31,7 +31,7 @@ func registerTools(app *module.App, h *host.Host) {
 			},
 		}, behavior)
 	}
-	register("tether_session_launch", "Open a session from a rendered seat launch description.", "seat", mcpsrv.Writes(), h.OpenSession)
+	register("tether_session_launch", "Open a session from a rendered seat launch description.", "seat", mcpsrv.Writes(), h.OpenSessionByCaller)
 	register("tether_session_status", "Read the current state of a session.", "session_id", mcpsrv.Reads("reads session state"), func(_ context.Context, id string) (host.Status, error) { return h.Status(id) })
 	register("tether_session_start", "Start or resume an existing session.", "session_id", mcpsrv.Writes(), func(_ context.Context, id string) (host.Status, error) { return h.Start(id) })
 	register("tether_session_stop", "Stop a running session.", "session_id", mcpsrv.Writes(), func(_ context.Context, id string) (host.Status, error) { return h.Stop(id) })

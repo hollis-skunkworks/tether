@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+- Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
+
+- **Lifecycle events are redacted per reader (fixes a leak that predates this release).** `GET /presence/v1/events`
+  served raw journal entries to every presence reader, including `transcript_ref` with `#native=<native session id>`.
+  This was already present on 0ba77a1, before launch isolation and lifecycle bindings, and is fixed here. Now:
+  presence events carry no native reference and no `principal` (no in-repo consumer reads it from presence), and a
+  closing principal in `actor` reads `launcher`. On `/launch/v1/events`, only the launching principal gets the
+  native reference; a grantee gets the locator without it. The journal and in-process hooks are unchanged.
+
+- **Principal backfill is durable and runs before reattach.** Sessions recorded before `principal` existed
+  take the launch ledger's namespace while the host loads `sessions.json`, before any agent is reattached,
+  and the change is written with fsync. If it cannot be written, a host with `lifecycle_bindings` refuses to
+  start (the error names `sessions.json`); without bindings it serves, logs the error and retries on the next
+  write and start. `GET /health` reports `principal_backfill: {backfilled, skipped, durable, error}`; check
+  `durable: true` before enabling bindings. Previously a failed write was ignored and the backfill ran after
+  reattach.
+
+- **Rollback restores the config with the binary.** An older build refuses to start with `tether.launch_grants`
+  (strict config) and silently ignores `lifecycle_bindings`, so redeploying the previous binary alone is not a
+  rollback. Migration order: upgrade without bindings first so principals backfill; add grants and presence keys
+  before relying on isolation; write `launch_grants` only together with the new binary. Until bindings are
+  enabled, rollback is config plus binary only; on a shared host with bindings, first checkpoint, notify and
+  close (archive) the second consumer's sessions (docs/engine.md, Rollback). Stopping them is not enough. Proofs:
+  `scripts/rollback_config_proof.py`, `scripts/two_consumer_matrix.py`.
+
+- **Launch grants reach owner- and chat-opened sessions (`opened_by`).** A session opened through `POST /seats/{seat}/sessions`,
+  a seat send that opens one, or the MCP tool `tether_session_launch` now records the guard-verified `tether.session` principal as `opened_by`. With no launch
+  record, the launch API treats that principal as the owner, so a `tether.launch_grants` entry naming it (for example
+  Tachyon's launch key granted `control` on its own session key) can read, send to and control the session. Nothing is
+  implicit; events of these sessions carry no native reference for any reader (only a ledgered launch owner gets it).
+  Background opens (mailbox, monitor), unauthenticated opens and records from before the upgrade stay unreachable. Lifecycle `principal` and `lifecycle_bindings` are unchanged. See docs/launch-api.md, Isolation.
+
+- **Grants and bindings need verified principals and enforce mode.** One provenance rule now decides the launch
+  `principal` and `opened_by`: only a principal the guard verified, never `anonymous` or the auth-off operator
+  `operator(off-mode)` (previously the launch principal took any non-empty id, including that synthetic one). It
+  applies when a principal is written, backfilled and matched. `tether.launch_grants` naming either id is refused.
+  A host with `launch_grants` or a `lifecycle_bindings` block refuses to start unless its auth guard is in enforce
+  mode (`launch_grants/lifecycle_bindings require auth enforce mode`). Launch replay is unchanged. See
+  docs/launch-api.md, Isolation (Provenance). An empty `lifecycle_bindings` block next to a configured
+  bindable hook is refused too, since it would silently turn Ops hooks off.
+
+- **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
+  `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,
+  guard-verified principals; other sessions get no actor, token paths, lease traffic or revoke. The session
+  record and every lifecycle event now carry the launching `principal`. No block: unchanged. See
+  `docs/lifecycle-bindings.md`.
+
+- **Known limitations and follow-ups (launch isolation, grants, lifecycle bindings).** Agreed with tether for
+  this release:
+  - `last_status` may carry an agent's resume-error text verbatim; if an agent puts its native session id there,
+    presence can show it. The scrub is deferred.
+  - The owner and chat routes have no checkpoint route. Checkpoint a chat-opened session through the launch API
+    using the opener's own launch-authorized principal (a dual-scope key), or a launch key with a `control` grant
+    on that opener. A `read` grant alone gets 403. If neither is available, use the owner-handoff /
+    loss-acceptance fallback (docs/engine.md, Rollback). Terminal sessions return 409 (separate case).
+  - The start-up backfill trusts the ledger namespace of legacy records, which assumes the stock libauth guard.
+    Follow-up: mark modern launches in the ledger.
+  - The `lifecycle_bindings` null check re-reads `SUBSTRATE_CONFIG`, so it assumes a stable regular file. It
+    follows Substrate's own map decode (merge keys included); for a file with keys that decode rejects, which
+    Substrate already refuses at start, it falls back to the key's YAML node as hardening of the helper.
+    Follow-up: Substrate's config module should keep explicit nulls, so the re-parse can be removed.
+  - Older builds ignore `lifecycle_bindings`: rolling back a shared host with bindings must first close (archive)
+    the second consumer's sessions (docs/engine.md, Rollback).
+  - Not in this release: chat isolation between two chat consumers on one host; OS-user and workspace isolation
+    (every session runs as the host's OS user); per-seat Tachyon launch keys on the pilot.
+  - CI follow-ups: `scripts/two_consumer_matrix.py` and `scripts/rollback_config_proof.py` are not yet in
+    `build.yml`. F6 (the matrix exit code on an unlisted KNOWN, an environment allowlist for fixtures) goes with
+    that, and GitHub CI's shallow checkout means the rollback proof needs a fetch-depth input on the Substrate
+    go-app-build test job.
+
 - **Choose the provider, model and effort per session (`runtime_choices` in `launch.json`).** A seat can list the
   runtimes it offers, the default first. `GET /seats` reports them, and `POST /seats/{seat}/sessions` takes
   `{runtime?, model?, effort?}`. The session records its choice (`choice`) and keeps it through restarts and
