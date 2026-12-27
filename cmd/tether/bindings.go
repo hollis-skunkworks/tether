@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -111,11 +112,19 @@ func loadBindings(app *module.App) (bindingSettings, bool, error) {
 	return b, true, nil
 }
 
-// nullBindingsInConfigFile reports a top-level `lifecycle_bindings` that is null in the SUBSTRATE_CONFIG
-// file (`lifecycle_bindings: null`, or a bare YAML key whose children were mis-indented). Substrate's
-// config module skips null top-level keys, so app.Config cannot tell such a block from an absent one,
-// and absent means "every hook, every session". The file has already been read and parsed by the config
-// module; it is parsed again here with the same YAML decoder, for this one key only.
+// nullBindingsInConfigFile reports a top-level `lifecycle_bindings` that is null or empty in the
+// SUBSTRATE_CONFIG file (`lifecycle_bindings: null`, `lifecycle_bindings: ""`, or a bare YAML key whose
+// children were mis-indented). Substrate's config module skips null top-level keys, so app.Config cannot
+// tell such a block from an absent one, and absent means "every hook, every session".
+//
+// This re-parse may only ADD that one refusal. It reads the same source as the config module
+// (SUBSTRATE_CONFIG; no variable, no file: nothing to check) and looks at the one key's YAML node without
+// decoding any other key. Anything else it cannot read (an unreadable or unparsable file, a document that
+// is not a mapping, odd types under other keys) is the config module's business: it is logged at debug
+// and the start continues.
+//
+// TODO(follow-up): substrate modules/config should preserve explicit nulls; remove this re-parse when it
+// does. The file is read twice, so this assumes a stable regular file.
 func nullBindingsInConfigFile() error {
 	path := os.Getenv("SUBSTRATE_CONFIG")
 	if path == "" {
@@ -123,14 +132,39 @@ func nullBindingsInConfigFile() error {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil // the config module reports an unreadable file
+		slog.Debug("lifecycle_bindings null check skipped: config file not readable", "err", err)
+		return nil
 	}
-	var top map[string]any
-	if yaml.Unmarshal(raw, &top) != nil {
-		return nil // and an unparsable one
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		slog.Debug("lifecycle_bindings null check skipped: config file not parsable", "path", path, "err", err)
+		return nil
 	}
-	if v, ok := top["lifecycle_bindings"]; ok && v == nil {
-		return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+	if len(doc.Content) == 0 {
+		return nil // an empty document has no key
+	}
+	top := doc.Content[0]
+	if top.Kind != yaml.MappingNode {
+		slog.Debug("lifecycle_bindings null check skipped: config file is not a mapping", "path", path)
+		return nil
+	}
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		k, v := top.Content[i], top.Content[i+1]
+		if k.Kind != yaml.ScalarNode || k.Value != "lifecycle_bindings" {
+			continue
+		}
+		if v.Kind == yaml.AliasNode && v.Alias != nil {
+			v = v.Alias
+		}
+		if v.Kind != yaml.ScalarNode {
+			continue // a mapping (the block) or anything else: loadBindings judges what the config module kept
+		}
+		switch {
+		case v.Tag == "!!null":
+			return fmt.Errorf("lifecycle_bindings is null in %s: remove the key to apply every hook to every session, or give it hooks", path)
+		case strings.TrimSpace(v.Value) == "":
+			return fmt.Errorf("lifecycle_bindings is empty in %s: remove the key to apply every hook to every session, or give it hooks", path)
+		}
 	}
 	return nil
 }
