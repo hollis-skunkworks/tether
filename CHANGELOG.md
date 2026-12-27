@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- **Owner and chat routes follow session ownership (T2).** `tether.session` keys (owner routes, `/chat/v1`, approvals, the `tether_session_*` MCP tools) now reach only sessions their principal owns (launch ledger owner or `opened_by`) or holds a `tether.launch_grants` grant on; others answer 404. Before, any session key reached every session on the host, so one consumer's chat key could read and steer another consumer's sessions on a shared engine. Unowned sessions and auth-off hosts behave as before. New `tether.owner_principals` names full-access operators. Give a consumer's chat key a grant on its own launch principal to see sessions it launched. See docs/launch-api.md, Isolation.
-
 - Launch API isolation: reads, seat send and controls follow the owning principal; explicit `launch_grants`; presence session view redacted. See docs/launch-api.md, Isolation.
 
 - **Lifecycle events are redacted per reader (fixes a leak that predates this release).** `GET /presence/v1/events`
