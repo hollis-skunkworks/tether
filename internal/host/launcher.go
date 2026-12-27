@@ -123,6 +123,9 @@ func (g LaunchGrant) Validate() error {
 	if g.Grantee == "" || g.Owner == "" || strings.ContainsAny(g.Grantee+g.Owner, "*?") {
 		return fmt.Errorf("%w: a launch grant names one grantee and one owner principal, no wildcard", ErrInvalid)
 	}
+	if !ValidPrincipal(g.Grantee) || !ValidPrincipal(g.Owner) {
+		return fmt.Errorf("%w: a launch grant names authenticated principals, not %q or %q", ErrInvalid, "anonymous", libauth.OffModePrincipalID)
+	}
 	if g.Grantee == g.Owner {
 		return fmt.Errorf("%w: a launch grant to the owner itself is meaningless", ErrInvalid)
 	}
@@ -141,7 +144,7 @@ func (l *Launcher) ownerOf(session string) (string, bool) {
 		return e.Namespace, true
 	}
 	if s := l.h.session(session); s != nil {
-		if by := s.record().OpenedBy; validOpener(by) {
+		if by := s.record().OpenedBy; ValidPrincipal(by) {
 			return by, true
 		}
 	}
@@ -203,15 +206,6 @@ func principalID(r *http.Request) string {
 		return p.ID
 	}
 	return "anonymous"
-}
-
-// verifiedPrincipal is the guard-authenticated principal only: "" when no guard authenticated the request
-// (the "anonymous" namespace of a local test is never a principal an integration hook can be bound to).
-func verifiedPrincipal(r *http.Request) string {
-	if p, ok := libauth.FromContext(r.Context()); ok && p.ID != "" {
-		return p.ID
-	}
-	return ""
 }
 
 // LauncherView is a session as a launcher sees it. It carries no credential, shim path, native
@@ -723,7 +717,7 @@ func (l *Launcher) launch(w http.ResponseWriter, r *http.Request, b openBody) {
 	}
 	// With a first turn the session is created held, the turn's text is resolved (a file from the
 	// planted work tree), and only then is the agent started: incomplete input fails before any process.
-	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Principal: verifiedPrincipal(r), Context: b.Context, Instance: true, SessionID: en.Session,
+	st, err := l.h.OpenSessionWith(r.Context(), b.Seat, LaunchOpts{LaunchID: launchID, Principal: VerifiedPrincipal(r.Context()), Context: b.Context, Instance: true, SessionID: en.Session,
 		Spec: b.Runtime, Workspace: wsReq, Predecessor: b.Predecessor, Handoff: b.Handoff, HoldStart: !start || b.FirstTurn != nil})
 	if err != nil {
 		_, _ = l.launches.Transition(me, launchID, ledger.LaunchFailed, err.Error())
@@ -927,7 +921,7 @@ func (h *Host) backfillPrincipals(owners map[string]string) error {
 			continue
 		}
 		ns := owners[s.record().ID]
-		if ns == "" || ns == "anonymous" {
+		if !ValidPrincipal(ns) { // the shared provenance rule: never "", "anonymous" or the auth-off operator
 			skipped++ // no launch record (owner- or chat-opened) or no authenticated launcher
 			continue
 		}

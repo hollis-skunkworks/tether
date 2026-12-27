@@ -197,6 +197,9 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: launch_grants: %w", err)
 		}
 	}
+	if err := requireEnforceForIsolation(app, cfg); err != nil {
+		return cfg, err
+	}
 	if cfg.allowedPeers, err = parseAllowedPeers(cfg.AllowedPeers); err != nil {
 		return cfg, err
 	}
@@ -408,4 +411,23 @@ func reattachProxyRoute(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// errIsolationNeedsEnforce refuses launch grants or lifecycle bindings on a host whose guard does not
+// enforce: in off or permissive mode a principal is not verified (off mode stamps a synthetic operator),
+// so neither a grant nor a binding can name who it applies to.
+var errIsolationNeedsEnforce = errors.New("launch_grants/lifecycle_bindings require auth enforce mode")
+
+// requireEnforceForIsolation refuses to start when tether.launch_grants is non-empty or a lifecycle_bindings
+// block is present and the auth guard is not in enforce mode (or there is none). Without either setting a
+// host starts in any mode.
+func requireEnforceForIsolation(app *module.App, cfg settings) error {
+	_, bindings := app.Config["lifecycle_bindings"]
+	if len(cfg.LaunchGrants) == 0 && !bindings {
+		return nil
+	}
+	if g := auth.Guard(app); g != nil && string(g.Mode()) == "enforce" {
+		return nil
+	}
+	return errIsolationNeedsEnforce
 }

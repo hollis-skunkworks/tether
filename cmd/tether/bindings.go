@@ -73,7 +73,9 @@ func hookSelector(app *module.App, name string, enabled bool) (lifecycle.Selecto
 	for _, p := range e.Principals {
 		set[p] = true
 	}
-	return func(s lifecycle.Subject) bool { return s.Principal != "" && set[s.Principal] }, nil
+	// Matched with the same provenance rule as written: a stored principal that is not a verified one
+	// (from an earlier build) selects nothing.
+	return func(s lifecycle.Subject) bool { return host.ValidPrincipal(s.Principal) && set[s.Principal] }, nil
 }
 
 func loadBindings(app *module.App) (bindingSettings, bool, error) {
@@ -104,7 +106,9 @@ func loadBindings(app *module.App) (bindingSettings, bool, error) {
 			return b, true, fmt.Errorf("lifecycle_bindings: hook %q needs at least one principal (remove the entry to turn it off)", name)
 		}
 		for _, p := range e.Principals {
-			if !principalRE.MatchString(p) || p == "anonymous" {
+			// principalRE already refuses the auth-off operator ("operator(off-mode)" has parentheses);
+			// host.ValidPrincipal is the shared provenance rule and refuses it and "anonymous" by name.
+			if !principalRE.MatchString(p) || !host.ValidPrincipal(p) {
 				return b, true, fmt.Errorf("lifecycle_bindings: hook %q has an invalid principal %q", name, p)
 			}
 		}

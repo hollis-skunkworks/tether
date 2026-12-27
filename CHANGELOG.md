@@ -32,6 +32,14 @@
   implicit; events of these sessions carry no native reference for any reader (only a ledgered launch owner gets it).
   Background opens (mailbox, monitor), unauthenticated opens and records from before the upgrade stay unreachable. Lifecycle `principal` and `lifecycle_bindings` are unchanged. See docs/launch-api.md, Isolation.
 
+- **Grants and bindings need verified principals and enforce mode.** One provenance rule now decides the launch
+  `principal` and `opened_by`: only a principal the guard verified, never `anonymous` or the auth-off operator
+  `operator(off-mode)` (previously the launch principal took any non-empty id, including that synthetic one). It
+  applies when a principal is written, backfilled and matched. `tether.launch_grants` naming either id is refused.
+  A host with `launch_grants` or a `lifecycle_bindings` block refuses to start unless its auth guard is in enforce
+  mode (`launch_grants/lifecycle_bindings require auth enforce mode`). Launch replay is unchanged. See
+  docs/launch-api.md, Isolation (Provenance).
+
 - **Bind optional lifecycle hooks to authenticated principals (`lifecycle_bindings`).** On a shared host,
   `ops_actor`, `ops_close`, `mailbox` and `ops_lease` can be limited to sessions launched by named,
   guard-verified principals; other sessions get no actor, token paths, lease traffic or revoke. The session

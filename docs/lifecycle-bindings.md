@@ -67,9 +67,11 @@ principal recorded on the event, so a delayed event is not re-judged by later st
 3. Only then admit the second consumer. Check: its session has no `actors/<id>` dir under `state_root`, no
    `OPS_*` env, and no warden calls in the holder log.
 
-Prerequisite not provided here: the principal must be one the guard authenticates (enforce mode, a key
-per consumer). On a host with no enforced guard every launch is anonymous and no binding can select it.
-A shared host without enforced per-consumer authentication must not be enabled.
+Prerequisite: the principal must be one the guard authenticates (enforce mode, a key per consumer). A host
+whose guard is in `off` or `permissive` mode refuses to start with a `lifecycle_bindings` block (or
+`tether.launch_grants`): `launch_grants/lifecycle_bindings require auth enforce mode`. Principals are recorded
+and matched only when verified, never `anonymous` or the auth-off operator `operator(off-mode)`, and a binding
+naming either is refused. Switch `auth.mode` to `enforce` before step 2.
 
 ## Rollback
 
