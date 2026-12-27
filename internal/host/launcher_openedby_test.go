@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,7 +45,8 @@ type openedByEnv struct {
 	bus     *lifecycle.Bus
 	owner   *httptest.Server // the tether.session owner routes
 	launch  *httptest.Server // /launch/v1
-	log     streamhub.Log    // the chat store outlives a restart, as the host's durable store does
+	journal *lifecycle.Journal
+	log     streamhub.Log // the chat store outlives a restart, as the host's durable store does
 	ctl     chat.Control
 	mu      sync.Mutex
 	pre     map[string]string // session -> principal seen by the pre-start hook
@@ -94,7 +96,7 @@ func (e *openedByEnv) start() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.h, e.svc, e.bus = h, svc, bus
+	e.h, e.svc, e.bus, e.journal = h, svc, bus, journal
 	e.owner = serveAs(t, h.SessionHandler(http.NotFoundHandler()))
 	e.launch = serveAs(t, l.Handler())
 	t.Cleanup(e.stop)
@@ -418,5 +420,100 @@ func TestOpenedByLeavesLifecyclePrincipalEmpty(t *testing.T) {
 	}
 	if e.pre[ops] != pLaunchO {
 		t.Errorf("launched pre-start principal %q", e.pre[ops])
+	}
+}
+
+// What a grantee reads from GET /launch/v1/events for a chat-opened session: the owner's events, exactly as
+// the journal holds them (the existing grantee semantics), with no launch principal or launch id, since
+// the session has none, and no opened_by (events do not carry it).
+//
+// TODO(TFR Worker worker.my5gkwrm0ce97d, presence redaction): the worker's rule is that an owner launch key
+// reading its own events keeps the transcript ref's #native= part, and a grantee gets no more than the
+// existing semantics give it. If that change redacts the native ref (or principal) for non-owner readers on
+// this route, update the transcript_ref assertion below to match: a grantee reaching a session through
+// opened_by is a grantee, not the owner.
+func TestOpenedByGranteeEventsOfChatOpenedSession(t *testing.T) {
+	e := newOpenedByEnv(t)
+	opened, _ := e.chatOpened()
+	// Let the agent start so the session has a native reference, then close it (a control grant may),
+	// so its Closed event carries the transcript ref.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if st, _ := e.h.Status(opened); st.NativeRef != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session never got a native reference")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if c, _ := e.asLauncher(pLaunchT, "DELETE", "/sessions/"+opened, ""); c != 204 {
+		t.Fatalf("close: %d", c)
+	}
+	var want []lifecycle.Entry
+	for {
+		all, _, _ := e.journal.Since(0, 500, nil)
+		want = want[:0]
+		closed := false
+		for _, en := range all {
+			if en.Session == opened {
+				want = append(want, en)
+				closed = closed || en.Kind == lifecycle.Closed
+			}
+		}
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closed event not journaled")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, who := range []string{pLaunchT, pReader} {
+		req, _ := http.NewRequest("GET", e.launch.URL+"/events?limit=500", nil)
+		req.Header.Set("X-Test-Principal", who)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Events []json.RawMessage `json:"events"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []json.RawMessage
+		sawNative := false
+		for _, raw := range body.Events {
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			if m["session"] != opened {
+				continue
+			}
+			got = append(got, raw)
+			for _, k := range []string{"principal", "launch_id", "opened_by"} {
+				if _, ok := m[k]; ok {
+					t.Errorf("%s: event %v carries %s", who, m["kind"], k)
+				}
+			}
+			if ref, _ := m["transcript_ref"].(string); strings.Contains(ref, "#native=") {
+				sawNative = true
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d events of the chat-opened session, journal has %d", who, len(got), len(want))
+		}
+		for i := range want {
+			w, _ := json.Marshal(want[i])
+			if string(w) != string(got[i]) {
+				t.Errorf("%s: event %d differs from the journal:\n got %s\nwant %s", who, i, got[i], w)
+			}
+		}
+		// Current semantics: a grantee's entry is the journal's, native transcript reference included.
+		if !sawNative {
+			t.Errorf("%s: no transcript_ref with #native= (current semantics pass it through)", who)
+		}
 	}
 }
