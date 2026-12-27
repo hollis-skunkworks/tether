@@ -313,3 +313,70 @@ func TestBackfillRetryClearsOnlyAfterSync(t *testing.T) {
 		t.Fatalf("an ordinary persist once durable: err %v, syncs %d (want the plain write)", err, syncs)
 	}
 }
+
+// A retry whose directory sync failed after the rename leaves principals on disk that were never synced.
+// A new process finds nothing to backfill, so New syncs sessions.json and its directory once before
+// durable can be reported: a failed startup sync is durable=false (unbound) or a refused start (bound),
+// a working one reports durable.
+func TestBackfillDurableAcrossRestartNeedsStartupSync(t *testing.T) {
+	boot, root := backfillFixture(t)
+	dirSyncFails := func(f *os.File) error {
+		if fi, err := f.Stat(); err == nil && fi.IsDir() {
+			return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO}
+		}
+		return f.Sync()
+	}
+	newHost := func(bound bool, sync func(*os.File) error) (*Host, error) {
+		return New(Config{BootRoot: boot, Root: root, RequireDurablePrincipals: bound, syncFile: sync,
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Adapters: map[string][]string{"claude": {os.Args[0], "-test.run=^$"}}})
+	}
+	// A failed backfill, then a retry whose directory sync fails after the rename.
+	tmp := blockSnapshot(t, root)
+	h, err := newHost(false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	h.syncFile = dirSyncFails
+	if err := h.persist(); err == nil {
+		t.Fatal("a retry whose directory sync failed reported success")
+	}
+	if got := onDiskPrincipal(t, root, "skills.old1"); got != backfillWho {
+		t.Fatalf("fixture: the rename should have made the principal visible on disk, got %q", got)
+	}
+	if hb := health(t, h); hb["durable"] != false {
+		t.Fatalf("health after the failed directory sync: %v", hb)
+	}
+	h.Shutdown()
+
+	// New process, directory sync still failing: unbound serves with durable=false, bound refuses.
+	h, err = newHost(false, dirSyncFails)
+	if err != nil {
+		t.Fatalf("an unbound host refused to start: %v", err)
+	}
+	hb := health(t, h)
+	if msg, _ := hb["error"].(string); hb["durable"] != false || hb["backfilled"] != float64(0) || !strings.Contains(msg, "sync") {
+		t.Fatalf("restart with a failing directory sync reports %v", hb)
+	}
+	h.Shutdown()
+	if h, err = newHost(true, dirSyncFails); err == nil {
+		h.Shutdown()
+		t.Fatal("a bound host started although sessions.json could not be synced")
+	} else if !strings.Contains(err.Error(), "sessions.json") {
+		t.Fatalf("refusal does not name sessions.json: %v", err)
+	}
+
+	// New process, sync working: durable only after its startup sync of the file and the directory.
+	syncs := 0
+	h, err = newHost(true, func(f *os.File) error { syncs++; return f.Sync() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown()
+	if hb := health(t, h); hb["durable"] != true || hb["error"] != "" || syncs < 2 {
+		t.Fatalf("restart with a working sync: syncs %d, health %v", syncs, hb)
+	}
+}

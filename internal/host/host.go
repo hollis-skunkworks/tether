@@ -109,6 +109,8 @@ type Config struct {
 	// the bound hooks silently. Without it a persist failure is logged, reported on GET /health and
 	// retried by the next persist and the next start; every hook applies anyway (docs/lifecycle-bindings.md).
 	RequireDurablePrincipals bool
+	// syncFile is the test seam for fsync, copied to Host.syncFile (nil: (*os.File).Sync).
+	syncFile func(*os.File) error
 	// WorkspaceFactRoots are the absolute directories whose prepared sources GET
 	// /presence/v1/workspaces may report on (internal/wsfacts). Empty: the route answers 404
 	// not_configured.
@@ -227,7 +229,7 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, fmt.Errorf("staging store: %w", err)
 	}
-	h := &Host{floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{},
+	h := &Host{syncFile: cfg.syncFile, floor: fl, surfaceKey: &surfaceKey{path: surfaceKeyPath(cfg)}, cfg: cfg, log: cfg.Logger, sessions: map[string]*session{},
 		turns: turns, staging: staging}
 	h.loadSeatNames()
 	_, _ = h.scan() // seat shapes for session routing, before the router's first tick
@@ -342,10 +344,7 @@ func (h *Host) persistMode(durable bool) error {
 	if pending {
 		durable = true
 	}
-	sync := h.syncFile
-	if sync == nil {
-		sync = (*os.File).Sync
-	}
+	sync := h.syncer()
 	tmp := h.storePath() + ".tmp"
 	if durable {
 		var f *os.File
@@ -378,6 +377,36 @@ func (h *Host) persistMode(durable bool) error {
 		h.log.Info("backfilled session principals are now durable")
 	}
 	return nil
+}
+
+func (h *Host) syncer() func(*os.File) error {
+	if h.syncFile != nil {
+		return h.syncFile
+	}
+	return (*os.File).Sync
+}
+
+// syncSnapshot fsyncs sessions.json and its directory as they are on disk. At start it makes a snapshot
+// durable that an earlier process renamed into place but could not sync (a failed directory sync after
+// the rename), so GET /health never reports principals durable that were never synced. No file: nothing
+// to sync.
+func (h *Host) syncSnapshot() error {
+	sync := h.syncer()
+	f, err := os.Open(h.storePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(sync(f), f.Close()); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(h.storePath()))
+	if err != nil {
+		return err
+	}
+	return errors.Join(sync(d), d.Close())
 }
 
 // Agents is chat.Config.Agents: a session id is the agent name.

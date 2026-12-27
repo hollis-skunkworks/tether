@@ -893,7 +893,8 @@ func (l *Launcher) firstTurnText(st Status, ft firstTurnBody) (string, error) {
 // backfillPrincipals records the launch ledger's namespace as the principal of sessions recorded
 // before Record.Principal existed (owners: session id -> namespace, from ledger.ReadLaunchOwners).
 // New runs it right after loading sessions.json, before any reattach, start or hook binding, and
-// persists the change durably (fsync). A persist failure is returned (New decides whether the host may
+// persists the change durably (fsync); with nothing to backfill it fsyncs sessions.json and its directory
+// as found (syncSnapshot), so principals an earlier process wrote but never synced count only once synced. A persist failure is returned (New decides whether the host may
 // start) and stays on GET /health until a later persist succeeds; the backfilled principals are already
 // in memory, so any later successful persist makes them durable.
 func (h *Host) backfillPrincipals(owners map[string]string) error {
@@ -923,6 +924,10 @@ func (h *Host) backfillPrincipals(owners map[string]string) error {
 		} else {
 			h.log.Info("backfilled session principals from the launch ledger", "sessions", backfilled)
 		}
+	} else if err = h.syncSnapshot(); err != nil {
+		// Nothing to backfill, but the principals on disk may come from a snapshot an earlier process
+		// renamed into place and never synced: one sync per start before durable can be reported.
+		err = fmt.Errorf("principals on disk not durable: %s: %w", h.storePath(), err)
 	}
 	h.backfill.set(backfilled, skipped, err)
 	return err
