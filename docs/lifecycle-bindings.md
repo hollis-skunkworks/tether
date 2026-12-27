@@ -48,6 +48,7 @@ principal recorded on the event, so a delayed event is not re-judged by later st
 
 ## Adoption (existing Ops host to shared host)
 
+0. Back up the config and the binary.
 1. Deploy this version with no `lifecycle_bindings`. At start the launcher copies the ledger namespace
    into `principal` on sessions recorded before this field existed (`backfillPrincipals`). Behaviour is
    unchanged. Restart once and let it finish.
@@ -62,7 +63,12 @@ A shared host without enforced per-consumer authentication must not be enabled.
 
 ## Rollback
 
-Remove `lifecycle_bindings` and restart: every hook returns to all sessions. The `principal` field on
+Within this version, remove `lifecycle_bindings` and restart: every hook returns to all sessions. To return
+to an older build, restore the backed-up pre-upgrade config together with the older binary
+(docs/launch-api.md, Isolation). An older build would refuse `tether.launch_grants`, and it ignores
+`lifecycle_bindings` (a top-level key it never reads), which applies every hook to every session again. So
+on a shared host, close or stop the other consumer's sessions first. `scripts/rollback_config_proof.py`
+shows both. The `principal` field on
 records is ignored by older builds (unknown JSON field); no data migration is needed either way. If a
 session was launched while bindings were on and had no hook, it keeps none after rollback until it is
 restarted (the holder starts at pre-start or reattach).

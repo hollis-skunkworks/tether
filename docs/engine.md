@@ -347,12 +347,16 @@ Behavior changes for consumers (Ops, Chat Agent, router):
 | Standalone engine (compiled binary, fixture ACP and terminal, host restart, recovery, explicit unsupported) | `python3 scripts/engine_proof.py` |
 | Launch contract (Ops surface) | `python3 scripts/launch_contract_local.py` |
 | Substrate identity and scopes | `python3 scripts/smoke_substrate.py` |
+| Rollback (previous binary + restored config) | `python3 scripts/rollback_config_proof.py [--old-ref REF]` |
 
 ## Rollback
 
 Stop the host. Restore the previous binary and config. Start it again. Shims keep agents running
 across the swap.
 - The old binary ignores the new record fields and files.
+- Restoring the config is required, not optional. Config keys an older build does not know are refused at
+  startup (for example `tether.launch_grants`), except top-level blocks it never reads, such as `lifecycle_bindings`.
+  Those are silently ignored. See docs/launch-api.md, Isolation, and `scripts/rollback_config_proof.py`.
 - Seat-less sessions (`spec`) can't be started by the old binary because their label is not a
   seat. Archive them before the rollback, or leave them stopped.
 - Launch-ledger lines written by the engine use `namespace` where the old reader expects
