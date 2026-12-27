@@ -159,6 +159,11 @@ transport. ACP sessions have no `resize` or raw input. Terminal sessions have no
 steer, checkpoint, native resume, restart or reboot. An unsupported operation answers
 `409 {code: "unsupported"}` and is never approximated.
 
+**A run the agent started itself** (`run_agent_*`: background work reporting back) takes no steer: ACP
+steering needs a prompt in flight, and the adapter answers `promptRequired`. Steer answers
+`409 agent_turn`; `now` is `409 run_active`. `queue` (or steer with `fallback: queue|interrupt`) delivers it
+as soon as that run ends.
+
 **Steering fallback (agy and other agents without ACP steering).** agy 1.6.4 answers
 `_session/steering` with `-32601 Method not found`, so `steer` is `unsupported` for it before and after
 its first start. A launcher that must redirect it sends `mode: steer` with `fallback: queue` (next turn)
