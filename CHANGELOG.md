@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Steer during an agent-started run is explicit.** A `run_agent_*` run (the agent's own turn after background work reports back) cannot take an ACP steer. Steer now answers `409 agent_turn` instead of `no_active_run`, and steer with `fallback: queue|interrupt` applies the fallback instead of failing.
+
 - **`consumer_by_principal`.** Maps an authenticated principal id to a consumer for calls without `X-Tether-Consumer`: opens are stamped and lists filtered as if the header were sent (the header wins). Guard log lines add `consumer_source`.
 
 - **Consumer guard `filter` mode.** `tether.consumer_guard: filter` refuses only an open with no consumer (`400 consumer_required`), filters lists and events to the `X-Tether-Consumer` header's consumer when present (no header: everything, logged; break glass: everything even with a header), and only logs session reads, sends and controls. A step between `log` and `enforce`.

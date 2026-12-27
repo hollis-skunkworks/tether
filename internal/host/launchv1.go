@@ -564,6 +564,8 @@ func sendErr(err error) (code string, status int, result string) {
 		return code, status, "refused"
 	case errors.Is(err, ErrInvalid):
 		return "invalid_request", http.StatusBadRequest, "refused"
+	case errors.Is(err, ErrAgentTurn):
+		return "agent_turn", http.StatusConflict, "refused"
 	case errors.Is(err, ErrNoActiveRun):
 		return "no_active_run", http.StatusConflict, "refused"
 	case errors.Is(err, ErrUnsupported):

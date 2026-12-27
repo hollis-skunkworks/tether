@@ -26,6 +26,11 @@ var ErrIncarnation = errors.New("incarnation mismatch")
 // ErrNoActiveRun: an interrupt named a run that is not the one in flight (or none is).
 var ErrNoActiveRun = errors.New("no such active run")
 
+// ErrAgentTurn: the run in flight is one the agent started by itself (background work reporting
+// back). ACP steering needs a prompt in flight, so it cannot take a steer; queue it (delivered as
+// soon as that run ends) or interrupt.
+var ErrAgentTurn = errors.New("agent_turn")
+
 // ErrUnsupported: the session's runtime cannot do what was asked.
 var ErrUnsupported = errors.New("unsupported")
 
@@ -139,7 +144,7 @@ func (h *Host) SteerOr(ctx context.Context, id, text, requestID, fallback string
 	s.mu.Lock()
 	t := s.cur
 	s.mu.Unlock()
-	if t != nil && s.canSteer() {
+	if t != nil && s.canSteer() && !t.agentStarted {
 		res, err = h.Steer(ctx, id, text, requestID)
 		return res, "", err
 	}
@@ -210,6 +215,10 @@ func (h *Host) Steer(ctx context.Context, id, text, turnID string) (SendResult, 
 	if !s.canSteer() {
 		h.turnMark(id, out.TurnID, ledger.TurnRefused, func(x *ledger.Turn) { x.Error = "refused: the agent does not support steering" })
 		return out, fmt.Errorf("%w: the agent did not advertise ACP steering", ErrUnsupported)
+	}
+	if t.agentStarted {
+		h.turnMark(id, out.TurnID, ledger.TurnRefused, func(x *ledger.Turn) { x.Error = "refused: the run is one the agent started itself; it takes no steer" })
+		return out, fmt.Errorf("%w: run %s is a turn the agent started itself (background work reporting back); ACP steering needs a prompt in flight. Queue it (delivered as soon as this run ends) or steer with fallback queue|interrupt", ErrAgentTurn, t.runID)
 	}
 	h.turnMark(id, out.TurnID, ledger.TurnDispatched, func(x *ledger.Turn) { x.RunID, x.Incarnation = t.runID, s.record().Incarnation })
 	ok, err := t.Steer(ctx, text)
