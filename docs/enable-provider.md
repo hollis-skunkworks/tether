@@ -28,12 +28,18 @@ launch request or capture raw provider output in a report.
 3. After review acceptance, take the service deploy slot, back up and verify the
    previous revision and settings, install the reviewed build and reload through
    the host supervisor. Check reattachment and repeat the private usage probe.
-   Keep hosts without successful checks out of routing.
+   Keep hosts without successful checks out of routing. To probe a branch before
+   deployment, from the repository root run
+   `TETHER_TEST_AGY_LOGIN_DIR="$HOME/.gemini/antigravity-cli" go test -count=1 ./internal/host -run '^TestAgyPrivateUsage$'`
+   as the signed-in service user with the service HOME. This prepares a local
+   private session and runs only `agy usage` in its environment.
 4. Under the Ops deploy slot back up policy.yaml and verify the backup. Keep
    `routing.providers.agy.enabled` false. Include the verified host in the
    provider's hosts and add a temporary kind restricted to that host, for example
    `agy-canary: {worker: {definition: worker, adapter: agy}, hosts: [agent-os-engine]}`.
-   Use one small research task tagged `ready` and `agy-canary`. A pinned role can
+   Copy the research kind's reviewer and empty `on_accept: []` into that example
+   and require cross-provider review. Use one small research task tagged
+   `ready` and `agy-canary` (only one kind tag). A pinned role can
    select a disabled provider. Leave normal kinds unpinned.
 5. Read the task's activity feed. Inspect the `worker.launched` event, session,
    host and `payload.routing` selection and usage. Check the actual research
