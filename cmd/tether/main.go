@@ -100,6 +100,7 @@ type settings struct {
 	Admission            host.Admission                  `json:"admission"`
 	SeatWorkspaces       string                          `json:"seat_workspaces"`
 	SeatWorkspaceExclude []string                        `json:"seat_workspace_exclude"`
+	AgyLoginDir          string                          `json:"agy_login_dir"`
 	RuntimeSeeds         map[string][]workspace.SeedFile `json:"runtime_seeds"`
 	WorkspaceRoot        string                          `json:"workspace_root"`
 	StagingRoot          string                          `json:"staging_root"`
@@ -239,7 +240,7 @@ func serve(ctx context.Context, app *module.App) error {
 		MaxConcurrent: cfg.MaxConcurrent, ShimDir: cfg.ShimDir,
 		Approvals: cfg.Approvals, AskSeats: cfg.AskSeats, Floor: cfg.Floor,
 		Admission: cfg.Admission, SeatWorkspaces: cfg.SeatWorkspaces, SeatWorkspaceExclude: cfg.SeatWorkspaceExclude,
-		RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
+		AgyLoginDir: cfg.AgyLoginDir, RuntimeSeeds: cfg.RuntimeSeeds, WorkspaceRoot: cfg.WorkspaceRoot, StagingRoot: cfg.StagingRoot,
 		SessionMCP: cfg.SessionMCP, WorkspaceFactRoots: cfg.WorkspaceFactRoots, LaunchGrants: cfg.LaunchGrants,
 		ConsumerGuard: cfg.ConsumerGuard, ConsumerByPrincipal: cfg.ConsumerByPrincipal,
 		// Auth off or permissive: launcher ownership is not enforced (policy, not auth); with enforce it is.

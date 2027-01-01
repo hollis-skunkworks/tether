@@ -421,7 +421,7 @@ func (s *session) start(rec Record, forTurn bool) error {
 	if err != nil {
 		return err
 	}
-	env = isolatedEnv(rec, seat.ACP.Adapter, env)
+	env = s.h.isolatedEnv(rec, seat.ACP.Adapter, env)
 	dir := workDir(rec, seat)
 	prof := profileFor(seat.ACP.Adapter)
 	env = withProfileEnv(env, prof)

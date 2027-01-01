@@ -98,6 +98,8 @@ type Config struct {
 	// runtime state). Seat-less launches are always private.
 	SeatWorkspaces       string
 	SeatWorkspaceExclude []string
+	// AgyLoginDir opts private Agy sessions into the host file login.
+	AgyLoginDir string
 	// RuntimeSeeds are host-local files planted in a private session's native runtime dir, per
 	// adapter (for example a Codex auth.json, linked so token refresh stays shared).
 	RuntimeSeeds map[string][]workspace.SeedFile
