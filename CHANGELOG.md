@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Launch stamping (realignment B2).** `context.task_id` and `context.role` (with `workstream_id`, `correlation_id`, `consumer`) reach the agent as `TETHER_TASK_ID`, `TETHER_ROLE`, `TETHER_WORKSTREAM_ID`, `TETHER_CORRELATION_ID`, `TETHER_CONSUMER`, and `GET /sessions` filters by `task_id=` and `role=`. Header values in a seat's `.mcp.json` may name `${TETHER_<NAME>:-default}`; the host expands them for ACP agents (Claude and Codex), so every MCP call can carry the launch's IDs. An unset name is an empty header, never a failed start.
+
 - **Steer during an agent-started run is explicit.** A `run_agent_*` run (the agent's own turn after background work reports back) cannot take an ACP steer. Steer now answers `409 agent_turn` instead of `no_active_run`, and steer with `fallback: queue|interrupt` applies the fallback instead of failing.
 
 - **`consumer_by_principal`.** Maps an authenticated principal id to a consumer for calls without `X-Tether-Consumer`: opens are stamped and lists filtered as if the header were sent (the header wins). Guard log lines add `consumer_source`.
