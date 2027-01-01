@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -136,6 +137,11 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 		if _, err := exec.LookPath("zstd"); err != nil {
 			return nil, fmt.Errorf("workspace gc: zstd is required: %w", err)
 		}
+		unlock, err := lockArchiveDir(opts.ArchiveDir)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 	}
 	wss, err := os.ReadDir(opts.Root)
 	if err != nil {
@@ -146,7 +152,10 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 	day := opts.Now.UTC().Format("20060102")
 	dayDir := filepath.Join(opts.ArchiveDir, day)
 	run := GCRunRecord{Started: opts.Now.UTC(), Root: opts.Root, IdleDays: int(opts.MinIdle / (24 * time.Hour)), Skipped: map[string]string{}}
-	busy := processCwds()
+	busy, err := processCwds()
+	if err != nil {
+		return nil, fmt.Errorf("workspace gc: cannot scan processes, refusing to continue: %w", err)
+	}
 	live := liveWorkspaces(opts.HostsDir)
 	var results []GCResult
 	mf := &manifestWriter{dir: dayDir, run: &run, apply: opts.Apply}
@@ -190,14 +199,14 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 			continue
 		}
 		rec, reason := archiveAndDelete(ctx, ws, e.Name(), res.Archive, snap, opts, mf)
-		res.Archive = rec.Archive
+		res.Archive, res.ArchiveBytes = rec.Archive, rec.ArchiveBytes
 		if reason != "" {
 			res.Reason = reason
 			run.Skipped[e.Name()] = reason
 			results = append(results, res)
 			continue
 		}
-		res.Action, res.ArchiveBytes = "deleted", rec.ArchiveBytes
+		res.Action = "deleted"
 		results = append(results, res)
 	}
 	if opts.Apply {
@@ -223,11 +232,6 @@ func archiveAndDelete(ctx context.Context, ws, name, final string, snap *wsSnaps
 		return rec, "archive dir: " + err.Error()
 	}
 	partial := final + ".partial"
-	if _, err := os.Lstat(final); err == nil { // a second run on the same day must not clobber an earlier archive
-		final = strings.TrimSuffix(final, ".tar.zst") + "-" + opts.Now.UTC().Format("150405") + ".tar.zst"
-		partial = final + ".partial"
-		rec.Archive = final
-	}
 	_ = os.Remove(partial)
 	fail := func(reason string) (GCArchiveRecord, string) {
 		_ = os.Remove(partial)
@@ -253,21 +257,42 @@ func archiveAndDelete(ctx context.Context, ws, name, final string, snap *wsSnaps
 	if err != nil {
 		return fail("re-walk failed: " + err.Error())
 	}
-	if !again.newest.Equal(snap.newest) {
-		return fail("workspace changed while it was being archived")
-	}
 	if want := again.total - again.excludedEntries() - len(again.special); want != entries {
 		return fail(fmt.Sprintf("archive has %d entries, workspace walk expects %d", entries, want))
 	}
 	if entries != len(snap.include) {
 		return fail(fmt.Sprintf("archive has %d entries, %d were written", entries, len(snap.include)))
 	}
-	if hasLive(liveWorkspaces(opts.HostsDir), ws, name) || inBusy(processCwds(), ws) {
+	if !again.newest.Equal(snap.newest) || !sameEntries(snap, again) {
+		return fail("workspace changed while it was being archived")
+	}
+	busy, perr := processCwds()
+	if perr != nil || hasLive(liveWorkspaces(opts.HostsDir), ws, name) || inBusy(busy, ws) {
 		return fail("workspace became live while it was being archived")
 	}
-	if err := os.Rename(partial, final); err != nil {
-		return fail("rename: " + err.Error())
+	// Publish without replacing anything: a link fails if the name exists, so an earlier archive (same
+	// workspace name, same day) is never overwritten; take the next free name instead.
+	base := strings.TrimSuffix(final, ".tar.zst")
+	published := false
+	for i := 0; i < 1000 && !published; i++ {
+		cand := final
+		if i == 1 {
+			cand = base + "-" + opts.Now.UTC().Format("150405") + ".tar.zst"
+		} else if i > 1 {
+			cand = fmt.Sprintf("%s-%s-%d.tar.zst", base, opts.Now.UTC().Format("150405"), i)
+		}
+		switch err := os.Link(partial, cand); {
+		case err == nil:
+			final, published = cand, true
+		case !errors.Is(err, fs.ErrExist):
+			return fail("publish: " + err.Error())
+		}
 	}
+	if !published {
+		return fail("publish: no free archive name")
+	}
+	rec.Archive = final
+	_ = os.Remove(partial)
 	if st, err := os.Stat(final); err == nil {
 		rec.ArchiveBytes = st.Size()
 	}
@@ -364,7 +389,7 @@ func walkWorkspace(ws string) (*wsSnapshot, error) {
 			return nil
 		}
 		cur = nil
-		if d.IsDir() && path != ws {
+		if d.IsDir() && path != ws && !inGit(rel) { // never exclude inside .git: refs/reflogs can live under such names
 			if why := excludeReason(path, d); why != "" {
 				s.exclusions = append(s.exclusions, GCExclusion{Path: rel, Reason: why, Entries: 1})
 				cur = &s.exclusions[len(s.exclusions)-1]
@@ -392,12 +417,16 @@ func walkWorkspace(ws string) (*wsSnapshot, error) {
 
 // ---- archive ----------------------------------------------------------------------------------------
 
-func writeArchive(ctx context.Context, ws, name, out string, snap *wsSnapshot) error {
+func writeArchive(ctx context.Context, ws, name, out string, snap *wsSnapshot) (retErr error) {
 	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: archive path is built by this tool
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if cerr := f.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 	cmd := exec.CommandContext(ctx, "zstd", "-q", "-T0", "-c")
 	cmd.Stdout = f
 	var stderr strings.Builder
@@ -596,14 +625,18 @@ func expireArchives(opts WorkspaceGCOptions) []string {
 
 // ---- liveness ---------------------------------------------------------------------------------------
 
-// liveWorkspaces returns the workspace paths of shim-host sessions whose host process is alive.
+// liveWorkspaces returns the workspace paths of shim-host sessions whose host process is alive. Anything it
+// cannot determine yields "?", which keeps every workspace.
 func liveWorkspaces(hostsDir string) []string {
 	if hostsDir == "" {
 		return nil
 	}
 	dirs, err := os.ReadDir(hostsDir)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if err != nil {
+		return []string{"?"}
 	}
 	var out []string
 	for _, d := range dirs {
@@ -611,7 +644,11 @@ func liveWorkspaces(hostsDir string) []string {
 			continue
 		}
 		p := filepath.Join(hostsDir, d.Name())
-		if len(pgrep("-f", "shim-host --launch "+filepath.Join(p, "launch.json"))) == 0 {
+		alive, err := shimHostRunning(filepath.Join(p, "launch.json"))
+		if err != nil {
+			return []string{"?"}
+		}
+		if !alive {
 			continue
 		}
 		var meta struct {
@@ -627,6 +664,20 @@ func liveWorkspaces(hostsDir string) []string {
 		out = append(out, meta.ID, meta.Workspace, meta.AuthDir)
 	}
 	return out
+}
+
+// shimHostRunning reports whether a shim-host is running for a launch descriptor. Unlike the package's pgrep seam,
+// "no match" (exit 1) is told apart from a failure to look (pgrep missing, /proc unreadable).
+func shimHostRunning(launch string) (bool, error) {
+	err := exec.Command("pgrep", "-f", "shim-host --launch "+launch).Run() //nolint:gosec // G204: fixed binary, descriptor path under the hosts dir
+	if err == nil {
+		return true, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
 }
 
 func hasLive(live []string, ws, name string) bool {
@@ -668,18 +719,32 @@ func evalExisting(p string) (string, error) {
 	}
 }
 
-func processCwds() []string {
+// processCwds lists every process's working directory. A process that exits mid-scan is ignored, and so is
+// one whose cwd is not readable to us (EACCES: other users', non-dumpable sshd children); any other failure means the scan is incomplete.
+func processCwds() ([]string, error) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	ents, _ := os.ReadDir("/proc")
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		if c, err := os.Readlink(filepath.Join("/proc", e.Name(), "cwd")); err == nil {
+		c, err := os.Readlink(filepath.Join("/proc", e.Name(), "cwd"))
+		if err == nil {
 			out = append(out, c)
+			continue
 		}
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			continue // root's, and non-dumpable privilege-separated children (sshd-session): never a worker agent
+		}
+		return nil, fmt.Errorf("pid %s: %w", e.Name(), err)
 	}
-	return out
+	return out, nil
 }
 
 // removeTree deletes a workspace, making read-only trees (Go module cache, chmod a-w checkouts) writable first.
@@ -691,4 +756,43 @@ func removeTree(p string) error {
 		return nil
 	})
 	return os.RemoveAll(p)
+}
+
+func inGit(rel string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+// sameEntries compares path, type, mode, size and mtime of every archived entry across two walks.
+func sameEntries(a, b *wsSnapshot) bool {
+	if len(a.include) != len(b.include) {
+		return false
+	}
+	for i := range a.include {
+		x, y := a.include[i], b.include[i]
+		if x.rel != y.rel || x.info.Mode() != y.info.Mode() || x.info.Size() != y.info.Size() || !x.info.ModTime().Equal(y.info.ModTime()) {
+			return false
+		}
+	}
+	return true
+}
+
+// lockArchiveDir serializes apply runs: two passes would share partial files, the manifest and retention.
+func lockArchiveDir(dir string) (func(), error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".workspace-gc.lock"), os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: lock file inside the archive dir
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // G115: fd fits an int
+		_ = f.Close()
+		return nil, fmt.Errorf("workspace gc: another run holds %s: %w", f.Name(), err)
+	}
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil //nolint:gosec // G115: fd fits an int
 }

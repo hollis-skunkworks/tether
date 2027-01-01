@@ -475,3 +475,82 @@ func TestGCSecondRunSameDayDoesNotClobber(t *testing.T) {
 		}
 	}
 }
+
+func TestGCDoesNotExcludeCacheNamesInsideDotGit(t *testing.T) {
+	f := newGCFixture(t)
+	repo := filepath.Join(f.ws("g"), "workroot")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "init", "-q", "-b", "main")
+	f.write(t, "g", "workroot/a.txt", "a")
+	gitIn(t, repo, "add", ".")
+	gitIn(t, repo, "commit", "-qm", "a")
+	gitIn(t, repo, "branch", "node_modules/topic") // ref lives at .git/refs/heads/node_modules/topic
+	f.age(t, "g")
+	res := f.run(t, true)["g"]
+	if res.Action != "deleted" || res.ExcludedB != 0 {
+		t.Fatalf("got %+v", res)
+	}
+	dest := f.restore(t, res)
+	if out := gitIn(t, filepath.Join(dest, "g", "workroot"), "branch", "--list", "node_modules/topic"); !strings.Contains(out, "node_modules/topic") {
+		t.Fatalf("branch lost: %q", out)
+	}
+}
+
+func TestGCApplyFailsClosedWhenLivenessCannotBeDetermined(t *testing.T) {
+	f := newGCFixture(t)
+	f.write(t, "w", "workroot/f", "f")
+	f.age(t, "w")
+	if err := os.WriteFile(filepath.Join(f.hosts, "x"), []byte("not a dir"), 0o600); err != nil { // unreadable-as-hosts is enough for ReadDir to succeed; use a file as the hosts dir instead
+		t.Fatal(err)
+	}
+	f.hosts = filepath.Join(f.hosts, "x")
+	res := f.run(t, true)["w"]
+	if res.Action != "skip" || !strings.Contains(res.Reason, "live") {
+		t.Fatalf("got %+v", res)
+	}
+	if _, err := os.Stat(f.ws("w")); err != nil {
+		t.Fatal("workspace was deleted")
+	}
+}
+
+func TestGCApplyRefusesWhenAnotherRunHoldsTheLock(t *testing.T) {
+	f := newGCFixture(t)
+	unlock, err := lockArchiveDir(f.archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	_, err = WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: f.root, ArchiveDir: f.archive, MinIdle: time.Hour, Apply: true})
+	if err == nil || !strings.Contains(err.Error(), "another run") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestGCPublishNeverReplacesAnExistingArchive(t *testing.T) {
+	f := newGCFixture(t)
+	day := filepath.Join(f.archive, f.now.UTC().Format("20060102"))
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"one.tar.zst", "one-" + f.now.UTC().Format("150405") + ".tar.zst"} {
+		if err := os.WriteFile(filepath.Join(day, n), []byte("earlier"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.write(t, "one", "f", "x")
+	f.age(t, "one")
+	res := f.run(t, true)["one"]
+	if res.Action != "deleted" {
+		t.Fatalf("got %+v", res)
+	}
+	for _, n := range []string{"one.tar.zst", "one-" + f.now.UTC().Format("150405") + ".tar.zst"} {
+		if b, _ := os.ReadFile(filepath.Join(day, n)); string(b) != "earlier" {
+			t.Errorf("%s was overwritten", n)
+		}
+	}
+	if !strings.Contains(res.Archive, "-2.tar.zst") {
+		t.Errorf("archive %s", res.Archive)
+	}
+}
