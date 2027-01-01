@@ -80,7 +80,7 @@ func sessionMCPVar(name string) bool {
 }
 
 // sessionMCPServers loads the host's session_mcp set for a session and expands ${VAR} (allowed names
-// only, from the session's environment) in commands, arguments, env values, URLs and headers. An
+// only, from the session's environment; ${NAME:-default} and the launch stamps may be absent, anything else strict) in commands, arguments, env values, URLs and headers. An
 // unknown or unset name is an error, so a server never starts with a half-built credential path.
 func (h *Host) sessionMCPServers(env []string) ([]seats.MCPServer, error) {
 	path := h.cfg.SessionMCP
@@ -102,8 +102,15 @@ func (h *Host) sessionMCPServers(env []string) ([]seats.MCPServer, error) {
 	var bad error
 	expand := func(s string) string {
 		return os.Expand(s, func(name string) string {
+			name, def, hasDef := strings.Cut(name, ":-") // ${NAME:-default}: the default stands in for an absent name
 			v, ok := vals[name]
 			if !ok || v == "" {
+				if hasDef {
+					return def
+				}
+				if isStampVar(name) { // a launch stamp (task, role, ...) may be absent: an empty header, never a failed start
+					return ""
+				}
 				if bad == nil {
 					bad = fmt.Errorf("session_mcp names ${%s}, which this session does not have", name)
 				}
