@@ -11,14 +11,14 @@ import (
 )
 
 func workspaceGCCommand(root *string) *cobra.Command {
-	var gone []string
+	var gone, allow []string
 	var idleDays int
 	var apply bool
 	cmd := &cobra.Command{
 		Use:   "workspace-gc",
 		Short: "Remove idle, fully backed-up checkouts of repositories that no longer exist",
 		Long: "Scans workspace_root for git checkouts whose CURRENT origin is one of the --gone repositories and removes a checkout only when it is idle, " +
-			"clean, not in use and every ref is present in that repository's backup. Report-only unless --apply. Only the checkout is removed.",
+			"clean, not in use, not part of a multi-worktree group, and every ref, HEAD and stash is present in that repository's independent backup. Report-only unless --apply. Only the checkout is removed.",
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			ws := filepath.Join(*root, "workspaces")
@@ -36,7 +36,7 @@ func workspaceGCCommand(root *string) *cobra.Command {
 			if len(repos) == 0 {
 				return fmt.Errorf("at least one --gone owner/repo=backup is required")
 			}
-			res, err := workerruntime.WorkspaceGC(c.Context(), workerruntime.WorkspaceGCOptions{Root: ws, Gone: repos, MinIdle: time.Duration(idleDays) * 24 * time.Hour, Apply: apply})
+			res, err := workerruntime.WorkspaceGC(c.Context(), workerruntime.WorkspaceGCOptions{Root: ws, Gone: repos, MinIdle: time.Duration(idleDays) * 24 * time.Hour, Apply: apply, AllowUntracked: allow})
 			if err != nil {
 				return err
 			}
@@ -47,6 +47,7 @@ func workspaceGCCommand(root *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVar(&gone, "gone", nil, "owner/repo=/path/to/bare/backup (repeatable)")
+	cmd.Flags().StringArrayVar(&allow, "allow-untracked", nil, "untracked-file pattern (e.g. '.claude/*') you assert is engine-planted and disposable; .mcp.json is built in, any other untracked file blocks removal")
 	cmd.Flags().IntVar(&idleDays, "idle-days", 30, "minimum days since the newest non-.git file changed")
 	cmd.Flags().BoolVar(&apply, "apply", false, "delete (default: report only)")
 	return cmd

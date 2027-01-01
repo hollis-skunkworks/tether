@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -19,7 +20,7 @@ import (
 // repository that holds a verified copy of everything a checkout could carry.
 type GoneRepo struct {
 	Slug   string // owner/repo, matched against the checkout's CURRENT origin
-	Backup string // bare repo; every local ref of a checkout must resolve here
+	Backup string // independent bare repo; every ref, HEAD and stash of a checkout must resolve here
 }
 
 // WorkspaceGCOptions configures one garbage-collection pass over a workspace root.
@@ -27,8 +28,12 @@ type WorkspaceGCOptions struct {
 	Root    string
 	Gone    []GoneRepo
 	MinIdle time.Duration
-	Apply   bool      // false = report only
-	Now     time.Time // zero = time.Now()
+	Apply   bool // false = report only
+	// AllowUntracked lists untracked-file patterns (path.Match, relative to the checkout; "dir/*" also
+	// covers everything below dir) the operator asserts are engine-planted and disposable. ".mcp.json",
+	// the only file the engine always plants, is built in. Any other untracked file blocks removal.
+	AllowUntracked []string
+	Now            time.Time // zero = time.Now()
 }
 
 // GCResult is the decision for one checkout.
@@ -42,19 +47,22 @@ type GCResult struct {
 
 const maxGCDepth = 8
 
-var harnessUntracked = map[string]bool{".claude/": true, ".mcp.json": true, ".agents/": true}
-
 // WorkspaceGC finds checkouts of gone repositories under opts.Root and removes
-// the ones that pass every check, re-evaluated at deletion time:
+// the ones that pass every check:
 //  1. the checkout's current origin is a configured gone repo (no saved list),
-//  2. its newest non-.git, non-node_modules file is older than MinIdle,
-//  3. no process has a working directory inside it,
-//  4. it holds no uncommitted or untracked work beyond harness files,
-//  5. every local ref, HEAD and stash resolves in the repo's backup,
-//  6. it contains no other git checkout that is not itself being removed.
+//  2. it is a standalone main repository: not a linked worktree or submodule,
+//     and no other worktree is registered against it (fail closed on errors),
+//  3. its newest non-.git, non-node_modules file is older than MinIdle,
+//  4. no process has a working directory inside it,
+//  5. it has no uncommitted work and no untracked file other than .mcp.json or
+//     an operator-allowed pattern (every untracked file is enumerated),
+//  6. every local ref, HEAD and stash entry resolves in an independent bare
+//     backup that lives outside the checkout and borrows no objects,
+//  7. it contains no other git checkout that is not itself being removed.
 //
-// Only the checkout directory is removed; unrelated workspace content is left
-// alone. A second pass finds nothing to do.
+// One plan is computed before anything is changed, in report and apply mode
+// alike; apply re-verifies the plan (narrowing only) and then removes exactly
+// that set. Only checkout directories are removed; a second pass finds nothing.
 func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, error) {
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("workspace gc: root must be an absolute path")
@@ -72,38 +80,70 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 		if !ws.IsDir() {
 			continue
 		}
-		var checkouts []string
-		collectCheckouts(filepath.Join(opts.Root, ws.Name()), 0, &checkouts)
-		// deepest first, so nested checkouts go before the checkout holding them
-		sort.Slice(checkouts, func(i, j int) bool { return len(checkouts[i]) > len(checkouts[j]) })
-		selected := map[string]bool{}
-		for _, p := range checkouts {
-			res, ok := evaluateCheckout(ctx, p, opts, busy, selected, checkouts)
-			if res.Action == "" {
-				continue
+		var all []string
+		collectCheckouts(filepath.Join(opts.Root, ws.Name()), 0, &all)
+		// deepest first, so nested checkouts are decided before the checkout holding them
+		sort.Slice(all, func(i, j int) bool { return len(all[i]) > len(all[j]) })
+		var gone []string
+		for _, p := range all {
+			if matchGone(opts.Gone, gitOut(ctx, p, "config", "--get", "remote.origin.url")) != nil {
+				gone = append(gone, p)
 			}
-			if ok {
-				selected[p] = true
+		}
+		plan := planFixpoint(ctx, gone, gone, all, opts, busy)
+		if opts.Apply {
+			plan = planFixpoint(ctx, gone, plan, all, opts, busy) // re-verify: may only narrow
+		}
+		inPlan := map[string]bool{}
+		for _, p := range plan {
+			inPlan[p] = true
+		}
+		for _, p := range gone {
+			res, ok := evaluateCheckout(ctx, p, opts, busy, inPlan, all)
+			if inPlan[p] {
+				res.Action = "delete"
 				if opts.Apply {
-					// re-check immediately before removal; never trust the earlier read
-					res2, ok2 := evaluateCheckout(ctx, p, opts, busy, selected, checkouts)
-					if !ok2 {
-						results = append(results, res2)
-						delete(selected, p)
-						continue
-					}
 					if err := removeCheckout(p); err != nil {
 						res.Action, res.Reason = "skip", "remove failed: "+err.Error()
-						delete(selected, p)
 					} else {
 						res.Action = "deleted"
 					}
 				}
+			} else if ok {
+				res.Action, res.Reason = "skip", "plan changed during verification"
 			}
 			results = append(results, res)
 		}
 	}
 	return results, nil
+}
+
+// planFixpoint returns the largest subset of start (deepest first) in which every
+// member passes evaluateCheckout given that same subset as "being removed".
+func planFixpoint(ctx context.Context, gone, start, all []string, opts WorkspaceGCOptions, busy []string) []string {
+	sel := map[string]bool{}
+	for _, p := range start {
+		sel[p] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, p := range gone {
+			if !sel[p] {
+				continue
+			}
+			if _, ok := evaluateCheckout(ctx, p, opts, busy, sel, all); !ok {
+				delete(sel, p)
+				changed = true
+			}
+		}
+	}
+	var out []string
+	for _, p := range gone {
+		if sel[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func collectCheckouts(dir string, depth int, out *[]string) {
@@ -129,15 +169,29 @@ func collectCheckouts(dir string, depth int, out *[]string) {
 	}
 }
 
+// evaluateCheckout decides one gone-repo checkout, pure with respect to the disk.
+// selected is the set being removed alongside it.
 func evaluateCheckout(ctx context.Context, p string, opts WorkspaceGCOptions, busy []string, selected map[string]bool, all []string) (GCResult, bool) {
 	res := GCResult{Path: p, Action: "skip"}
-	origin := gitOut(ctx, p, "config", "--get", "remote.origin.url")
-	gone := matchGone(opts.Gone, origin)
+	gone := matchGone(opts.Gone, gitOut(ctx, p, "config", "--get", "remote.origin.url"))
 	if gone == nil {
-		res.Action = "" // not ours: not even reported
+		res.Reason = "origin is no longer a gone repo"
 		return res, false
 	}
 	res.Slug = gone.Slug
+	if fi, err := os.Lstat(filepath.Join(p, ".git")); err != nil || !fi.IsDir() {
+		res.Reason = "linked worktree or submodule (.git is not a directory): group not checked"
+		return res, false
+	}
+	wt, err := gitRun(ctx, p, "worktree", "list", "--porcelain")
+	if err != nil {
+		res.Reason = "cannot list worktrees: " + err.Error()
+		return res, false
+	}
+	if n := strings.Count("\n"+wt, "\nworktree "); n != 1 {
+		res.Reason = fmt.Sprintf("%d worktrees registered against this repository: group not checked", n)
+		return res, false
+	}
 	newest, err := newestFile(p)
 	if err != nil {
 		res.Reason = "cannot scan: " + err.Error()
@@ -161,12 +215,16 @@ func evaluateCheckout(ctx context.Context, p string, opts WorkspaceGCOptions, bu
 			return res, false
 		}
 	}
-	if dirty := dirtyPaths(ctx, p); len(dirty) > 0 {
+	if dirty := dirtyPaths(ctx, p, opts.AllowUntracked, selected); len(dirty) > 0 {
 		res.Reason = fmt.Sprintf("uncommitted or untracked work (%d paths, e.g. %s)", len(dirty), dirty[0])
 		return res, false
 	}
 	if gone.Backup == "" {
 		res.Reason = "no backup configured"
+		return res, false
+	}
+	if why := backupProblem(ctx, p, gone.Backup); why != "" {
+		res.Reason = "backup unusable: " + why
 		return res, false
 	}
 	if missing := missingFromBackup(ctx, p, gone.Backup); missing != "" {
@@ -240,26 +298,83 @@ func newestFile(root string) (time.Time, error) {
 	return newest, err
 }
 
-func dirtyPaths(ctx context.Context, p string) []string {
-	out, err := gitRun(ctx, p, "status", "--porcelain")
+// dirtyPaths lists tracked changes and every individual untracked file that is not
+// known to be disposable. Untracked entries that are whole checkouts being removed
+// in the same plan do not count.
+func dirtyPaths(ctx context.Context, p string, allow []string, selected map[string]bool) []string {
+	out, err := gitRun(ctx, p, "status", "--porcelain", "-z", "--untracked-files=all")
 	if err != nil {
 		return []string{"git status failed"}
 	}
 	var dirty []string
-	for _, l := range strings.Split(out, "\n") {
-		if len(l) < 4 {
+	parts := strings.Split(out, "\x00")
+	for i := 0; i < len(parts); i++ {
+		e := parts[i]
+		if len(e) < 4 {
 			continue
 		}
-		path := l[3:]
-		if strings.HasPrefix(l, "?? ") && harnessUntracked[path] {
-			continue
+		code, path := e[:2], e[3:]
+		if code[0] == 'R' || code[0] == 'C' {
+			i++ // the original path follows as its own field
+		}
+		if code == "??" {
+			if disposable(path, allow) || selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
+				continue
+			}
 		}
 		dirty = append(dirty, path)
 	}
 	return dirty
 }
 
-// missingFromBackup returns the first object a checkout carries that the backup lacks.
+func disposable(path string, allow []string) bool {
+	if path == ".mcp.json" {
+		return true
+	}
+	for _, pat := range allow {
+		if ok, _ := pathpkg.Match(pat, path); ok {
+			return true
+		}
+		if strings.HasSuffix(pat, "/*") && strings.HasPrefix(path, strings.TrimSuffix(pat, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
+// backupProblem rejects a backup that is not an independent bare repository.
+func backupProblem(ctx context.Context, p, backup string) string {
+	b, err := filepath.EvalSymlinks(backup)
+	if err != nil {
+		return "not accessible"
+	}
+	src, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "cannot resolve checkout"
+	}
+	if b == src || strings.HasPrefix(b, src+string(os.PathSeparator)) {
+		return "backup lives inside the checkout being deleted"
+	}
+	if gitOut(ctx, b, "rev-parse", "--is-bare-repository") != "true" {
+		return "not a bare repository"
+	}
+	for _, f := range []string{"alternates", "http-alternates"} {
+		ap := gitOut(ctx, b, "rev-parse", "--git-path", "objects/info/"+f)
+		if !filepath.IsAbs(ap) {
+			ap = filepath.Join(b, ap)
+		}
+		if fi, err := os.Stat(ap); err == nil && fi.Size() > 0 {
+			return "borrows objects from another repository (" + f + ")"
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(b, "shallow")); err == nil && fi.Size() > 0 {
+		return "shallow"
+	}
+	return ""
+}
+
+// missingFromBackup returns the first object a checkout carries that the backup lacks:
+// every ref, HEAD and every stash entry (older stashes are reachable only from the reflog).
 func missingFromBackup(ctx context.Context, p, backup string) string {
 	var shas []string
 	refs, err := gitRun(ctx, p, "for-each-ref", "--format=%(objectname)")
@@ -267,6 +382,11 @@ func missingFromBackup(ctx context.Context, p, backup string) string {
 		return "git for-each-ref failed"
 	}
 	shas = append(shas, strings.Fields(refs)...)
+	stashes, err := gitRun(ctx, p, "stash", "list", "--format=%H")
+	if err != nil {
+		return "git stash list failed"
+	}
+	shas = append(shas, strings.Fields(stashes)...)
 	if head := gitOut(ctx, p, "rev-parse", "-q", "--verify", "HEAD"); head != "" {
 		shas = append(shas, head)
 	}

@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -166,5 +168,182 @@ func TestOriginSlug(t *testing.T) {
 		if got := originSlug(in); got != want {
 			t.Errorf("originSlug(%q)=%q want %q", in, got, want)
 		}
+	}
+}
+
+func keys(m map[string]GCResult, action string) []string {
+	var out []string
+	for p, r := range m {
+		if r.Action == action || (action == "delete" && r.Action == "deleted") {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func runGC(t *testing.T, root, backup string, apply bool, allow ...string) map[string]GCResult {
+	t.Helper()
+	res, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: root, Gone: []GoneRepo{{Slug: "hollis-labs/loom", Backup: backup}}, MinIdle: 30 * 24 * time.Hour, Apply: apply, AllowUntracked: allow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]GCResult{}
+	for _, r := range res {
+		m[r.Path] = r
+	}
+	return m
+}
+
+const goneOrigin = "git@github.com:hollis-labs/loom.git"
+
+// B1: a linked sibling worktree holds the only copy of a commit in the shared database.
+func TestWorkspaceGCKeepsLinkedWorktreeGroups(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	main := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, main, goneOrigin, backup, 50*24*time.Hour)
+	wt := filepath.Join(root, "ws", "wt")
+	git(t, main, "worktree", "add", "-q", "--detach", wt)
+	if err := os.WriteFile(filepath.Join(wt, "new.txt"), []byte("only copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, wt, "add", ".")
+	git(t, wt, "commit", "-qm", "only here")
+	for _, apply := range []bool{false, true} {
+		got := runGC(t, root, backup, apply)
+		if r := got[main]; r.Action != "skip" || !strings.Contains(r.Reason, "worktrees registered") {
+			t.Fatalf("apply=%v main: %+v", apply, r)
+		}
+	}
+	if out, err := exec.Command("git", "-C", wt, "log", "-1", "--format=%s").Output(); err != nil || strings.TrimSpace(string(out)) != "only here" {
+		t.Fatalf("sibling commit unreadable: %v %q", err, out)
+	}
+	// a linked checkout itself is never selected either
+	if got := runGC(t, root, backup, true); got[wt].Action == "deleted" || got[wt].Action == "delete" || !exists(wt) {
+		t.Fatalf("linked worktree selected: %+v", got[wt])
+	}
+}
+
+// B2: preview and apply approve the same set; an eligible nested clone does not change the outer decision between modes.
+func TestWorkspaceGCPreviewEqualsApplyForNestedCheckouts(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	old := 60 * 24 * time.Hour
+	outer := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, outer, goneOrigin, backup, old)
+	inner := filepath.Join(outer, "inner")
+	fixtureCheckout(t, inner, goneOrigin, backup, old)
+	outerOnly := filepath.Join(root, "ws2", "workroot")
+	fixtureCheckout(t, outerOnly, goneOrigin, backup, old)
+	live := filepath.Join(outerOnly, "live") // unbacked nested checkout => outer must stay
+	fixtureCheckout(t, live, goneOrigin, "", old)
+
+	prev := keys(runGC(t, root, backup, false), "delete")
+	applied := keys(runGC(t, root, backup, true), "delete")
+	if strings.Join(prev, ",") != strings.Join(applied, ",") {
+		t.Fatalf("preview %v != apply %v", prev, applied)
+	}
+	want := []string{inner, outer}
+	sort.Strings(want)
+	if strings.Join(prev, ",") != strings.Join(want, ",") {
+		t.Fatalf("plan %v want %v", prev, want)
+	}
+	if exists(inner) || !exists(outerOnly) || !exists(live) {
+		t.Fatalf("apply result wrong: inner=%v outerOnly=%v live=%v", exists(inner), exists(outerOnly), exists(live))
+	}
+	if n := len(keys(runGC(t, root, backup, true), "delete")); n != 0 {
+		t.Fatalf("replay selected %d", n)
+	}
+}
+
+// B3: every stash entry must be in the backup, and the backup must not borrow objects from the source.
+func TestWorkspaceGCBackupMustHoldStashesAndBeIndependent(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	for _, n := range []string{"one", "two"} {
+		f := filepath.Join(c, "a.txt")
+		if err := os.WriteFile(f, []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, c, "stash", "push", "-q")
+	}
+	_ = os.Chtimes(filepath.Join(c, "a.txt"), old, old)
+	git(t, c, "push", "-q", "-f", backup, "refs/stash:refs/backup/stash-tip") // tip only; the older entry is not in the backup
+	if r := runGC(t, root, backup, true)[c]; r.Action != "skip" || !strings.Contains(r.Reason, "not in backup") {
+		t.Fatalf("older stash not caught: %+v", r)
+	}
+	if !exists(c) {
+		t.Fatal("checkout removed with an unbacked stash")
+	}
+	// back up every stash entry: now eligible
+	for i, sha := range strings.Fields(string(mustOut(t, c, "stash", "list", "--format=%H"))) {
+		git(t, c, "push", "-q", backup, sha+":refs/backup/stash"+strconv.Itoa(i))
+	}
+	if r := runGC(t, root, backup, false)[c]; r.Action != "delete" {
+		t.Fatalf("fully backed-up stashes rejected: %+v", r)
+	}
+
+	// a --shared bare clone depends on the source's objects
+	shared := filepath.Join(t.TempDir(), "shared.git")
+	if out, err := exec.Command("git", "clone", "-q", "--bare", "--shared", c, shared).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if r := runGC(t, root, shared, true)[c]; r.Action != "skip" || !strings.Contains(r.Reason, "borrows objects") {
+		t.Fatalf("shared backup accepted: %+v", r)
+	}
+	// a backup inside the checkout is rejected
+	inside := filepath.Join(c, "backup.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", inside).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if r := runGC(t, root, inside, true)[c]; r.Action != "skip" {
+		t.Fatalf("in-tree backup accepted: %+v", r)
+	}
+	if !exists(c) {
+		t.Fatal("checkout removed")
+	}
+}
+
+func mustOut(t *testing.T, dir string, args ...string) []byte {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// B4: locally authored untracked files are never disposable; only .mcp.json and operator-allowed patterns are.
+func TestWorkspaceGCKeepsLocalUntrackedFiles(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	put := func(rel string) {
+		p := filepath.Join(c, rel)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, old, old)
+	}
+	put(".mcp.json")
+	put(".agents/skills/local/SKILL.md")
+	r := runGC(t, root, backup, true)[c]
+	if r.Action != "skip" || !strings.Contains(r.Reason, ".agents/skills/local/SKILL.md") {
+		t.Fatalf("local skill not protected: %+v", r)
+	}
+	if !exists(filepath.Join(c, ".agents/skills/local/SKILL.md")) {
+		t.Fatal("local file deleted")
+	}
+	// planted-only tree is removable: .mcp.json built in, .claude/* allowed by the operator
+	os.RemoveAll(filepath.Join(c, ".agents"))
+	put(".claude/settings.json")
+	if r := runGC(t, root, backup, false)[c]; r.Action != "skip" {
+		t.Fatalf("unallowed .claude accepted: %+v", r)
+	}
+	if r := runGC(t, root, backup, true, ".claude/*")[c]; r.Action != "deleted" {
+		t.Fatalf("allowed planted files blocked: %+v", r)
 	}
 }
