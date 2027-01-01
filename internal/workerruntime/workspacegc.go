@@ -1,74 +1,109 @@
 package workerruntime
 
 import (
-	"bytes"
+	"archive/tar"
+	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
-	pathpkg "path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// GoneRepo names a repository that no longer exists at its remote and the bare
-// repository that holds a verified copy of everything a checkout could carry.
-type GoneRepo struct {
-	Slug   string // owner/repo, matched against the checkout's CURRENT origin
-	Backup string // independent bare repo; every ref, HEAD and stash of a checkout must resolve here
-}
+// DefaultGCArchiveDir is where workspace-gc writes <YYYYMMDD>/<workspace>.tar.zst archives.
+const DefaultGCArchiveDir = "/srv/data/backups/archives/workers-gc"
 
-// WorkspaceGCOptions configures one garbage-collection pass over a workspace root.
+// gcTool marks manifests this tool wrote; retention only ever touches directories whose manifest carries it.
+const gcTool = "tether-worker workspace-gc"
+
+// WorkspaceGCOptions configures one archive-then-delete pass over a workspace root.
 type WorkspaceGCOptions struct {
-	Root    string
-	Gone    []GoneRepo
-	MinIdle time.Duration
-	Apply   bool // false = report only
-	// AllowUntracked lists untracked-or-ignored file patterns (path.Match, relative to the checkout;
-	// "dir/*" also covers everything below dir, "**/name" matches name at any depth) the operator asserts
-	// are engine-planted or disposable caches. There are no built-in exemptions: every untracked AND
-	// git-ignored file not matched by a pattern blocks removal.
-	AllowUntracked []string
-	Now            time.Time // zero = time.Now()
+	Root       string        // workspace_root; every directory directly below it is one workspace
+	ArchiveDir string        // default DefaultGCArchiveDir; must not be inside Root
+	HostsDir   string        // tether-worker hosts dir, used to find live sessions ("" = none)
+	MinIdle    time.Duration // idle = newest mtime anywhere in the tree is older than this
+	KeepDays   int           // archive retention; <=0 means 90
+	Apply      bool          // false = report only, nothing is written or removed
+	Now        time.Time     // zero = time.Now()
 }
 
-// GCResult is the decision for one checkout.
+// GCResult is the decision for one workspace.
 type GCResult struct {
-	Path     string
-	Slug     string
-	IdleDays int
-	Action   string // "delete", "deleted", "skip"
-	Reason   string
+	Workspace    string
+	Path         string
+	IdleDays     int
+	Action       string // "delete" (report), "deleted", "skip"
+	Bytes        int64  // regular-file bytes that go into the archive
+	ExcludedB    int64  // bytes of regenerable caches left out
+	ArchiveBytes int64  // size of the verified .tar.zst (apply only)
+	Archive      string // archive path (planned in report mode)
+	Reason       string // skip reason, or a note
 }
 
-const maxGCDepth = 8
+// GCExclusion is one regenerable cache left out of an archive.
+type GCExclusion struct {
+	Path    string `json:"path"` // relative to the workspace
+	Reason  string `json:"reason"`
+	Bytes   int64  `json:"bytes"`
+	Entries int    `json:"entries"`
+}
 
-// gcPlanHook is a test seam called between planning and the final verification pass.
-var gcPlanHook func()
+// GCArchiveRecord is one manifest entry.
+type GCArchiveRecord struct {
+	Workspace    string        `json:"workspace"`
+	Archive      string        `json:"archive"`
+	SourceBytes  int64         `json:"source_bytes"`
+	ArchiveBytes int64         `json:"archive_bytes"`
+	TarEntries   int           `json:"tar_entries"`
+	Newest       time.Time     `json:"newest_mtime"`
+	Excluded     []GCExclusion `json:"excluded"`
+	Skipped      []string      `json:"skipped_special,omitempty"`
+	Verified     bool          `json:"verified"`
+	Deleted      bool          `json:"deleted"`
+}
 
-// WorkspaceGC finds checkouts of gone repositories under opts.Root and removes
-// the ones that pass every check:
-//  1. the checkout's current origin is a configured gone repo (no saved list),
-//  2. it is a standalone main repository: not a linked worktree or submodule,
-//     and no other worktree is registered against it (fail closed on errors),
-//  3. its newest non-.git, non-node_modules file is older than MinIdle,
-//  4. no process has a working directory inside it,
-//  5. it has no uncommitted work and no untracked or git-ignored file other than
-//     an operator-allowed pattern (every such file is enumerated individually),
-//  6. every local ref, HEAD and stash entry resolves in an independent, complete
-//     (not shallow, not partial/promisor) bare backup that lives outside the
-//     checkout and borrows no objects, and every object reachable from those
-//     tips is present in it without lazy fetching,
-//  7. it contains no other git checkout that is not itself being removed.
+// GCRunRecord is one run inside manifest.json.
+type GCRunRecord struct {
+	Started  time.Time         `json:"started"`
+	Finished time.Time         `json:"finished"`
+	Root     string            `json:"root"`
+	IdleDays int               `json:"idle_days"`
+	Archives []GCArchiveRecord `json:"archives"`
+	Skipped  map[string]string `json:"skipped,omitempty"`
+	Expired  []string          `json:"expired_dirs,omitempty"`
+}
+
+// GCManifest is <archive-dir>/<date>/manifest.json; a date directory may hold several runs.
+type GCManifest struct {
+	Tool string        `json:"tool"`
+	Runs []GCRunRecord `json:"runs"`
+}
+
+// Test seams.
+var (
+	gcArchiveHook func(partial string) // called after the archive is written, before it is verified
+	gcDeleteHook  func(ws string)      // called after verification, before the final re-check
+)
+
+// WorkspaceGC archives every idle workspace whole and then deletes it.
 //
-// One plan is computed before anything is changed, in report and apply mode
-// alike; apply re-verifies the plan (narrowing only) and then removes exactly
-// that set. Only checkout directories are removed; a second pass finds nothing.
+// A workspace is idle when the newest mtime of anything in its tree (the directory itself, .git, caches,
+// symlinks, all of it) is older than MinIdle, no live shim-host session belongs to it and no process has a
+// working directory inside it. Idle workspaces are written to <ArchiveDir>/<YYYYMMDD>/<workspace>.tar.zst:
+// everything (.git, ignored and untracked files, rebase/merge/stash state, .scratch), except regenerable
+// caches (node_modules, the Go module and build caches, directories named .cache), which are listed with
+// their bytes in the date directory's manifest.json. The archive is verified (zstd -t, and the tar entry
+// count must equal the entries walked minus those excluded) and the tree must be unchanged before the
+// workspace is deleted. Anything that fails leaves the workspace in place. Report-only unless Apply.
+// Apply also expires archive date directories older than KeepDays that this tool wrote.
 func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, error) {
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("workspace gc: root must be an absolute path")
@@ -76,525 +111,563 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 	if opts.MinIdle < 0 {
 		return nil, fmt.Errorf("workspace gc: idle threshold must not be negative")
 	}
+	if opts.ArchiveDir == "" {
+		opts.ArchiveDir = DefaultGCArchiveDir
+	}
+	if opts.KeepDays <= 0 {
+		opts.KeepDays = 90
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
-	// canonicalize the root so checkout paths compare equal to /proc/<pid>/cwd (always symlink-free)
 	canon, err := filepath.EvalSymlinks(opts.Root)
 	if err != nil {
 		return nil, fmt.Errorf("workspace gc: cannot resolve root: %w", err)
 	}
 	opts.Root = canon
+	opts.ArchiveDir, err = filepath.Abs(opts.ArchiveDir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := evalExisting(opts.ArchiveDir); err == nil && within(opts.Root, resolved) {
+		return nil, fmt.Errorf("workspace gc: archive dir %s is inside the workspace root", opts.ArchiveDir)
+	}
+	if opts.Apply {
+		if _, err := exec.LookPath("zstd"); err != nil {
+			return nil, fmt.Errorf("workspace gc: zstd is required: %w", err)
+		}
+	}
 	wss, err := os.ReadDir(opts.Root)
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(wss, func(i, j int) bool { return wss[i].Name() < wss[j].Name() })
+
+	day := opts.Now.UTC().Format("20060102")
+	dayDir := filepath.Join(opts.ArchiveDir, day)
+	run := GCRunRecord{Started: opts.Now.UTC(), Root: opts.Root, IdleDays: int(opts.MinIdle / (24 * time.Hour)), Skipped: map[string]string{}}
 	busy := processCwds()
+	live := liveWorkspaces(opts.HostsDir)
 	var results []GCResult
-	for _, ws := range wss {
-		if !ws.IsDir() {
+	mf := &manifestWriter{dir: dayDir, run: &run, apply: opts.Apply}
+
+	for _, e := range wss {
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
+		if !e.IsDir() { // symlinks and files are never followed or removed
 			continue
 		}
-		var all []string
-		collectCheckouts(filepath.Join(opts.Root, ws.Name()), 0, &all)
-		// deepest first, so nested checkouts are decided before the checkout holding them
-		sort.Slice(all, func(i, j int) bool { return len(all[i]) > len(all[j]) })
-		var gone []string
-		for _, p := range all {
-			if matchGone(opts.Gone, gitOut(ctx, p, "config", "--get", "remote.origin.url")) != nil {
-				gone = append(gone, p)
-			}
-		}
-		sel := map[string]bool{}
-		for _, p := range planFixpoint(ctx, gone, gone, all, opts, busy) {
-			sel[p] = true
-		}
-		if gcPlanHook != nil {
-			gcPlanHook()
-		}
-		// Final verification pass, identical in preview and apply: every member is evaluated
-		// against the selected set; a failure removes it (and so may invalidate its parents)
-		// until the set is stable. Nothing is removed before this settles.
-		var final map[string]GCResult
-		var finalOK map[string]bool
-		for changed := true; changed; {
-			changed = false
-			final, finalOK = map[string]GCResult{}, map[string]bool{}
-			for _, p := range gone {
-				res, ok := evaluateCheckout(ctx, p, opts, busy, sel, all)
-				final[p], finalOK[p] = res, ok
-				if sel[p] && !ok {
-					delete(sel, p)
-					changed = true
-				}
-			}
-		}
-		for _, p := range gone {
-			res := final[p]
-			if sel[p] {
-				res.Action = "delete"
-				if opts.Apply {
-					if err := removeCheckout(p); err != nil {
-						res.Action, res.Reason = "skip", "remove failed: "+err.Error()
-					} else {
-						res.Action = "deleted"
-					}
-				}
-			} else if finalOK[p] {
-				res.Action, res.Reason = "skip", "plan changed during verification"
-			}
+		ws := filepath.Join(opts.Root, e.Name())
+		res := GCResult{Workspace: e.Name(), Path: ws, Action: "skip"}
+		res.Archive = filepath.Join(dayDir, e.Name()+".tar.zst")
+		snap, werr := walkWorkspace(ws, e.Name())
+		if werr != nil {
+			res.Reason = "walk failed: " + werr.Error()
 			results = append(results, res)
+			run.Skipped[e.Name()] = res.Reason
+			continue
+		}
+		res.Bytes, res.ExcludedB = snap.bytes, snap.excludedBytes()
+		idle := opts.Now.Sub(snap.newest)
+		res.IdleDays = int(idle / (24 * time.Hour))
+		switch {
+		case idle <= opts.MinIdle:
+			res.Reason = fmt.Sprintf("active: newest change %dd %dh ago (idle threshold %dd)", int(idle/(24*time.Hour)), int(idle%(24*time.Hour)/time.Hour), int(opts.MinIdle/(24*time.Hour)))
+		case hasLive(live, ws, e.Name()):
+			res.Reason = "live tether-worker session"
+		case inBusy(busy, ws):
+			res.Reason = "process with a working directory inside"
+		}
+		if res.Reason != "" {
+			results = append(results, res)
+			run.Skipped[e.Name()] = res.Reason
+			continue
+		}
+		if !opts.Apply {
+			res.Action = "delete"
+			results = append(results, res)
+			continue
+		}
+		rec, reason := archiveAndDelete(ctx, ws, e.Name(), res.Archive, snap, opts, mf)
+		res.Archive = rec.Archive
+		if reason != "" {
+			res.Reason = reason
+			run.Skipped[e.Name()] = reason
+			results = append(results, res)
+			continue
+		}
+		res.Action, res.ArchiveBytes = "deleted", rec.ArchiveBytes
+		results = append(results, res)
+	}
+	if opts.Apply {
+		run.Expired = expireArchives(opts)
+		if len(run.Archives) > 0 || len(run.Expired) > 0 || len(run.Skipped) > 0 {
+			run.Finished = time.Now().UTC()
+			if err := mf.save(); err != nil {
+				return results, err
+			}
 		}
 	}
 	return results, nil
 }
 
-// planFixpoint returns the largest subset of start (deepest first) in which every
-// member passes evaluateCheckout given that same subset as "being removed".
-func planFixpoint(ctx context.Context, gone, start, all []string, opts WorkspaceGCOptions, busy []string) []string {
-	sel := map[string]bool{}
-	for _, p := range start {
-		sel[p] = true
+// archiveAndDelete runs archive -> verify -> re-check -> delete for one workspace. A non-empty reason means
+// the workspace was kept.
+func archiveAndDelete(ctx context.Context, ws, name, final string, snap *wsSnapshot, opts WorkspaceGCOptions, mf *manifestWriter) (GCArchiveRecord, string) {
+	rec := GCArchiveRecord{Workspace: name, Archive: final, SourceBytes: snap.bytes, Newest: snap.newest.UTC(), Excluded: snap.exclusions, Skipped: snap.special}
+	if rec.Excluded == nil {
+		rec.Excluded = []GCExclusion{}
 	}
-	for changed := true; changed; {
-		changed = false
-		for _, p := range gone {
-			if !sel[p] {
-				continue
-			}
-			if _, ok := evaluateCheckout(ctx, p, opts, busy, sel, all); !ok {
-				delete(sel, p)
-				changed = true
-			}
-		}
+	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
+		return rec, "archive dir: " + err.Error()
 	}
-	var out []string
-	for _, p := range gone {
-		if sel[p] {
-			out = append(out, p)
-		}
+	partial := final + ".partial"
+	if _, err := os.Lstat(final); err == nil { // a second run on the same day must not clobber an earlier archive
+		final = strings.TrimSuffix(final, ".tar.zst") + "-" + opts.Now.UTC().Format("150405") + ".tar.zst"
+		partial = final + ".partial"
+		rec.Archive = final
 	}
-	return out
+	_ = os.Remove(partial)
+	fail := func(reason string) (GCArchiveRecord, string) {
+		_ = os.Remove(partial)
+		return rec, reason
+	}
+	if err := writeArchive(ctx, ws, name, partial, snap); err != nil {
+		return fail("archive failed: " + err.Error())
+	}
+	if gcArchiveHook != nil {
+		gcArchiveHook(partial)
+	}
+	entries, err := verifyArchive(ctx, partial)
+	if err != nil {
+		return fail("archive verification failed: " + err.Error())
+	}
+	rec.TarEntries = entries
+	// The workspace may have changed while it was being archived: walk it again and require the same newest
+	// mtime and an entry count that matches the archive exactly (walked minus excluded).
+	if gcDeleteHook != nil {
+		gcDeleteHook(ws)
+	}
+	again, err := walkWorkspace(ws, name)
+	if err != nil {
+		return fail("re-walk failed: " + err.Error())
+	}
+	if !again.newest.Equal(snap.newest) {
+		return fail("workspace changed while it was being archived")
+	}
+	if want := again.total - again.excludedEntries() - len(again.special); want != entries {
+		return fail(fmt.Sprintf("archive has %d entries, workspace walk expects %d", entries, want))
+	}
+	if entries != len(snap.include) {
+		return fail(fmt.Sprintf("archive has %d entries, %d were written", entries, len(snap.include)))
+	}
+	if hasLive(liveWorkspaces(opts.HostsDir), ws, name) || inBusy(processCwds(), ws) {
+		return fail("workspace became live while it was being archived")
+	}
+	if err := os.Rename(partial, final); err != nil {
+		return fail("rename: " + err.Error())
+	}
+	if st, err := os.Stat(final); err == nil {
+		rec.ArchiveBytes = st.Size()
+	}
+	rec.Verified = true
+	mf.add(rec) // the record exists before anything is deleted
+	if err := mf.save(); err != nil {
+		return rec, "manifest: " + err.Error() // archive is kept, workspace is kept
+	}
+	if err := removeTree(ws); err != nil {
+		return rec, "archived, but remove failed: " + err.Error()
+	}
+	mf.markDeleted(name)
+	_ = mf.save()
+	rec.Deleted = true
+	return rec, ""
 }
 
-func collectCheckouts(dir string, depth int, out *[]string) {
-	if depth > maxGCDepth {
-		return
+// ---- walking ----------------------------------------------------------------------------------------
+
+type gcEntry struct {
+	rel  string // path relative to the workspace ("." for the root)
+	info fs.FileInfo
+}
+
+type wsSnapshot struct {
+	include    []gcEntry
+	exclusions []GCExclusion
+	special    []string // sockets: not archivable, not data
+	total      int      // every entry walked (root included), excluded ones too
+	bytes      int64    // regular-file bytes included
+	newest     time.Time
+}
+
+func (s *wsSnapshot) excludedBytes() (n int64) {
+	for _, e := range s.exclusions {
+		n += e.Bytes
 	}
-	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-		*out = append(*out, dir)
+	return
+}
+
+func (s *wsSnapshot) excludedEntries() (n int) {
+	for _, e := range s.exclusions {
+		n += e.Entries
 	}
-	ents, err := os.ReadDir(dir)
+	return
+}
+
+// excludeReason says why a directory is a regenerable cache ("" = keep it).
+func excludeReason(path string, d fs.DirEntry) string {
+	switch d.Name() {
+	case "node_modules":
+		return "node_modules"
+	case ".cache":
+		return ".cache"
+	case "go-build":
+		return "Go build cache (GOCACHE)"
+	case "mod":
+		if filepath.Base(filepath.Dir(path)) == "pkg" {
+			if st, err := os.Stat(filepath.Join(path, "cache")); err == nil && st.IsDir() {
+				return "Go module cache (GOMODCACHE)"
+			}
+		}
+	}
+	for _, env := range []string{"GOMODCACHE", "GOCACHE"} {
+		if v := os.Getenv(env); v != "" && filepath.Clean(v) == path {
+			return env
+		}
+	}
+	return ""
+}
+
+// walkWorkspace lists every entry below ws once, applying the exclusions. Any error fails closed.
+func walkWorkspace(ws, name string) (*wsSnapshot, error) {
+	s := &wsSnapshot{}
+	var cur *GCExclusion
+	err := filepath.WalkDir(ws, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		s.total++
+		if info.ModTime().After(s.newest) {
+			s.newest = info.ModTime()
+		}
+		rel, _ := filepath.Rel(ws, path)
+		if cur != nil && (rel == cur.Path || strings.HasPrefix(rel, cur.Path+string(filepath.Separator))) {
+			cur.Entries++
+			if info.Mode().IsRegular() {
+				cur.Bytes += info.Size()
+			}
+			return nil
+		}
+		cur = nil
+		if d.IsDir() && path != ws {
+			if why := excludeReason(path, d); why != "" {
+				s.exclusions = append(s.exclusions, GCExclusion{Path: rel, Reason: why, Entries: 1})
+				cur = &s.exclusions[len(s.exclusions)-1]
+				return nil
+			}
+		}
+		if info.Mode()&fs.ModeSocket != 0 {
+			s.special = append(s.special, rel)
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			s.bytes += info.Size()
+		}
+		s.include = append(s.include, gcEntry{rel: rel, info: info})
+		return nil
+	})
 	if err != nil {
-		return
+		return nil, err
 	}
+	if s.newest.IsZero() {
+		return nil, errors.New("no entries")
+	}
+	return s, nil
+}
+
+// ---- archive ----------------------------------------------------------------------------------------
+
+func writeArchive(ctx context.Context, ws, name, out string, snap *wsSnapshot) error {
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cmd := exec.CommandContext(ctx, "zstd", "-q", "-T0", "-c")
+	cmd.Stdout = f
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(in, 1<<20)
+	werr := writeTar(tar.NewWriter(bw), ws, name, snap, bw)
+	_ = in.Close()
+	if cerr := cmd.Wait(); cerr != nil && werr == nil {
+		werr = fmt.Errorf("zstd: %v: %s", cerr, strings.TrimSpace(stderr.String()))
+	}
+	if werr != nil {
+		return werr
+	}
+	return f.Sync()
+}
+
+func writeTar(tw *tar.Writer, ws, name string, snap *wsSnapshot, bw *bufio.Writer) error {
+	for _, e := range snap.include {
+		full := ws
+		arc := name
+		if e.rel != "." {
+			full = filepath.Join(ws, e.rel)
+			arc = name + "/" + filepath.ToSlash(e.rel)
+		}
+		link := ""
+		if e.info.Mode()&fs.ModeSymlink != 0 {
+			l, err := os.Readlink(full)
+			if err != nil {
+				return err
+			}
+			link = l
+		}
+		hdr, err := tar.FileInfoHeader(e.info, link)
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.rel, err)
+		}
+		hdr.Name = arc
+		if e.info.IsDir() {
+			hdr.Name += "/"
+		}
+		hdr.Format = tar.FormatPAX
+		hdr.Uname, hdr.Gname = "", ""
+		if err := tw.WriteHeader(hdr); err != nil {
+			return fmt.Errorf("%s: %w", e.rel, err)
+		}
+		if e.info.Mode().IsRegular() {
+			src, err := os.Open(full)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(tw, src) // a size change mid-read makes tar fail: the workspace is kept
+			src.Close()
+			if cerr != nil {
+				return fmt.Errorf("%s: %w", e.rel, cerr)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return bw.Flush()
+}
+
+// verifyArchive runs `zstd -t` and then reads the whole decompressed tar, returning the number of entries.
+func verifyArchive(ctx context.Context, path string) (int, error) {
+	if out, err := exec.CommandContext(ctx, "zstd", "-t", "-q", path).CombinedOutput(); err != nil {
+		return 0, fmt.Errorf("zstd -t: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	cmd := exec.CommandContext(ctx, "zstd", "-dc", "-q", path)
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	n := 0
+	tr := tar.NewReader(bufio.NewReaderSize(pipe, 1<<20))
+	var rerr error
+	for {
+		_, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			rerr = err
+			break
+		}
+		n++
+	}
+	_, _ = io.Copy(io.Discard, pipe)
+	if err := cmd.Wait(); err != nil && rerr == nil {
+		rerr = err
+	}
+	return n, rerr
+}
+
+// ---- manifest ---------------------------------------------------------------------------------------
+
+type manifestWriter struct {
+	dir   string
+	run   *GCRunRecord
+	apply bool
+}
+
+func (m *manifestWriter) add(r GCArchiveRecord) { m.run.Archives = append(m.run.Archives, r) }
+
+func (m *manifestWriter) markDeleted(name string) {
+	for i := range m.run.Archives {
+		if m.run.Archives[i].Workspace == name {
+			m.run.Archives[i].Deleted = true
+		}
+	}
+}
+
+// save rewrites manifest.json with every earlier run on this date plus the current one.
+func (m *manifestWriter) save() error {
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(m.dir, "manifest.json")
+	mf := GCManifest{Tool: gcTool}
+	if b, err := os.ReadFile(path); err == nil {
+		var old GCManifest
+		if json.Unmarshal(b, &old) == nil && old.Tool == gcTool {
+			for _, r := range old.Runs {
+				if !r.Started.Equal(m.run.Started) {
+					mf.Runs = append(mf.Runs, r)
+				}
+			}
+		}
+	}
+	mf.Runs = append(mf.Runs, *m.run)
+	b, err := json.MarshalIndent(mf, "", " ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// expireArchives removes <ArchiveDir>/<YYYYMMDD> directories older than KeepDays that this tool created
+// (their manifest says so) and only the files that manifest records (plus its own report files).
+func expireArchives(opts WorkspaceGCOptions) []string {
+	ents, err := os.ReadDir(opts.ArchiveDir)
+	if err != nil {
+		return nil
+	}
+	cutoff := opts.Now.UTC().AddDate(0, 0, -opts.KeepDays)
+	var gone []string
 	for _, e := range ents {
 		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		switch e.Name() {
-		case ".git", "node_modules":
+		d, err := time.Parse("20060102", e.Name())
+		if err != nil || !d.Before(cutoff) {
 			continue
 		}
-		collectCheckouts(filepath.Join(dir, e.Name()), depth+1, out)
-	}
-}
-
-// evaluateCheckout decides one gone-repo checkout, pure with respect to the disk.
-// selected is the set being removed alongside it.
-func evaluateCheckout(ctx context.Context, p string, opts WorkspaceGCOptions, busy []string, selected map[string]bool, all []string) (GCResult, bool) {
-	res := GCResult{Path: p, Action: "skip"}
-	gone := matchGone(opts.Gone, gitOut(ctx, p, "config", "--get", "remote.origin.url"))
-	if gone == nil {
-		res.Reason = "origin is no longer a gone repo"
-		return res, false
-	}
-	res.Slug = gone.Slug
-	if fi, err := os.Lstat(filepath.Join(p, ".git")); err != nil || !fi.IsDir() {
-		res.Reason = "linked worktree or submodule (.git is not a directory): group not checked"
-		return res, false
-	}
-	wt, err := gitRun(ctx, p, "worktree", "list", "--porcelain")
-	if err != nil {
-		res.Reason = "cannot list worktrees: " + err.Error()
-		return res, false
-	}
-	if n := strings.Count("\n"+wt, "\nworktree "); n != 1 {
-		res.Reason = fmt.Sprintf("%d worktrees registered against this repository: group not checked", n)
-		return res, false
-	}
-	newest, err := newestFile(p)
-	if err != nil {
-		res.Reason = "cannot scan: " + err.Error()
-		return res, false
-	}
-	idle := opts.Now.Sub(newest)
-	res.IdleDays = int(idle.Hours() / 24)
-	if idle < opts.MinIdle {
-		res.Reason = fmt.Sprintf("active: newest file %d days old", res.IdleDays)
-		return res, false
-	}
-	for _, c := range busy {
-		if c == p || strings.HasPrefix(c, p+string(os.PathSeparator)) {
-			res.Reason = "process working directory inside checkout"
-			return res, false
+		dir := filepath.Join(opts.ArchiveDir, e.Name())
+		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		var mf GCManifest
+		if err != nil || json.Unmarshal(b, &mf) != nil || mf.Tool != gcTool {
+			continue
+		}
+		for _, r := range mf.Runs {
+			for _, a := range r.Archives {
+				if filepath.Dir(a.Archive) == dir && strings.HasSuffix(a.Archive, ".tar.zst") {
+					_ = os.Remove(a.Archive)
+				}
+			}
+		}
+		if rep, _ := filepath.Glob(filepath.Join(dir, "*.txt")); len(rep) > 0 {
+			for _, r := range rep {
+				if b := filepath.Base(r); strings.HasPrefix(b, "report-") || strings.HasPrefix(b, "apply-") {
+					_ = os.Remove(r)
+				}
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, "manifest.json"))
+		if os.Remove(dir) == nil { // non-recursive: a directory holding anything else is left alone
+			gone = append(gone, e.Name())
 		}
 	}
-	for _, other := range all {
-		if other != p && strings.HasPrefix(other, p+string(os.PathSeparator)) && !selected[other] {
-			res.Reason = "contains another checkout that is not being removed: " + other
-			return res, false
-		}
-	}
-	if why := submoduleRepos(p); why != "" {
-		res.Reason = why
-		return res, false
-	}
-	if dirty := dirtyPaths(ctx, p, opts.AllowUntracked, selected); len(dirty) > 0 {
-		res.Reason = fmt.Sprintf("uncommitted or untracked work (%d paths, e.g. %s)", len(dirty), dirty[0])
-		return res, false
-	}
-	if gone.Backup == "" {
-		res.Reason = "no backup configured"
-		return res, false
-	}
-	if why := backupProblem(ctx, p, gone.Backup); why != "" {
-		res.Reason = "backup unusable: " + why
-		return res, false
-	}
-	if missing := missingFromBackup(ctx, p, gone.Backup); missing != "" {
-		res.Reason = "not in backup: " + missing
-		return res, false
-	}
-	res.Action = "delete"
-	res.Reason = "gone repo, idle, clean, fully backed up"
-	return res, true
+	return gone
 }
 
-// submoduleRepos reports repositories retained under .git/modules (initialised or deinitialised
-// submodules keep their own refs and objects there); they are not certified by the parent's backup.
-func submoduleRepos(p string) string {
-	ents, err := os.ReadDir(filepath.Join(p, ".git", "modules"))
-	if os.IsNotExist(err) {
-		return ""
-	}
-	if err != nil {
-		return "cannot inspect .git/modules: " + err.Error()
-	}
-	if len(ents) > 0 {
-		return "submodule repositories retained under .git/modules (" + ents[0].Name() + "): not certified independently"
-	}
-	return ""
-}
+// ---- liveness ---------------------------------------------------------------------------------------
 
-func matchGone(gone []GoneRepo, origin string) *GoneRepo {
-	slug := originSlug(origin)
-	if slug == "" {
+// liveWorkspaces returns the workspace paths of shim-host sessions whose host process is alive.
+func liveWorkspaces(hostsDir string) []string {
+	if hostsDir == "" {
 		return nil
 	}
-	for i := range gone {
-		if strings.EqualFold(gone[i].Slug, slug) {
-			return &gone[i]
-		}
-	}
-	return nil
-}
-
-var originRE = regexp.MustCompile(`(?:[:/])([^/:]+/[^/:]+?)(?:\.git)?/?$`)
-
-func originSlug(u string) string {
-	u = strings.TrimSpace(u)
-	if u == "" {
-		return ""
-	}
-	if m := originRE.FindStringSubmatch(u); m != nil {
-		return m[1]
-	}
-	return ""
-}
-
-func gitOut(ctx context.Context, dir string, args ...string) string {
-	out, _ := gitRun(ctx, dir, args...)
-	return strings.TrimSpace(out)
-}
-
-func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	return gitRunIn(ctx, dir, "", args...)
-}
-
-func gitRunIn(ctx context.Context, dir, stdin string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	err := cmd.Run()
-	return stdout.String(), err
-}
-
-func newestFile(root string) (time.Time, error) {
-	var newest time.Time
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // unreadable entries do not make a tree look active
-		}
-		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
-			return filepath.SkipDir
-		}
-		if d.Type().IsRegular() {
-			if info, e := d.Info(); e == nil && info.ModTime().After(newest) {
-				newest = info.ModTime()
-			}
-		}
+	dirs, err := os.ReadDir(hostsDir)
+	if err != nil {
 		return nil
-	})
-	if newest.IsZero() {
-		newest = time.Now() // nothing to date it by: treat as active
 	}
-	return newest, err
+	var out []string
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		p := filepath.Join(hostsDir, d.Name())
+		if len(pgrep("-f", "shim-host --launch "+filepath.Join(p, "launch.json"))) == 0 {
+			continue
+		}
+		var meta struct {
+			ID        string `json:"id"`
+			Workspace string `json:"workspace"`
+			AuthDir   string `json:"auth_dir"`
+		}
+		b, err := os.ReadFile(filepath.Join(p, "meta.json"))
+		if err != nil || json.Unmarshal(b, &meta) != nil {
+			out = append(out, "?") // a live host we cannot map: fail closed for every workspace
+			continue
+		}
+		out = append(out, meta.ID, meta.Workspace, meta.AuthDir)
+	}
+	return out
 }
 
-// dirtyPaths lists tracked changes and every individual untracked or git-ignored file that is
-// not matched by an allowed pattern. `git status` hides ignored files, so they are enumerated
-// with `git ls-files --others` WITHOUT the standard exclusions. Entries that are whole
-// checkouts being removed in the same plan do not count.
-func dirtyPaths(ctx context.Context, p string, allow []string, selected map[string]bool) []string {
-	out, err := gitRun(ctx, p, "status", "--porcelain", "-z", "--untracked-files=no")
-	if err != nil {
-		return []string{"git status failed"}
-	}
-	var dirty []string
-	parts := strings.Split(out, "\x00")
-	for i := 0; i < len(parts); i++ {
-		e := parts[i]
-		if len(e) < 4 {
-			continue
-		}
-		code, path := e[:2], e[3:]
-		if code[0] == 'R' || code[0] == 'C' {
-			i++ // the original path follows as its own field
-		}
-		dirty = append(dirty, path)
-	}
-	// tracked entries whose working-tree edits git deliberately ignores (skip-worktree, assume-unchanged)
-	// are invisible to status: anything other than a plain cached entry ('H') blocks removal.
-	tracked, err := gitRun(ctx, p, "ls-files", "-v", "-z")
-	if err != nil {
-		return append(dirty, "git ls-files -v failed")
-	}
-	for _, e := range strings.Split(tracked, "\x00") {
-		if len(e) >= 3 && e[0] != 'H' {
-			dirty = append(dirty, e[2:]+" (tracked, flagged "+e[:1]+": skip-worktree/assume-unchanged/other)")
-		}
-	}
-	// gitlinks (submodule paths): whatever sits under one is invisible to status and ls-files and is
-	// not part of the parent's backup. Any populated or uninspectable gitlink path blocks removal.
-	stage, err := gitRun(ctx, p, "ls-files", "--stage", "-z")
-	if err != nil {
-		return append(dirty, "git ls-files --stage failed")
-	}
-	for _, e := range strings.Split(stage, "\x00") {
-		mode, rest, ok := strings.Cut(e, " ")
-		if !ok || mode != "160000" {
-			continue
-		}
-		_, path, ok := strings.Cut(rest, "\t")
-		if !ok {
-			dirty = append(dirty, "unparseable gitlink entry")
-			continue
-		}
-		ents, err := os.ReadDir(filepath.Join(p, filepath.FromSlash(path)))
-		switch {
-		case os.IsNotExist(err):
-		case err != nil:
-			dirty = append(dirty, path+" (gitlink, cannot inspect)")
-		case len(ents) > 0:
-			dirty = append(dirty, path+" (populated submodule path)")
-		}
-	}
-	others, err := gitRun(ctx, p, "ls-files", "--others", "-z")
-	if err != nil {
-		return append(dirty, "git ls-files failed")
-	}
-	entries := strings.Split(others, "\x00")
-	// A bare repository has no child .git, so git lists its files individually. Find them by their HEAD
-	// file and block: their refs are not in this checkout's backup, and no pattern may waive them.
-	seenBare := map[string]bool{}
-	for _, path := range entries {
-		if path != "HEAD" && !strings.HasSuffix(path, "/HEAD") {
-			continue
-		}
-		dir := pathpkg.Dir(path)
-		if seenBare[dir] || selected[filepath.Join(p, dir)] {
-			continue
-		}
-		if gitOut(ctx, filepath.Join(p, filepath.FromSlash(dir)), "rev-parse", "--is-bare-repository") == "true" &&
-			gitOut(ctx, filepath.Join(p, filepath.FromSlash(dir)), "rev-parse", "--git-dir") == "." {
-			seenBare[dir] = true
-			dirty = append(dirty, dir+"/ (embedded bare repository)")
-		}
-	}
-	for _, path := range entries {
-		if path == "" {
-			continue
-		}
-		// An embedded repository is reported as one directory entry ("dir/"). Its refs are not
-		// covered by this checkout's backup, so it blocks removal unless it is itself being removed;
-		// no allowed pattern can waive it (discovery depth and node_modules skipping cannot hide it).
-		if strings.HasSuffix(path, "/") {
-			if !selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
-				dirty = append(dirty, path+" (embedded repository)")
-			}
-			continue
-		}
-		if disposable(path, allow) {
-			continue
-		}
-		dirty = append(dirty, path)
-	}
-	return dirty
-}
-
-func disposable(path string, allow []string) bool {
-	for _, pat := range allow {
-		if strings.HasPrefix(pat, "**/") {
-			// name pattern at any depth: try every suffix that starts at a path component
-			rest := strings.TrimPrefix(pat, "**/")
-			for cand := path; ; {
-				if allowMatch(rest, cand) {
-					return true
-				}
-				i := strings.Index(cand, "/")
-				if i < 0 {
-					break
-				}
-				cand = cand[i+1:]
-			}
-			continue
-		}
-		if allowMatch(pat, path) {
+func hasLive(live []string, ws, name string) bool {
+	for _, l := range live {
+		if l == "?" || l == name || (l != "" && (within(ws, l) || l == ws)) {
 			return true
 		}
 	}
 	return false
 }
 
-func allowMatch(pat, path string) bool {
-	if ok, _ := pathpkg.Match(pat, path); ok {
-		return true
-	}
-	return strings.HasSuffix(pat, "/*") && strings.HasPrefix(path, strings.TrimSuffix(pat, "*"))
+func within(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// backupProblem rejects a backup that is not an independent bare repository.
-func backupProblem(ctx context.Context, p, backup string) string {
-	// make both absolute BEFORE resolving symlinks: a relative backup path would otherwise be
-	// compared as-is and slip past the containment check below.
-	backupAbs, err := filepath.Abs(backup)
-	if err != nil {
-		return "not accessible"
-	}
-	b, err := filepath.EvalSymlinks(backupAbs)
-	if err != nil {
-		return "not accessible"
-	}
-	pAbs, err := filepath.Abs(p)
-	if err != nil {
-		return "cannot resolve checkout"
-	}
-	src, err := filepath.EvalSymlinks(pAbs)
-	if err != nil {
-		return "cannot resolve checkout"
-	}
-	if b == src || strings.HasPrefix(b, src+string(os.PathSeparator)) {
-		return "backup lives inside the checkout being deleted"
-	}
-	if gitOut(ctx, b, "rev-parse", "--is-bare-repository") != "true" {
-		return "not a bare repository"
-	}
-	for _, f := range []string{"alternates", "http-alternates"} {
-		ap := gitOut(ctx, b, "rev-parse", "--git-path", "objects/info/"+f)
-		if !filepath.IsAbs(ap) {
-			ap = filepath.Join(b, ap)
-		}
-		if fi, err := os.Stat(ap); err == nil && fi.Size() > 0 {
-			return "borrows objects from another repository (" + f + ")"
+func inBusy(busy []string, ws string) bool {
+	for _, c := range busy {
+		if within(ws, c) {
+			return true
 		}
 	}
-	if fi, err := os.Stat(filepath.Join(b, "shallow")); err == nil && fi.Size() > 0 {
-		return "shallow"
-	}
-	// partial (blobless/treeless/promisor) clones lazily fetch missing objects from their origin,
-	// which is no backup at all once that origin is gone.
-	if gitOut(ctx, b, "config", "--get", "extensions.partialclone") != "" {
-		return "partial clone (extensions.partialclone)"
-	}
-	if gitOut(ctx, b, "config", "--get-regexp", `^remote\..*\.(promisor|partialclonefilter)$`) != "" {
-		return "partial clone (promisor remote)"
-	}
-	if pk, _ := filepath.Glob(filepath.Join(b, "objects", "pack", "*.promisor")); len(pk) > 0 {
-		return "partial clone (promisor packs)"
-	}
-	return ""
+	return false
 }
 
-// missingFromBackup returns the first object a checkout carries that the backup lacks:
-// every ref, HEAD and every stash entry (older stashes are reachable only from the reflog).
-func missingFromBackup(ctx context.Context, p, backup string) string {
-	var shas []string
-	refs, err := gitRun(ctx, p, "for-each-ref", "--format=%(objectname)")
-	if err != nil {
-		return "git for-each-ref failed"
-	}
-	shas = append(shas, strings.Fields(refs)...)
-	stashes, err := gitRun(ctx, p, "stash", "list", "--format=%H")
-	if err != nil {
-		return "git stash list failed"
-	}
-	shas = append(shas, strings.Fields(stashes)...)
-	if head := gitOut(ctx, p, "rev-parse", "-q", "--verify", "HEAD"); head != "" {
-		shas = append(shas, head)
-	}
-	for _, s := range shas {
-		if _, err := gitRun(ctx, backup, "cat-file", "-e", s); err != nil {
-			return s
+// evalExisting resolves symlinks for the deepest existing ancestor of p.
+func evalExisting(p string) (string, error) {
+	rest := ""
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(r, rest), nil
 		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", fs.ErrNotExist
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
 	}
-	// every required tip must be kept by a durable backup ref: an object that is merely present
-	// but unreachable (pruned branch, force push) is collectable by gc and absent from a fresh mirror.
-	if len(shas) > 0 {
-		refs, err := gitRun(ctx, backup, "for-each-ref", "--format=^%(objectname)")
-		if err != nil {
-			return "cannot list backup refs"
-		}
-		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n"+refs, "rev-list", "--objects", "--no-object-names", "--stdin")
-		if err != nil {
-			return "cannot verify reachability from backup refs"
-		}
-		// object traversal (not commits only) so an annotated tag whose ref was pruned is caught too
-		if u := strings.Fields(out); len(u) > 0 {
-			return u[0] + " (present in backup but not reachable from any backup ref)"
-		}
-	}
-	// every object reachable from the required tips must be stored locally in the backup,
-	// not merely the tip commits; lazy fetch is disabled so a missing blob is reported, not fetched.
-	if len(shas) > 0 {
-		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n", "rev-list", "--objects", "--missing=print", "--stdin")
-		if err != nil {
-			return "incomplete history (rev-list failed)"
-		}
-		for _, l := range strings.Split(out, "\n") {
-			if strings.HasPrefix(l, "?") {
-				return "object " + strings.TrimPrefix(strings.Fields(l)[0], "?") + " (missing from backup)"
-			}
-		}
-	}
-	return ""
 }
 
-// processCwds lists the working directories of running processes (Linux).
 func processCwds() []string {
 	var out []string
 	ents, _ := os.ReadDir("/proc")
@@ -609,21 +682,13 @@ func processCwds() []string {
 	return out
 }
 
-// removeCheckout deletes one checkout directory, making read-only trees (Go
-// module cache, chmod a-w checkouts) writable first. A workroot checkout is
-// recreated empty because the engine expects the directory.
-func removeCheckout(p string) error {
+// removeTree deletes a workspace, making read-only trees (Go module cache, chmod a-w checkouts) writable first.
+func removeTree(p string) error {
 	_ = filepath.WalkDir(p, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
+		if d != nil && d.IsDir() {
 			_ = os.Chmod(path, 0o700)
 		}
 		return nil
 	})
-	if err := os.RemoveAll(p); err != nil {
-		return err
-	}
-	if filepath.Base(p) == "workroot" {
-		return os.Mkdir(p, 0o700)
-	}
-	return nil
+	return os.RemoveAll(p)
 }
