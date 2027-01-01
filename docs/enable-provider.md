@@ -1,12 +1,14 @@
 # Enable a provider on an engine host
 
+For host preparation see `runbook:tether-fleet-host-install`. For the proof that admits a worker to the Ops pool see `runbook:add-policy-engine-host`.
+
 Keep ordinary routing disabled through the proof. Record the host, adapter version,
 exit codes and group names. Never print or copy a login file, put credentials in a
 launch request or capture raw provider output in a report.
 
 1. As the engine service user, check the installed adapter and its account on each
    host. Only Chrispian signs in, separately on each machine. See the provider
-   sign-in guide (Tesseract 01MATW4BZ7J0AFMQAGZMV7VMGZ). For Agy, check
+   sign-in guide `runbook:provider-sign-in` (Tesseract 01MATW4BZ7J0AFMQAGZMV7VMGZ). For Agy, check
    `agy --version` and `agy usage`. On a file-backed headless installation also run
    `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy usage`. A locked keyring can make the
    first command ask for sign-in even when the second shows quotas.
