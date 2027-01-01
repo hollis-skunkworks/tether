@@ -388,6 +388,8 @@ https://<host>/launch/v1 --token-file <launch key>` and create then delete
 one session with `start:false`. If recovering an existing session after a
 restart, check `session.reattached` in `GET /presence/v1/events` and
 `process_alive`. Keep opt-in settings such as `events_relay` separate.
+Leave `tether.events_relay` off on worker-3 and worker-4 unless a consumer
+needs shared Events forwarding. Local session control works without it.
 
 ## Smoke and proof
 
