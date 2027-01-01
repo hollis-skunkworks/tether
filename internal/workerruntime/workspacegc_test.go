@@ -522,3 +522,182 @@ func TestWorkspaceGCRelativeExternalBackupAccepted(t *testing.T) {
 		t.Fatalf("relative external backup rejected: %+v", r)
 	}
 }
+
+// R1-F01: an embedded clone beyond the discovery depth (or inside node_modules) holds refs the backup lacks;
+// file allowlists must not waive it.
+func TestWorkspaceGCKeepsUndiscoveredEmbeddedClones(t *testing.T) {
+	for _, rel := range []string{".scratch/a/b/c/d/e/f/inner", "node_modules/pkg/inner"} {
+		t.Run(rel, func(t *testing.T) {
+			root, backup := t.TempDir(), bareRepo(t)
+			c := filepath.Join(root, "ws", "workroot")
+			fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+			inner := filepath.Join(c, filepath.FromSlash(rel))
+			fixtureCheckout(t, inner, "git@github.com:hollis-labs/tools.git", "", 50*24*time.Hour)
+			only := strings.TrimSpace(string(mustOut(t, inner, "rev-parse", "HEAD")))
+			for _, apply := range []bool{false, true} {
+				r := runGC(t, root, backup, apply, ".scratch/*", "**/node_modules/*")[c]
+				if r.Action != "skip" || !strings.Contains(r.Reason, "embedded repository") {
+					t.Fatalf("apply=%v embedded clone not protected: %+v", apply, r)
+				}
+			}
+			if got := strings.TrimSpace(string(mustOut(t, inner, "rev-parse", "HEAD"))); got != only || !exists(filepath.Join(inner, "a.txt")) {
+				t.Fatal("embedded clone damaged")
+			}
+		})
+	}
+}
+
+// R1-F02: a deinitialised submodule keeps its refs under .git/modules.
+func TestWorkspaceGCKeepsRetainedSubmoduleRepos(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+	root, backup := t.TempDir(), bareRepo(t)
+	subsrc := filepath.Join(t.TempDir(), "subsrc")
+	fixtureCheckout(t, subsrc, "git@github.com:hollis-labs/tools.git", "", time.Hour)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	git(t, c, "submodule", "add", "-q", "file://"+subsrc, "sub")
+	git(t, c, "commit", "-qm", "add sub")
+	git(t, c, "push", "-q", backup, "HEAD:refs/heads/main")
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	_ = os.Chtimes(filepath.Join(c, ".gitmodules"), old, old)
+	sub := filepath.Join(c, "sub")
+	branch := strings.TrimSpace(string(mustOut(t, sub, "symbolic-ref", "--short", "HEAD")))
+	if branch == "" {
+		t.Fatal("submodule must be on a branch")
+	}
+	writeOld(t, filepath.Join(sub, "only.txt"), "only copy")
+	git(t, sub, "add", ".")
+	git(t, sub, "commit", "-qm", "only in submodule")
+	tip := strings.TrimSpace(string(mustOut(t, sub, "rev-parse", "HEAD")))
+	git(t, sub, "checkout", "-q", "--detach", "HEAD~1")
+	git(t, c, "submodule", "deinit", "-q", "sub")
+	if out := mustOut(t, c, "status", "--porcelain"); len(out) != 0 {
+		t.Fatalf("parent must look clean, got %q", out)
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, ".git/modules") {
+			t.Fatalf("apply=%v retained submodule repo not protected: %+v", apply, r)
+		}
+	}
+	if got := strings.TrimSpace(string(mustOut(t, filepath.Join(c, ".git", "modules", "sub"), "rev-parse", "refs/heads/"+branch))); got != tip {
+		t.Fatalf("submodule branch lost: %s", got)
+	}
+}
+
+// R1-F03: skip-worktree / assume-unchanged edits are invisible to git status.
+func TestWorkspaceGCKeepsSkipWorktreeEdits(t *testing.T) {
+	for _, flag := range []string{"--skip-worktree", "--assume-unchanged"} {
+		t.Run(flag, func(t *testing.T) {
+			root, backup := t.TempDir(), bareRepo(t)
+			c := filepath.Join(root, "ws", "workroot")
+			fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+			git(t, c, "update-index", flag, "a.txt")
+			writeOld(t, filepath.Join(c, "a.txt"), "local settings")
+			if out := mustOut(t, c, "status", "--porcelain"); len(out) != 0 {
+				t.Fatalf("edit must be invisible to status, got %q", out)
+			}
+			for _, apply := range []bool{false, true} {
+				r := runGC(t, root, backup, apply)[c]
+				if r.Action != "skip" || !strings.Contains(r.Reason, "a.txt") {
+					t.Fatalf("apply=%v flagged edit not protected: %+v", apply, r)
+				}
+			}
+			if b, _ := os.ReadFile(filepath.Join(c, "a.txt")); string(b) != "local settings" {
+				t.Fatalf("edit lost: %q", b)
+			}
+		})
+	}
+}
+
+// R1-F04: an object that is present in the backup but reachable from no backup ref is not retained.
+func TestWorkspaceGCRejectsUnreachableBackupObjects(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	git(t, c, "push", "-q", backup, "HEAD:refs/heads/tmp")
+	git(t, backup, "update-ref", "-d", "refs/heads/tmp") // pruned branch: objects remain until gc
+	head := strings.TrimSpace(string(mustOut(t, c, "rev-parse", "HEAD")))
+	if out := mustOut(t, backup, "cat-file", "-t", head); strings.TrimSpace(string(out)) != "commit" {
+		t.Fatal("fixture: commit should still be present")
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "not reachable") {
+			t.Fatalf("apply=%v unreachable object accepted: %+v", apply, r)
+		}
+	}
+	if !exists(filepath.Join(c, "a.txt")) {
+		t.Fatal("source deleted")
+	}
+	git(t, c, "push", "-q", backup, "HEAD:refs/heads/kept")
+	if r := runGC(t, root, backup, true)[c]; r.Action != "deleted" {
+		t.Fatalf("durably backed up checkout rejected: %+v", r)
+	}
+}
+
+// R1-F05: a workspace root reached through a symlink must still match /proc cwds.
+func TestWorkspaceGCSymlinkedRootSeesBusyProcess(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	sleeper := exec.Command("sleep", "60")
+	sleeper.Dir = c
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
+	link := filepath.Join(t.TempDir(), "rootlink")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []string{root, link} {
+		res, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: r, Gone: []GoneRepo{{Slug: "hollis-labs/loom", Backup: backup}}, MinIdle: 30 * 24 * time.Hour, Apply: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res) != 1 || res[0].Action != "skip" || !strings.Contains(res[0].Reason, "process working directory") {
+			t.Fatalf("root %s: %+v", r, res)
+		}
+	}
+	if !exists(filepath.Join(c, "a.txt")) {
+		t.Fatal("busy checkout deleted")
+	}
+	if _, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: filepath.Join(root, "missing"), MinIdle: time.Hour}); err == nil {
+		t.Fatal("unresolvable root must fail")
+	}
+}
+
+// R1-F06: a check that fails in the final pass is honored, and takes its parents with it.
+func TestWorkspaceGCFinalPassHonorsLateFailures(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	old := 50 * 24 * time.Hour
+	outer := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, outer, goneOrigin, backup, old)
+	inner := filepath.Join(outer, "inner")
+	fixtureCheckout(t, inner, goneOrigin, backup, old)
+	late := filepath.Join(root, "ws2", "workroot")
+	fixtureCheckout(t, late, goneOrigin, backup, old)
+	gcPlanHook = func() {
+		writeOld(t, filepath.Join(inner, "late.txt"), "appeared after planning")
+		writeOld(t, filepath.Join(late, "late.txt"), "late")
+	}
+	t.Cleanup(func() { gcPlanHook = nil })
+	got := runGC(t, root, backup, true)
+	for _, p := range []string{inner, outer, late} {
+		if got[p].Action != "skip" || !exists(p) {
+			t.Fatalf("%s: %+v", p, got[p])
+		}
+	}
+	if !exists(filepath.Join(inner, "late.txt")) || !exists(filepath.Join(late, "late.txt")) {
+		t.Fatal("late file lost")
+	}
+}
+
+func TestWorkspaceGCRejectsNegativeIdle(t *testing.T) {
+	if _, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: t.TempDir(), MinIdle: -time.Hour}); err == nil {
+		t.Fatal("negative idle accepted")
+	}
+}

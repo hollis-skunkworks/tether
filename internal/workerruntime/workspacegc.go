@@ -48,6 +48,9 @@ type GCResult struct {
 
 const maxGCDepth = 8
 
+// gcPlanHook is a test seam called between planning and the final verification pass.
+var gcPlanHook func()
+
 // WorkspaceGC finds checkouts of gone repositories under opts.Root and removes
 // the ones that pass every check:
 //  1. the checkout's current origin is a configured gone repo (no saved list),
@@ -70,9 +73,18 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("workspace gc: root must be an absolute path")
 	}
+	if opts.MinIdle < 0 {
+		return nil, fmt.Errorf("workspace gc: idle threshold must not be negative")
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
+	// canonicalize the root so checkout paths compare equal to /proc/<pid>/cwd (always symlink-free)
+	canon, err := filepath.EvalSymlinks(opts.Root)
+	if err != nil {
+		return nil, fmt.Errorf("workspace gc: cannot resolve root: %w", err)
+	}
+	opts.Root = canon
 	wss, err := os.ReadDir(opts.Root)
 	if err != nil {
 		return nil, err
@@ -93,17 +105,33 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 				gone = append(gone, p)
 			}
 		}
-		plan := planFixpoint(ctx, gone, gone, all, opts, busy)
-		if opts.Apply {
-			plan = planFixpoint(ctx, gone, plan, all, opts, busy) // re-verify: may only narrow
+		sel := map[string]bool{}
+		for _, p := range planFixpoint(ctx, gone, gone, all, opts, busy) {
+			sel[p] = true
 		}
-		inPlan := map[string]bool{}
-		for _, p := range plan {
-			inPlan[p] = true
+		if gcPlanHook != nil {
+			gcPlanHook()
+		}
+		// Final verification pass, identical in preview and apply: every member is evaluated
+		// against the selected set; a failure removes it (and so may invalidate its parents)
+		// until the set is stable. Nothing is removed before this settles.
+		var final map[string]GCResult
+		var finalOK map[string]bool
+		for changed := true; changed; {
+			changed = false
+			final, finalOK = map[string]GCResult{}, map[string]bool{}
+			for _, p := range gone {
+				res, ok := evaluateCheckout(ctx, p, opts, busy, sel, all)
+				final[p], finalOK[p] = res, ok
+				if sel[p] && !ok {
+					delete(sel, p)
+					changed = true
+				}
+			}
 		}
 		for _, p := range gone {
-			res, ok := evaluateCheckout(ctx, p, opts, busy, inPlan, all)
-			if inPlan[p] {
+			res := final[p]
+			if sel[p] {
 				res.Action = "delete"
 				if opts.Apply {
 					if err := removeCheckout(p); err != nil {
@@ -112,7 +140,7 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 						res.Action = "deleted"
 					}
 				}
-			} else if ok {
+			} else if finalOK[p] {
 				res.Action, res.Reason = "skip", "plan changed during verification"
 			}
 			results = append(results, res)
@@ -218,6 +246,10 @@ func evaluateCheckout(ctx context.Context, p string, opts WorkspaceGCOptions, bu
 			return res, false
 		}
 	}
+	if why := submoduleRepos(p); why != "" {
+		res.Reason = why
+		return res, false
+	}
 	if dirty := dirtyPaths(ctx, p, opts.AllowUntracked, selected); len(dirty) > 0 {
 		res.Reason = fmt.Sprintf("uncommitted or untracked work (%d paths, e.g. %s)", len(dirty), dirty[0])
 		return res, false
@@ -237,6 +269,22 @@ func evaluateCheckout(ctx context.Context, p string, opts WorkspaceGCOptions, bu
 	res.Action = "delete"
 	res.Reason = "gone repo, idle, clean, fully backed up"
 	return res, true
+}
+
+// submoduleRepos reports repositories retained under .git/modules (initialised or deinitialised
+// submodules keep their own refs and objects there); they are not certified by the parent's backup.
+func submoduleRepos(p string) string {
+	ents, err := os.ReadDir(filepath.Join(p, ".git", "modules"))
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		return "cannot inspect .git/modules: " + err.Error()
+	}
+	if len(ents) > 0 {
+		return "submodule repositories retained under .git/modules (" + ents[0].Name() + "): not certified independently"
+	}
+	return ""
 }
 
 func matchGone(gone []GoneRepo, origin string) *GoneRepo {
@@ -330,12 +378,35 @@ func dirtyPaths(ctx context.Context, p string, allow []string, selected map[stri
 		}
 		dirty = append(dirty, path)
 	}
+	// tracked entries whose working-tree edits git deliberately ignores (skip-worktree, assume-unchanged)
+	// are invisible to status: anything other than a plain cached entry ('H') blocks removal.
+	tracked, err := gitRun(ctx, p, "ls-files", "-v", "-z")
+	if err != nil {
+		return append(dirty, "git ls-files -v failed")
+	}
+	for _, e := range strings.Split(tracked, "\x00") {
+		if len(e) >= 3 && e[0] != 'H' {
+			dirty = append(dirty, e[2:]+" (tracked, flagged "+e[:1]+": skip-worktree/assume-unchanged/other)")
+		}
+	}
 	others, err := gitRun(ctx, p, "ls-files", "--others", "-z")
 	if err != nil {
 		return append(dirty, "git ls-files failed")
 	}
 	for _, path := range strings.Split(others, "\x00") {
-		if path == "" || disposable(path, allow) || selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
+		if path == "" {
+			continue
+		}
+		// An embedded repository is reported as one directory entry ("dir/"). Its refs are not
+		// covered by this checkout's backup, so it blocks removal unless it is itself being removed;
+		// no allowed pattern can waive it (discovery depth and node_modules skipping cannot hide it).
+		if strings.HasSuffix(path, "/") {
+			if !selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
+				dirty = append(dirty, path+" (embedded repository)")
+			}
+			continue
+		}
+		if disposable(path, allow) {
 			continue
 		}
 		dirty = append(dirty, path)
@@ -446,6 +517,21 @@ func missingFromBackup(ctx context.Context, p, backup string) string {
 	for _, s := range shas {
 		if _, err := gitRun(ctx, backup, "cat-file", "-e", s); err != nil {
 			return s
+		}
+	}
+	// every required tip must be kept by a durable backup ref: an object that is merely present
+	// but unreachable (pruned branch, force push) is collectable by gc and absent from a fresh mirror.
+	if len(shas) > 0 {
+		refs, err := gitRun(ctx, backup, "for-each-ref", "--format=^%(objectname)")
+		if err != nil {
+			return "cannot list backup refs"
+		}
+		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n"+refs, "rev-list", "--stdin")
+		if err != nil {
+			return "cannot verify reachability from backup refs"
+		}
+		if u := strings.Fields(out); len(u) > 0 {
+			return u[0] + " (present in backup but not reachable from any backup ref)"
 		}
 	}
 	// every object reachable from the required tips must be stored locally in the backup,

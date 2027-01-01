@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ func workspaceGCCommand(root *string) *cobra.Command {
 			}
 			if len(repos) == 0 {
 				return fmt.Errorf("at least one --gone owner/repo=backup is required")
+			}
+			if idleDays < 0 || idleDays > int(math.MaxInt64/int64(24*time.Hour)) {
+				return fmt.Errorf("--idle-days must be between 0 and %d, got %d", int(math.MaxInt64/int64(24*time.Hour)), idleDays)
 			}
 			res, err := workerruntime.WorkspaceGC(c.Context(), workerruntime.WorkspaceGCOptions{Root: ws, Gone: repos, MinIdle: time.Duration(idleDays) * 24 * time.Hour, Apply: apply, AllowUntracked: allow})
 			if err != nil {
