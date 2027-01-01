@@ -161,7 +161,7 @@ func WorkspaceGC(ctx context.Context, opts WorkspaceGCOptions) ([]GCResult, erro
 		ws := filepath.Join(opts.Root, e.Name())
 		res := GCResult{Workspace: e.Name(), Path: ws, Action: "skip"}
 		res.Archive = filepath.Join(dayDir, e.Name()+".tar.zst")
-		snap, werr := walkWorkspace(ws, e.Name())
+		snap, werr := walkWorkspace(ws)
 		if werr != nil {
 			res.Reason = "walk failed: " + werr.Error()
 			results = append(results, res)
@@ -249,7 +249,7 @@ func archiveAndDelete(ctx context.Context, ws, name, final string, snap *wsSnaps
 	if gcDeleteHook != nil {
 		gcDeleteHook(ws)
 	}
-	again, err := walkWorkspace(ws, name)
+	again, err := walkWorkspace(ws)
 	if err != nil {
 		return fail("re-walk failed: " + err.Error())
 	}
@@ -340,7 +340,7 @@ func excludeReason(path string, d fs.DirEntry) string {
 }
 
 // walkWorkspace lists every entry below ws once, applying the exclusions. Any error fails closed.
-func walkWorkspace(ws, name string) (*wsSnapshot, error) {
+func walkWorkspace(ws string) (*wsSnapshot, error) {
 	s := &wsSnapshot{}
 	var cur *GCExclusion
 	err := filepath.WalkDir(ws, func(path string, d fs.DirEntry, err error) error {
@@ -393,7 +393,7 @@ func walkWorkspace(ws, name string) (*wsSnapshot, error) {
 // ---- archive ----------------------------------------------------------------------------------------
 
 func writeArchive(ctx context.Context, ws, name, out string, snap *wsSnapshot) error {
-	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: archive path is built by this tool
 	if err != nil {
 		return err
 	}
@@ -413,7 +413,7 @@ func writeArchive(ctx context.Context, ws, name, out string, snap *wsSnapshot) e
 	werr := writeTar(tar.NewWriter(bw), ws, name, snap, bw)
 	_ = in.Close()
 	if cerr := cmd.Wait(); cerr != nil && werr == nil {
-		werr = fmt.Errorf("zstd: %v: %s", cerr, strings.TrimSpace(stderr.String()))
+		werr = fmt.Errorf("zstd: %w: %s", cerr, strings.TrimSpace(stderr.String()))
 	}
 	if werr != nil {
 		return werr
@@ -451,7 +451,7 @@ func writeTar(tw *tar.Writer, ws, name string, snap *wsSnapshot, bw *bufio.Write
 			return fmt.Errorf("%s: %w", e.rel, err)
 		}
 		if e.info.Mode().IsRegular() {
-			src, err := os.Open(full)
+			src, err := os.Open(full) //nolint:gosec // G304: path comes from walking the workspace being archived
 			if err != nil {
 				return err
 			}
@@ -470,10 +470,10 @@ func writeTar(tw *tar.Writer, ws, name string, snap *wsSnapshot, bw *bufio.Write
 
 // verifyArchive runs `zstd -t` and then reads the whole decompressed tar, returning the number of entries.
 func verifyArchive(ctx context.Context, path string) (int, error) {
-	if out, err := exec.CommandContext(ctx, "zstd", "-t", "-q", path).CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("zstd -t: %v: %s", err, strings.TrimSpace(string(out)))
+	if out, err := exec.CommandContext(ctx, "zstd", "-t", "-q", path).CombinedOutput(); err != nil { //nolint:gosec // G204: fixed binary, path is an archive this tool wrote
+		return 0, fmt.Errorf("zstd -t: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	cmd := exec.CommandContext(ctx, "zstd", "-dc", "-q", path)
+	cmd := exec.CommandContext(ctx, "zstd", "-dc", "-q", path) //nolint:gosec // G204: fixed binary, path is an archive this tool wrote
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, err
@@ -527,7 +527,7 @@ func (m *manifestWriter) save() error {
 	}
 	path := filepath.Join(m.dir, "manifest.json")
 	mf := GCManifest{Tool: gcTool}
-	if b, err := os.ReadFile(path); err == nil {
+	if b, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: manifest inside the archive dir
 		var old GCManifest
 		if json.Unmarshal(b, &old) == nil && old.Tool == gcTool {
 			for _, r := range old.Runs {
@@ -567,7 +567,7 @@ func expireArchives(opts WorkspaceGCOptions) []string {
 			continue
 		}
 		dir := filepath.Join(opts.ArchiveDir, e.Name())
-		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		b, err := os.ReadFile(filepath.Join(dir, "manifest.json")) //nolint:gosec // G304: manifest inside the archive dir
 		var mf GCManifest
 		if err != nil || json.Unmarshal(b, &mf) != nil || mf.Tool != gcTool {
 			continue
@@ -619,7 +619,7 @@ func liveWorkspaces(hostsDir string) []string {
 			Workspace string `json:"workspace"`
 			AuthDir   string `json:"auth_dir"`
 		}
-		b, err := os.ReadFile(filepath.Join(p, "meta.json"))
+		b, err := os.ReadFile(filepath.Join(p, "meta.json")) //nolint:gosec // G304: meta.json inside the worker hosts dir
 		if err != nil || json.Unmarshal(b, &meta) != nil {
 			out = append(out, "?") // a live host we cannot map: fail closed for every workspace
 			continue
@@ -686,7 +686,7 @@ func processCwds() []string {
 func removeTree(p string) error {
 	_ = filepath.WalkDir(p, func(path string, d fs.DirEntry, err error) error {
 		if d != nil && d.IsDir() {
-			_ = os.Chmod(path, 0o700)
+			_ = os.Chmod(path, 0o700) //nolint:gosec // G302/G122: directories only, inside a workspace this tool is deleting
 		}
 		return nil
 	})
