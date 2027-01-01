@@ -323,10 +323,28 @@ func TestConsumerSelectionCarriesThroughBus(t *testing.T) {
 	bus.AddPreStartFor("actor", lifecycle.PreStartFunc(func(context.Context, lifecycle.PreStart) (map[string]string, error) {
 		return map[string]string{"OPS_TEST": "yes"}, nil
 	}), sel)
+	seen := make(chan string, 3)
+	bus.SubscribeFor("lease", lifecycle.SubscriberFunc(func(_ context.Context, e lifecycle.Event) error { seen <- e.Session; return nil }), sel, lifecycle.Started)
 	for _, c := range []string{"ops", "tachyon", ""} {
+		bus.Emit(lifecycle.Event{Kind: lifecycle.Started, Session: "event-" + c, Context: map[string]string{"consumer": c}})
 		env := bus.PreStart(context.Background(), lifecycle.PreStart{Session: "s", Context: map[string]string{"consumer": c}})
 		if got, want := env["OPS_TEST"] == "yes", c != "tachyon"; got != want {
 			t.Fatalf("%q: %v", c, env)
 		}
+	}
+	for _, want := range []string{"event-ops", "event-"} {
+		select {
+		case got := <-seen:
+			if got != want {
+				t.Fatalf("event %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s", want)
+		}
+	}
+	select {
+	case got := <-seen:
+		t.Fatalf("unexpected event %q", got)
+	default:
 	}
 }
