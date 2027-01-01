@@ -276,3 +276,57 @@ func TestLeaseAndMailboxTargetsAreBound(t *testing.T) {
 		t.Fatal("intersection")
 	}
 }
+
+func TestConsumerHookSelection(t *testing.T) {
+	for _, mode := range []string{"log", "filter", "enforce"} {
+		for _, consumer := range []string{"ops", "tachyon", ""} {
+			t.Run(mode+"/"+consumer, func(t *testing.T) {
+				app := &module.App{Config: map[string]any{"tether": map[string]any{"consumer_guard": mode}}}
+				for _, name := range []string{"ops-actor", "ops-close", "ops-lease", "mailbox", "session-mcp"} {
+					sel, err := hookSelector(app, name, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, want := sel(lifecycle.Subject{Consumer: consumer}), consumer != "tachyon"; got != want {
+						t.Fatalf("%s got %v want %v", name, got, want)
+					}
+				}
+			})
+		}
+	}
+	for _, mode := range []string{"", "off"} {
+		sel, err := hookSelector(&module.App{Config: map[string]any{"tether": map[string]any{"consumer_guard": mode}}}, "ops-actor", true)
+		if err != nil || sel != nil {
+			t.Fatalf("off mode %q: selector %v error %v", mode, sel != nil, err)
+		}
+	}
+	app := &module.App{Config: map[string]any{"tether": map[string]any{"consumer_guard": "log", "lifecycle_consumer": "custom"}}}
+	sel, err := hookSelector(app, "ops-actor", true)
+	if err != nil || !sel(lifecycle.Subject{Consumer: "custom"}) || sel(lifecycle.Subject{Consumer: "ops"}) {
+		t.Fatalf("custom consumer: %v", err)
+	}
+	app.Config["lifecycle_bindings"] = bindingBlock(false, map[string][]string{"ops-actor": {opsWho}})
+	sel, err = hookSelector(app, "ops-actor", true)
+	if err != nil || !sel(lifecycle.Subject{Principal: opsWho, Consumer: "tachyon"}) || sel(lifecycle.Subject{Principal: personalWho, Consumer: "custom"}) {
+		t.Fatalf("bindings precedence: %v", err)
+	}
+}
+
+func TestConsumerSelectionCarriesThroughBus(t *testing.T) {
+	app := &module.App{Config: map[string]any{"tether": map[string]any{"consumer_guard": "log"}}}
+	sel, err := hookSelector(app, "ops-actor", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := lifecycle.New(lifecycle.Options{})
+	defer bus.Close(time.Second)
+	bus.AddPreStartFor("actor", lifecycle.PreStartFunc(func(context.Context, lifecycle.PreStart) (map[string]string, error) {
+		return map[string]string{"OPS_TEST": "yes"}, nil
+	}), sel)
+	for _, c := range []string{"ops", "tachyon", ""} {
+		env := bus.PreStart(context.Background(), lifecycle.PreStart{Session: "s", Context: map[string]string{"consumer": c}})
+		if got, want := env["OPS_TEST"] == "yes", c != "tachyon"; got != want {
+			t.Fatalf("%q: %v", c, env)
+		}
+	}
+}

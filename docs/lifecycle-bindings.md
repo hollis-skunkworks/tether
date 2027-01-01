@@ -1,10 +1,7 @@
 # Lifecycle hook bindings (shared hosts)
 
 Optional integration hooks (`ops_actor`, `ops_close`, `mailbox`, `ops_lease`) hang on the lifecycle bus
-(`docs/lifecycle.md`). Without bindings each applies to every session on the host. That is right for a
-host dedicated to one consumer, and wrong for a host shared by several: a personal session would get an
-Ops actor enrollment, token paths, lease traffic and a close/revoke. `lifecycle_bindings` selects, per
-hook, which sessions it applies to.
+(`docs/lifecycle.md`). With no bindings and consumer guard enabled, these hooks select the Ops consumer and unstamped sessions. With guard off, they apply to every session. `lifecycle_bindings` selects, per hook, which principals it applies to.
 
 ## Trusted provenance
 
@@ -30,7 +27,8 @@ carry for launch grants (docs/launch-api.md, Isolation) is a separate field and 
 }
 ```
 
-- Block absent: unchanged behaviour (every hook, every session). This is the default.
+- Block absent and `tether.consumer_guard` is `log`, `filter`, or `enforce`: hooks and the host `session_mcp` set select sessions stamped `ops` (or `tether.lifecycle_consumer`, if configured) and unstamped sessions. Other stamped sessions receive none. Each selection is logged. With guard off, all sessions retain the legacy behavior. The stamp is caller-supplied policy, not an authentication or security boundary.
+- `tether.lifecycle_consumer` defaults to `ops` and must be a valid consumer name.
 - Block present: a hook applies only to the listed principals. A hook without an entry applies to nothing.
 - An empty block (`{}` or `"hooks": {}`, binding no hook) while any bindable hook is configured stops the start
   (`lifecycle_bindings is empty and ops-actor is configured but has no binding`): it would quietly turn that
@@ -56,7 +54,7 @@ principal recorded on the event, so a delayed event is not re-judged by later st
 1. Deploy this version with no `lifecycle_bindings`. At start, right after loading `sessions.json` and
    before any reattach, the host copies the launch ledger's namespace into `principal` on sessions
    recorded before this field existed (`backfillPrincipals`) and writes `sessions.json` durably. Hook
-   behaviour is unchanged. Launch isolation does take effect, so write the `tether.launch_grants` your
+   behavior follows the consumer guard policy above. Launch isolation does take effect, so write the `tether.launch_grants` your
    existing consumers need into this same config change (docs/launch-api.md, Isolation).
    **Check that the principals are durable** before going on: `GET /health` must show
    `principal_backfill.durable: true` and `principal_backfill.error: ""` (`backfilled` and `skipped` count
@@ -78,14 +76,14 @@ naming either is refused. Switch `auth.mode` to `enforce` before step 2.
 
 ## Rollback
 
-Within this version, remove the `lifecycle_bindings` key and restart: every hook returns to all sessions. Setting it to `null` (or leaving a bare YAML key) is refused at startup, not read as removal.
+Within this version, remove the `lifecycle_bindings` key and restart: hooks follow the consumer guard policy above. Setting it to `null` (or leaving a bare YAML key) is refused at startup, not read as removal.
 
 To return to an older build, restore the backed-up pre-upgrade config together with the older binary
 (docs/launch-api.md, Isolation). An older build refuses `tether.launch_grants` at startup. It ignores
 `lifecycle_bindings`, a top-level key it never reads, so every hook applies to every session again. On a
 shared host, checkpoint, notify and close (archive) the other consumer's sessions first, in the order
 docs/engine.md, Rollback, gives; stopping them is not enough (the previous host reattaches surviving shims).
-Until bindings are enabled, rollback is config plus binary only. `scripts/rollback_config_proof.py` shows
+Older builds apply hooks to every session even without bindings: close other consumers before rollback. `scripts/rollback_config_proof.py` shows
 both. The `principal` field on records is ignored by older builds (unknown JSON field); no data migration is needed either way. If a
 session was launched while bindings were on and had no hook, it keeps none after rollback until it is
 restarted (the holder starts at pre-start or reattach).

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Consumer-guarded hosts scope Ops lifecycle hooks and session MCP to the configured consumer and legacy unstamped sessions (CW-20270101-0342). Proposed release: v0.8.1.
+
 - Linux engine builds include fleet-install targets for config and SQLite backups, service restart and binary rollback (CW-20270101-0158).
 
 - Private Agy sessions can use the host's unified file login via `tether.agy_login_dir` while keeping settings and history private (CW-20270101-0289).
