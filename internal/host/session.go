@@ -450,7 +450,11 @@ func (s *session) start(rec Record, forTurn bool) error {
 		expandStampHeaders(mcp, env)
 	}
 	if err == nil && rec.Spec != nil && rec.Spec.MCPConfig == SessionMCPConfig {
-		mcp, err = s.h.sessionMCPServers(env)
+		if sel := s.h.cfg.SessionMCPSelector; sel == nil || sel(lifecycle.Subject{Session: rec.ID, Seat: rec.Seat, Principal: rec.Principal, Consumer: rec.LaunchContext["consumer"]}) {
+			mcp, err = s.h.sessionMCPServers(env)
+		} else {
+			mcp = nil
+		}
 	}
 	if err != nil {
 		return err

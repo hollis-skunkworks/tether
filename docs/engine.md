@@ -259,6 +259,7 @@ tether:
   journal: {max_entries: 50000, max_bytes: 67108864}
   events_relay: {url: "https://events.example/", token_file: /path/to/key, app: tether}
   session_mcp: /path/to/session-mcp.json   # for runtime.mcp_config "session"
+  lifecycle_consumer: ops                   # default; when consumer_guard is enabled
   workspace_fact_roots: [/home/u/.local/share/ops/profiles]   # GET /presence/v1/workspaces; default none (404)
   allowed_peers: [100.112.71.40, "fd7a:115c:a1e0::/48"]       # source-address allowlist; default none (no restriction)
 ```
@@ -406,8 +407,9 @@ needs shared Events forwarding. Local session control works without it.
 
 ## Rollback
 
-Until `lifecycle_bindings` is enabled, rollback is config plus binary only: stop the host, restore the
-backed-up config, then the previous binary, and start it again. Shims keep agents running across the swap.
+With no `lifecycle_bindings`, `consumer_guard` set to `log`, `filter`, or `enforce` selects lifecycle hooks and the host `session_mcp` set for sessions stamped with `lifecycle_consumer` (default `ops`) or unstamped sessions. Other stamped sessions receive neither. Decisions are logged. Consumer stamps are policy, not an authentication boundary. Guard off preserves the previous all-session behavior.
+
+Older binaries apply hooks to every session even without bindings. Before rollback on a shared host, close the other consumer sessions as described below; then restore the backed-up config and binary.
 
 **Shared host with bindings enabled (a second consumer on the host).** The previous build ignores
 `lifecycle_bindings` and applies every hook to every session, including the second consumer's sessions

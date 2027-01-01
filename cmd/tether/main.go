@@ -115,7 +115,8 @@ type settings struct {
 	// ConsumerGuard keeps each consumer (X-Tether-Consumer) to its own sessions: off (default), log
 	// (record what enforce would refuse), filter (refuse unstamped opens, filter lists by header) or
 	// enforce. Policy, not security (docs/launch-api.md).
-	ConsumerGuard string `json:"consumer_guard"`
+	ConsumerGuard     string `json:"consumer_guard"`
+	LifecycleConsumer string `json:"lifecycle_consumer"`
 	// ConsumerByPrincipal maps an authenticated principal id to the consumer its calls count as when they
 	// send no X-Tether-Consumer header (server-side stamping). The header wins when present.
 	ConsumerByPrincipal map[string]string `json:"consumer_by_principal"`
@@ -205,6 +206,9 @@ func readSettings(app *module.App) (settings, error) {
 			return cfg, fmt.Errorf("tether: consumer_by_principal: %q -> %q: a principal id and a consumer of [A-Za-z0-9][A-Za-z0-9._:-]{0,63}", p, c)
 		}
 	}
+	if cfg.LifecycleConsumer != "" && !host.ValidConsumer(cfg.LifecycleConsumer) {
+		return cfg, fmt.Errorf("tether: invalid lifecycle_consumer %q", cfg.LifecycleConsumer)
+	}
 	if !host.ValidConsumerGuard(cfg.ConsumerGuard) {
 		return cfg, fmt.Errorf("tether: consumer_guard is off, log, filter or enforce, not %q", cfg.ConsumerGuard)
 	}
@@ -245,6 +249,12 @@ func serve(ctx context.Context, app *module.App) error {
 		ConsumerGuard: cfg.ConsumerGuard, ConsumerByPrincipal: cfg.ConsumerByPrincipal,
 		// Auth off or permissive: launcher ownership is not enforced (policy, not auth); with enforce it is.
 		OpenOwnership: auth.Guard(app) == nil || string(auth.Guard(app).Mode()) != "enforce",
+	}
+	if _, present := app.Config["lifecycle_bindings"]; !present {
+		hcfg.SessionMCPSelector, err = consumerHookSelector(app, "session-mcp")
+		if err != nil {
+			return err
+		}
 	}
 	if cfg.Outlive {
 		self, err := os.Executable()

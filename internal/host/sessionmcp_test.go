@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hollis-skunkworks/tether/internal/lifecycle"
 )
 
 // Pilot CW-20261218-0014 gap 3: a launched session asks for runtime.mcp_config "session" and gets the
@@ -148,5 +150,39 @@ func TestEngineSessionMCPCredentialStaysStrict(t *testing.T) {
 	engineWait(t, func() bool { st, _ := e.h.Status(id); return st.LastError != "" })
 	if st, _ := e.h.Status(id); st.PID != 0 || !strings.Contains(st.LastError, "${OPS_TOKEN_FILE}") {
 		t.Fatalf("absent credential path: pid %d err %q", st.PID, st.LastError)
+	}
+}
+
+func TestSessionMCPConsumerSelection(t *testing.T) {
+	set := filepath.Join(t.TempDir(), "session-mcp.json")
+	if err := os.WriteFile(set, []byte(`{"mcpServers":{"ops":{"command":"/bin/ops"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, consumer := range []string{"ops", "tachyon", ""} {
+		t.Run(consumer, func(t *testing.T) {
+			params := filepath.Join(t.TempDir(), "params.jsonl")
+			t.Setenv("SEATHOST_FAKE_PARAMS", params)
+			e := newEngineEnv(t, func(c *Config) {
+				c.SessionMCP = set
+				c.SessionMCPSelector = func(s lifecycle.Subject) bool { return s.Consumer == "" || s.Consumer == "ops" }
+			})
+			body := `{"context":{"consumer":"` + consumer + `"},"runtime":{"adapter":"claude","label":"worker","mcp_config":"session","env":{"SEATHOST_FAKE_ACP":"1"}}}`
+			if consumer == "" {
+				body = `{"runtime":{"adapter":"claude","label":"worker","mcp_config":"session","env":{"SEATHOST_FAKE_ACP":"1"}}}`
+			}
+			code, rc := e.do("POST", "/sessions", body)
+			if code != 200 {
+				t.Fatalf("launch: %d %v", code, rc)
+			}
+			e.pid(rc["id"].(string))
+			engineWait(t, func() bool { b, _ := os.ReadFile(params); return len(b) > 0 })
+			b, err := os.ReadFile(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := strings.Contains(string(b), `"/bin/ops"`), consumer != "tachyon"; got != want {
+				t.Fatalf("consumer %q: %s", consumer, b)
+			}
+		})
 	}
 }

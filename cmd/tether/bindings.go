@@ -32,7 +32,7 @@ import (
 // (Record.Principal, the launch ledger's namespace). Nothing a caller supplies (context, session name,
 // seat name) selects a hook. Rules:
 //
-//   - no lifecycle_bindings block: every hook applies to every session (dedicated-host behaviour).
+//   - no lifecycle_bindings block: consumer guard selects the configured consumer and unstamped sessions.
 //   - block present: a hook applies only to sessions whose recorded principal is listed for it. A hook
 //     with no entry applies to nothing. Owner-opened and principal-less sessions are never selected.
 //   - shared_host true: a configured hook module with no entry is a start error instead of a silent off.
@@ -60,7 +60,7 @@ func hookSelector(app *module.App, name string, enabled bool) (lifecycle.Selecto
 		return nil, err
 	}
 	if !present {
-		return nil, nil // legacy: select everything
+		return consumerHookSelector(app, name)
 	}
 	e, ok := b.Hooks[name]
 	if !ok {
@@ -82,6 +82,39 @@ func hookSelector(app *module.App, name string, enabled bool) (lifecycle.Selecto
 	// Matched with the same provenance rule as written: a stored principal that is not a verified one
 	// (from an earlier build) selects nothing.
 	return func(s lifecycle.Subject) bool { return host.ValidPrincipal(s.Principal) && set[s.Principal] }, nil
+}
+
+// consumerHookSelector is a compatibility policy, not an authentication boundary. Unstamped
+// sessions retain legacy behavior. Explicit principal bindings always take precedence.
+func consumerHookSelector(app *module.App, name string) (lifecycle.Selector, error) {
+	var cfg struct {
+		ConsumerGuard     string `json:"consumer_guard"`
+		LifecycleConsumer string `json:"lifecycle_consumer"`
+	}
+	raw, err := json.Marshal(app.Config["tether"])
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	if !host.ValidConsumerGuard(cfg.ConsumerGuard) {
+		return nil, fmt.Errorf("invalid consumer_guard %q", cfg.ConsumerGuard)
+	}
+	if cfg.LifecycleConsumer == "" {
+		cfg.LifecycleConsumer = "ops"
+	}
+	if !host.ValidConsumer(cfg.LifecycleConsumer) {
+		return nil, fmt.Errorf("invalid lifecycle_consumer %q", cfg.LifecycleConsumer)
+	}
+	if cfg.ConsumerGuard == "" || cfg.ConsumerGuard == host.ConsumerGuardOff {
+		return nil, nil
+	}
+	return func(s lifecycle.Subject) bool {
+		selected := s.Consumer == "" || s.Consumer == cfg.LifecycleConsumer
+		slog.Info("lifecycle consumer selection", "hook", name, "session", s.Session, "consumer", s.Consumer, "selected", selected)
+		return selected
+	}, nil
 }
 
 func loadBindings(app *module.App) (bindingSettings, bool, error) {
@@ -250,5 +283,5 @@ var opsActorSelector lifecycle.Selector
 
 // selectsStatus reports whether sel selects a live session's status.
 func selectsStatus(sel lifecycle.Selector, st host.Status) bool {
-	return sel == nil || sel(lifecycle.Subject{Session: st.ID, Seat: st.Seat, Principal: st.Principal})
+	return sel == nil || sel(lifecycle.Subject{Session: st.ID, Seat: st.Seat, Principal: st.Principal, Consumer: st.LaunchContext["consumer"]})
 }

@@ -146,10 +146,11 @@ type Subject struct {
 	Session   string
 	Seat      string
 	Principal string
+	Consumer  string
 }
 
 // Selector decides whether a hook or subscriber applies to a session. A nil Selector selects every
-// session (the dedicated-host behaviour). It must be cheap, side-effect free and safe for concurrent use.
+// session (the dedicated-host behaviour). It must be cheap and safe for concurrent use.
 type Selector func(Subject) bool
 
 // Options tune a Bus. Zero values give the defaults.
@@ -261,7 +262,7 @@ func (b *Bus) PreStart(ctx context.Context, p PreStart) map[string]string {
 	hooks := append([]hook(nil), b.hooks...)
 	b.mu.Unlock()
 	env := map[string]string{}
-	subj := Subject{Session: p.Session, Seat: p.Seat, Principal: p.Principal}
+	subj := Subject{Session: p.Session, Seat: p.Seat, Principal: p.Principal, Consumer: p.Context["consumer"]}
 	for _, h := range hooks {
 		if h.sel != nil && !h.sel(subj) {
 			continue
@@ -305,7 +306,7 @@ func (b *Bus) Emit(e Event) {
 	if shut {
 		return
 	}
-	subj := Subject{Session: e.Session, Seat: e.Seat, Principal: e.Principal}
+	subj := Subject{Session: e.Session, Seat: e.Seat, Principal: e.Principal, Consumer: e.Context["consumer"]}
 	for _, s := range subs {
 		if len(s.kinds) > 0 && !s.kinds[e.Kind] {
 			continue

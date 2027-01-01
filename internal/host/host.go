@@ -55,6 +55,8 @@ type Config struct {
 	// token files the session's environment names (for example ${MCP_GATEWAY_TOKEN_FILE}); never put
 	// a seat's own identity or credentials in it.
 	SessionMCP string
+	// SessionMCPSelector restricts the host session MCP set; nil retains legacy behavior.
+	SessionMCPSelector lifecycle.Selector
 	// SurfaceMCP is the Surface app's MCP endpoint (e.g. http://127.0.0.1:8190/mcp). When set,
 	// every session gets the Surface tools its seat is granted, through this host's proxy.
 	SurfaceMCP string
