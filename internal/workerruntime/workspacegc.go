@@ -29,9 +29,10 @@ type WorkspaceGCOptions struct {
 	Gone    []GoneRepo
 	MinIdle time.Duration
 	Apply   bool // false = report only
-	// AllowUntracked lists untracked-file patterns (path.Match, relative to the checkout; "dir/*" also
-	// covers everything below dir) the operator asserts are engine-planted and disposable. ".mcp.json",
-	// the only file the engine always plants, is built in. Any other untracked file blocks removal.
+	// AllowUntracked lists untracked-or-ignored file patterns (path.Match, relative to the checkout;
+	// "dir/*" also covers everything below dir, "**/name" matches name at any depth) the operator asserts
+	// are engine-planted or disposable caches. There are no built-in exemptions: every untracked AND
+	// git-ignored file not matched by a pattern blocks removal.
 	AllowUntracked []string
 	Now            time.Time // zero = time.Now()
 }
@@ -54,10 +55,12 @@ const maxGCDepth = 8
 //     and no other worktree is registered against it (fail closed on errors),
 //  3. its newest non-.git, non-node_modules file is older than MinIdle,
 //  4. no process has a working directory inside it,
-//  5. it has no uncommitted work and no untracked file other than .mcp.json or
-//     an operator-allowed pattern (every untracked file is enumerated),
-//  6. every local ref, HEAD and stash entry resolves in an independent bare
-//     backup that lives outside the checkout and borrows no objects,
+//  5. it has no uncommitted work and no untracked or git-ignored file other than
+//     an operator-allowed pattern (every such file is enumerated individually),
+//  6. every local ref, HEAD and stash entry resolves in an independent, complete
+//     (not shallow, not partial/promisor) bare backup that lives outside the
+//     checkout and borrows no objects, and every object reachable from those
+//     tips is present in it without lazy fetching,
 //  7. it contains no other git checkout that is not itself being removed.
 //
 // One plan is computed before anything is changed, in report and apply mode
@@ -268,8 +271,15 @@ func gitOut(ctx context.Context, dir string, args ...string) string {
 }
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	return gitRunIn(ctx, dir, "", args...)
+}
+
+func gitRunIn(ctx context.Context, dir, stdin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	err := cmd.Run()
@@ -298,11 +308,12 @@ func newestFile(root string) (time.Time, error) {
 	return newest, err
 }
 
-// dirtyPaths lists tracked changes and every individual untracked file that is not
-// known to be disposable. Untracked entries that are whole checkouts being removed
-// in the same plan do not count.
+// dirtyPaths lists tracked changes and every individual untracked or git-ignored file that is
+// not matched by an allowed pattern. `git status` hides ignored files, so they are enumerated
+// with `git ls-files --others` WITHOUT the standard exclusions. Entries that are whole
+// checkouts being removed in the same plan do not count.
 func dirtyPaths(ctx context.Context, p string, allow []string, selected map[string]bool) []string {
-	out, err := gitRun(ctx, p, "status", "--porcelain", "-z", "--untracked-files=all")
+	out, err := gitRun(ctx, p, "status", "--porcelain", "-z", "--untracked-files=no")
 	if err != nil {
 		return []string{"git status failed"}
 	}
@@ -317,10 +328,15 @@ func dirtyPaths(ctx context.Context, p string, allow []string, selected map[stri
 		if code[0] == 'R' || code[0] == 'C' {
 			i++ // the original path follows as its own field
 		}
-		if code == "??" {
-			if disposable(path, allow) || selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
-				continue
-			}
+		dirty = append(dirty, path)
+	}
+	others, err := gitRun(ctx, p, "ls-files", "--others", "-z")
+	if err != nil {
+		return append(dirty, "git ls-files failed")
+	}
+	for _, path := range strings.Split(others, "\x00") {
+		if path == "" || disposable(path, allow) || selected[filepath.Join(p, strings.TrimSuffix(path, "/"))] {
+			continue
 		}
 		dirty = append(dirty, path)
 	}
@@ -328,27 +344,53 @@ func dirtyPaths(ctx context.Context, p string, allow []string, selected map[stri
 }
 
 func disposable(path string, allow []string) bool {
-	if path == ".mcp.json" {
-		return true
-	}
 	for _, pat := range allow {
-		if ok, _ := pathpkg.Match(pat, path); ok {
-			return true
+		if strings.HasPrefix(pat, "**/") {
+			// name pattern at any depth: try every suffix that starts at a path component
+			rest := strings.TrimPrefix(pat, "**/")
+			for cand := path; ; {
+				if allowMatch(rest, cand) {
+					return true
+				}
+				i := strings.Index(cand, "/")
+				if i < 0 {
+					break
+				}
+				cand = cand[i+1:]
+			}
+			continue
 		}
-		if strings.HasSuffix(pat, "/*") && strings.HasPrefix(path, strings.TrimSuffix(pat, "*")) {
+		if allowMatch(pat, path) {
 			return true
 		}
 	}
 	return false
 }
 
+func allowMatch(pat, path string) bool {
+	if ok, _ := pathpkg.Match(pat, path); ok {
+		return true
+	}
+	return strings.HasSuffix(pat, "/*") && strings.HasPrefix(path, strings.TrimSuffix(pat, "*"))
+}
+
 // backupProblem rejects a backup that is not an independent bare repository.
 func backupProblem(ctx context.Context, p, backup string) string {
-	b, err := filepath.EvalSymlinks(backup)
+	// make both absolute BEFORE resolving symlinks: a relative backup path would otherwise be
+	// compared as-is and slip past the containment check below.
+	backupAbs, err := filepath.Abs(backup)
 	if err != nil {
 		return "not accessible"
 	}
-	src, err := filepath.EvalSymlinks(p)
+	b, err := filepath.EvalSymlinks(backupAbs)
+	if err != nil {
+		return "not accessible"
+	}
+	pAbs, err := filepath.Abs(p)
+	if err != nil {
+		return "cannot resolve checkout"
+	}
+	src, err := filepath.EvalSymlinks(pAbs)
 	if err != nil {
 		return "cannot resolve checkout"
 	}
@@ -369,6 +411,17 @@ func backupProblem(ctx context.Context, p, backup string) string {
 	}
 	if fi, err := os.Stat(filepath.Join(b, "shallow")); err == nil && fi.Size() > 0 {
 		return "shallow"
+	}
+	// partial (blobless/treeless/promisor) clones lazily fetch missing objects from their origin,
+	// which is no backup at all once that origin is gone.
+	if gitOut(ctx, b, "config", "--get", "extensions.partialclone") != "" {
+		return "partial clone (extensions.partialclone)"
+	}
+	if gitOut(ctx, b, "config", "--get-regexp", `^remote\..*\.(promisor|partialclonefilter)$`) != "" {
+		return "partial clone (promisor remote)"
+	}
+	if pk, _ := filepath.Glob(filepath.Join(b, "objects", "pack", "*.promisor")); len(pk) > 0 {
+		return "partial clone (promisor packs)"
 	}
 	return ""
 }
@@ -393,6 +446,19 @@ func missingFromBackup(ctx context.Context, p, backup string) string {
 	for _, s := range shas {
 		if _, err := gitRun(ctx, backup, "cat-file", "-e", s); err != nil {
 			return s
+		}
+	}
+	// every object reachable from the required tips must be stored locally in the backup,
+	// not merely the tip commits; lazy fetch is disabled so a missing blob is reported, not fetched.
+	if len(shas) > 0 {
+		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n", "rev-list", "--objects", "--missing=print", "--stdin")
+		if err != nil {
+			return "incomplete history (rev-list failed)"
+		}
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "?") {
+				return "object " + strings.TrimPrefix(strings.Fields(l)[0], "?") + " (missing from backup)"
+			}
 		}
 	}
 	return ""

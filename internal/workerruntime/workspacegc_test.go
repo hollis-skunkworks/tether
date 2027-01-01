@@ -56,7 +56,8 @@ func bareRepo(t *testing.T) string {
 
 func gcRun(t *testing.T, root, backup string, apply bool) map[string]GCResult {
 	t.Helper()
-	res, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: root, Gone: []GoneRepo{{Slug: "hollis-labs/loom", Backup: backup}}, MinIdle: 30 * 24 * time.Hour, Apply: apply})
+	// "ro/*": the read-only cache tree in the fixture is git-ignored and named explicitly
+	res, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: root, Gone: []GoneRepo{{Slug: "hollis-labs/loom", Backup: backup}}, MinIdle: 30 * 24 * time.Hour, Apply: apply, AllowUntracked: []string{"ro/*"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +315,7 @@ func mustOut(t *testing.T, dir string, args ...string) []byte {
 	return out
 }
 
-// B4: locally authored untracked files are never disposable; only .mcp.json and operator-allowed patterns are.
+// B4: locally authored untracked files are never disposable; only operator-allowed patterns are.
 func TestWorkspaceGCKeepsLocalUntrackedFiles(t *testing.T) {
 	root, backup := t.TempDir(), bareRepo(t)
 	old := time.Now().Add(-50 * 24 * time.Hour)
@@ -337,13 +338,187 @@ func TestWorkspaceGCKeepsLocalUntrackedFiles(t *testing.T) {
 	if !exists(filepath.Join(c, ".agents/skills/local/SKILL.md")) {
 		t.Fatal("local file deleted")
 	}
-	// planted-only tree is removable: .mcp.json built in, .claude/* allowed by the operator
+	// planted-only tree is removable once the operator names the patterns; nothing is built in
 	os.RemoveAll(filepath.Join(c, ".agents"))
 	put(".claude/settings.json")
-	if r := runGC(t, root, backup, false)[c]; r.Action != "skip" {
+	if r := runGC(t, root, backup, false, ".claude/*")[c]; r.Action != "skip" || !strings.Contains(r.Reason, ".mcp.json") {
+		t.Fatalf("unallowed .mcp.json accepted: %+v", r)
+	}
+	if r := runGC(t, root, backup, false, ".mcp.json")[c]; r.Action != "skip" || !strings.Contains(r.Reason, ".claude/settings.json") {
 		t.Fatalf("unallowed .claude accepted: %+v", r)
 	}
-	if r := runGC(t, root, backup, true, ".claude/*")[c]; r.Action != "deleted" {
+	if !exists(filepath.Join(c, ".mcp.json")) || !exists(filepath.Join(c, ".claude/settings.json")) {
+		t.Fatal("file deleted while blocked")
+	}
+	if r := runGC(t, root, backup, true, ".claude/*", ".mcp.json")[c]; r.Action != "deleted" {
 		t.Fatalf("allowed planted files blocked: %+v", r)
+	}
+}
+
+func writeOld(t *testing.T, p, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// F-01: git-ignored files are invisible to `git status` but are still the only copy of local work.
+func TestWorkspaceGCKeepsIgnoredFilesUnlessAllowed(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	if err := os.WriteFile(filepath.Join(c, ".git", "info", "exclude"), []byte(".scratch/\nnode_modules/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ev := filepath.Join(c, ".scratch", "test-results", "error-context.md")
+	writeOld(t, ev, "evidence")
+	writeOld(t, filepath.Join(c, "node_modules", "x", "index.js"), "cache")
+	if out := mustOut(t, c, "status", "--porcelain"); len(out) != 0 {
+		t.Fatalf("fixture must look clean to git status, got %q", out)
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply, "node_modules/*")[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, ".scratch/test-results/error-context.md") {
+			t.Fatalf("apply=%v ignored evidence not protected: %+v", apply, r)
+		}
+	}
+	if !exists(ev) || !exists(c) {
+		t.Fatal("ignored file deleted")
+	}
+	// a pattern for the evidence tree but not the cache still blocks, naming the cache
+	if r := runGC(t, root, backup, true, ".scratch/*")[c]; r.Action != "skip" || !strings.Contains(r.Reason, "node_modules") {
+		t.Fatalf("unallowed cache accepted: %+v", r)
+	}
+	if !exists(ev) {
+		t.Fatal("ignored file deleted")
+	}
+	// both named by the operator: removable
+	if r := runGC(t, root, backup, true, ".scratch/*", "**/node_modules/*")[c]; r.Action != "deleted" {
+		t.Fatalf("allowed ignored files blocked: %+v", r)
+	}
+	if exists(filepath.Join(c, "a.txt")) || exists(ev) {
+		t.Fatal("not removed")
+	}
+}
+
+// F-01: a .mcp.json in a nested clone is not known to be engine-planted and is never exempt.
+func TestWorkspaceGCMcpJSONNotExemptInNestedClone(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	outer := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, outer, goneOrigin, backup, 50*24*time.Hour)
+	inner := filepath.Join(outer, "sub", "clone")
+	fixtureCheckout(t, inner, goneOrigin, backup, 50*24*time.Hour)
+	mcp := filepath.Join(inner, ".mcp.json")
+	writeOld(t, mcp, `{"local":"config"}`)
+	for _, apply := range []bool{false, true} {
+		got := runGC(t, root, backup, apply)
+		if r := got[inner]; r.Action != "skip" || !strings.Contains(r.Reason, ".mcp.json") {
+			t.Fatalf("apply=%v nested .mcp.json not protected: %+v", apply, r)
+		}
+		if r := got[outer]; r.Action != "skip" {
+			t.Fatalf("apply=%v outer must stay while the inner clone stays: %+v", apply, r)
+		}
+	}
+	if !exists(mcp) {
+		t.Fatal("nested .mcp.json deleted")
+	}
+	// the operator may explicitly allow it
+	if r := runGC(t, root, backup, true, ".mcp.json")[inner]; r.Action != "deleted" {
+		t.Fatalf("explicit allow ignored: %+v", r)
+	}
+}
+
+// F-02: a blobless/partial backup holds the tip commit but not the file contents.
+func TestWorkspaceGCRejectsPartialBackup(t *testing.T) {
+	root := t.TempDir()
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	git(t, c, "config", "uploadpack.allowFilter", "true")
+	partial := filepath.Join(t.TempDir(), "partial.git")
+	if out, err := exec.Command("git", "clone", "-q", "--bare", "--filter=blob:none", "file://"+c, partial).CombinedOutput(); err != nil {
+		t.Fatalf("partial clone: %v %s", err, out)
+	}
+	if out := mustOut(t, partial, "rev-list", "--objects", "--all", "--missing=print"); !strings.Contains(string(out), "?") {
+		t.Fatalf("fixture is not actually partial: %q", out)
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, partial, apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "backup unusable") || !strings.Contains(r.Reason, "partial") {
+			t.Fatalf("apply=%v partial backup accepted: %+v", apply, r)
+		}
+	}
+	if !exists(c) || !exists(filepath.Join(c, "a.txt")) {
+		t.Fatal("source deleted against a partial backup")
+	}
+}
+
+// F-02: even without promisor markers, a backup that lacks a reachable object is not a backup.
+func TestWorkspaceGCRejectsBackupMissingReachableObjects(t *testing.T) {
+	root := t.TempDir()
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	full := bareRepo(t)
+	git(t, c, "push", "-q", full, "HEAD:refs/heads/main")
+	// remove the file's blob from the backup's object store, leaving the commit and tree
+	blob := strings.TrimSpace(string(mustOut(t, c, "rev-parse", "HEAD:a.txt")))
+	if err := os.Remove(filepath.Join(full, "objects", blob[:2], blob[2:])); err != nil {
+		t.Skipf("blob not stored loose: %v", err)
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, full, apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "not in backup") || !strings.Contains(r.Reason, blob) {
+			t.Fatalf("apply=%v incomplete backup accepted: %+v", apply, r)
+		}
+	}
+	if !exists(c) {
+		t.Fatal("source deleted against an incomplete backup")
+	}
+}
+
+// F-03: a relative backup path must be made absolute before the containment check.
+func TestWorkspaceGCRelativeBackupPathInsideCheckout(t *testing.T) {
+	root := t.TempDir()
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	// a populated bare backup hidden from git status inside .git
+	save := filepath.Join(c, ".git", "save.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", save).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	git(t, c, "push", "-q", save, "HEAD:refs/heads/main")
+	if out := mustOut(t, c, "status", "--porcelain"); len(out) != 0 {
+		t.Fatalf("backup must be invisible to git status, got %q", out)
+	}
+	abs := runGC(t, root, save, false)[c]
+	if abs.Action != "skip" || !strings.Contains(abs.Reason, "inside the checkout") {
+		t.Fatalf("absolute in-tree backup: %+v", abs)
+	}
+	t.Chdir(filepath.Join(root, "ws"))
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, filepath.Join("workroot", ".git", "save.git"), apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "inside the checkout") {
+			t.Fatalf("apply=%v relative in-tree backup: %+v", apply, r)
+		}
+	}
+	if !exists(c) || !exists(save) {
+		t.Fatal("checkout or backup deleted")
+	}
+}
+
+// A relative path to a genuinely external backup still works.
+func TestWorkspaceGCRelativeExternalBackupAccepted(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	t.Chdir(filepath.Dir(backup))
+	if r := runGC(t, root, filepath.Base(backup), true)[c]; r.Action != "deleted" {
+		t.Fatalf("relative external backup rejected: %+v", r)
 	}
 }
