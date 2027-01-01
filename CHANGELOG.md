@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Linux engine builds include fleet-install targets for config and SQLite backups, service restart and binary rollback (CW-20270101-0158).
+
 - Private Agy sessions can use the host's unified file login via `tether.agy_login_dir` while keeping settings and history private (CW-20270101-0289).
 
 - **Launch stamping (realignment B2).** `context.task_id` and `context.role` (with `workstream_id`, `correlation_id`, `consumer`) reach the agent as `TETHER_TASK_ID`, `TETHER_ROLE`, `TETHER_WORKSTREAM_ID`, `TETHER_CORRELATION_ID`, `TETHER_CONSUMER`, and `GET /sessions` filters by `task_id=` and `role=`. Header values in a seat's `.mcp.json` may name `${TETHER_<NAME>:-default}`; the host expands them for ACP agents (Claude and Codex), so every MCP call can carry the launch's IDs. An unset name is an empty header, never a failed start.
