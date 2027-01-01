@@ -340,28 +340,49 @@ func (s *wsSnapshot) excludedEntries() (n int) {
 	return
 }
 
-// excludeReason says why a directory is a regenerable cache ("" = keep it).
+// excludeReason says why a directory is a regenerable cache ("" = keep it). Only positively identified
+// caches are excluded: node_modules and .cache by name (the brief's rule), the Go build cache only when it
+// carries GOCACHE's own README, the Go module cache only when it has the module-download layout
+// (pkg/mod/cache/download), and the configured GOMODCACHE/GOCACHE roots. Anything ambiguous is archived, and
+// a directory that is itself a checkout (has .git) is never excluded.
 func excludeReason(path string, d fs.DirEntry) string {
+	for _, env := range []string{"GOMODCACHE", "GOCACHE"} {
+		if v := os.Getenv(env); v != "" && filepath.Clean(v) == path {
+			return env
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+		return ""
+	}
 	switch d.Name() {
 	case "node_modules":
 		return "node_modules"
 	case ".cache":
 		return ".cache"
 	case "go-build":
-		return "Go build cache (GOCACHE)"
+		if isGoBuildCache(path) {
+			return "Go build cache (GOCACHE)"
+		}
 	case "mod":
 		if filepath.Base(filepath.Dir(path)) == "pkg" {
-			if st, err := os.Stat(filepath.Join(path, "cache")); err == nil && st.IsDir() {
+			if st, err := os.Stat(filepath.Join(path, "cache", "download")); err == nil && st.IsDir() {
 				return "Go module cache (GOMODCACHE)"
 			}
 		}
 	}
-	for _, env := range []string{"GOMODCACHE", "GOCACHE"} {
-		if v := os.Getenv(env); v != "" && filepath.Clean(v) == path {
-			return env
-		}
-	}
 	return ""
+}
+
+// isGoBuildCache recognizes a GOCACHE by the README the go command writes into it.
+func isGoBuildCache(dir string) bool {
+	f, err := os.Open(filepath.Join(dir, "README")) //nolint:gosec // G304: path under the workspace being scanned
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 128)
+	n, _ := io.ReadFull(f, buf)
+	return strings.HasPrefix(string(buf[:n]), "This directory holds cached build artifacts from the Go build system")
 }
 
 // walkWorkspace lists every entry below ws once, applying the exclusions. Any error fails closed.
@@ -585,7 +606,11 @@ func expireArchives(opts WorkspaceGCOptions) []string {
 	if err != nil {
 		return nil
 	}
-	cutoff := opts.Now.UTC().AddDate(0, 0, -opts.KeepDays)
+	// "older than KeepDays": the directory's UTC date must be strictly before the UTC date KeepDays ago (day
+	// KeepDays survives, day KeepDays+1 expires), and no run recorded in it may be newer than KeepDays*24h.
+	now := opts.Now.UTC()
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -opts.KeepDays)
+	newestOK := now.Add(-time.Duration(opts.KeepDays) * 24 * time.Hour)
 	var gone []string
 	for _, e := range ents {
 		if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
@@ -599,6 +624,15 @@ func expireArchives(opts WorkspaceGCOptions) []string {
 		b, err := os.ReadFile(filepath.Join(dir, "manifest.json")) //nolint:gosec // G304: manifest inside the archive dir
 		var mf GCManifest
 		if err != nil || json.Unmarshal(b, &mf) != nil || mf.Tool != gcTool {
+			continue
+		}
+		recent := false
+		for _, r := range mf.Runs {
+			if r.Started.After(newestOK) || r.Finished.After(newestOK) {
+				recent = true
+			}
+		}
+		if recent {
 			continue
 		}
 		for _, r := range mf.Runs {
