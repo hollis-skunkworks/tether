@@ -67,6 +67,6 @@ What a host like that relies on from Tether:
   exist (CW-20261024-0023). See [caller identity](caller-identity.md).
 
 CW-20261008-0126's Tether slice covers the consumer and hosted-wake boundaries
-above. Tangent and Torque adoption remains downstream work. The consumer
+above. Torque adoption remains downstream work. The consumer
 architecture ADR task CW-20261002-0131 remains a separate prerequisite for the
-Tangent plugin's stage pipeline and reply design.
+consumer plugin's stage pipeline and reply design.

@@ -44,7 +44,7 @@ const (
 	ScopeInput = "input"
 	// ScopeOperatorReply lets an operator-paired device (Tachyon) ask for a
 	// challenge and post an operator-attested reply; ScopeOperatorReplyView
-	// lets Tangent's own operator-paired device read the canonical card it
+	// lets the Signer's own operator-paired device read the canonical card it
 	// signs over (CW-20261114-0152). Device scopes only: an issued token can
 	// never carry them (CanonicalScopes refuses them).
 	ScopeOperatorReply     = "message.operator_reply"

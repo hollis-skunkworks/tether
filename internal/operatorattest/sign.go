@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 )
 
-// Sign produces the compact JWS Tangent signs (CW-20261114-0153): header
+// Sign produces the compact JWS the Signer signs (CW-20261114-0153): header
 // {alg: EdDSA, kid, typ: operator-reply+jwt} over the claims. Tether only
-// verifies; Sign is the reference for Tangent's test vector and for tests.
+// verifies; Sign is the reference for the Signer's test vector and for tests.
 func Sign(c Claims, kid string, priv ed25519.PrivateKey) (string, error) {
 	h, err := json.Marshal(header{Alg: Algorithm, Kid: kid, Typ: Type})
 	if err != nil {

@@ -3,13 +3,19 @@
 Status: **contract, revision 2, approved** by @archie and @photon-review. Built
 in CW-20261114-0152; see "Build notes" at the end.
 Reviewers are @archie and @photon-review. Builders are Tether (this repo),
-Tangent (the signer, CW-20261114-0153) and Tachyon (the client).
+the Signer (the signing service, CW-20261114-0153) and Tachyon (the client).
 
-@archie decided on 2026-11-14: option A, a Tangent-signed Ed25519 assertion
+In this document "the Signer" is the service that holds the operator's Ed25519
+signing key and enforces the human step-up. It was originally built as part of
+Tangent, which is retired. The literals `tangent`
+and `tangent-2026-11` in the catalog example and the `iss` claim are live
+configuration values (legacy name; rename tracked in CW-20261231-0002 Part B).
+
+@archie decided on 2026-11-14: option A, a Signer-signed Ed25519 assertion
 over a single-use Tether challenge. Revision 2 applies @photon-review's
 security review and @archie's answers:
 
-- Tangent gets what it displays from Tether, never from Tachyon.
+- The Signer gets what it displays from Tether, never from Tachyon.
 - One step-up authorizes exactly one assertion.
 - The trust root is a privileged, operator-approved catalog field.
 - `already_answered` is re-checked at reply time.
@@ -23,14 +29,14 @@ from Tachyon's UI, and Tether stores it as **his verified reply**:
 `from_principal` is the operator, `from_verification` is `verified`, and an
 `operator_attestation` records how it was proven. Tachyon holds only an
 operator-paired device credential and can't vouch for him by itself. A fresh
-human step-up must be **provable to Tether**, and the proof comes from Tangent,
+human step-up must be **provable to Tether**, and the proof comes from the Signer,
 which enforces the step-up.
 
 What this rules out:
 
 - **The device saying so.** A compromised Tachyon device must not be able to
   forge, multiply, retarget or replay his answers. Tachyon's own elevation
-  (mirrored from Tangent, no id, default lifetime `always`) is never proof.
+  (mirrored from the Signer, no id, default lifetime `always`) is never proof.
 - **`on_behalf_of`.** That is a claim, triaged `action`, and never an approval
   (docs/typed-messages.md).
 - **Stale proofs.** The freshness bound is Tether's own and holds whatever the
@@ -41,10 +47,10 @@ What this rules out:
 | Party | Holds | Trusted for |
 |---|---|---|
 | Tachyon | an operator-paired device credential with scope `message.operator_reply` | asking for a challenge and forwarding the answer. **Nothing it says is shown to Chrispian as fact or signed on its word.** |
-| Tangent | an Ed25519 signing key; enforces Chrispian's step-up; a Tether credential with scope `message.operator_reply_view` | showing Chrispian what Tether says he is answering, and attesting that he stepped up and chose it |
-| Tether | challenges, the record of used `jti` and `elevation_id` values, **Tangent's public keys in a privileged catalog field** | the canonical card, verification, replay refusal, stamping and storing |
+| Signer | an Ed25519 signing key; enforces Chrispian's step-up; a Tether credential with scope `message.operator_reply_view` | showing Chrispian what Tether says he is answering, and attesting that he stepped up and chose it |
+| Tether | challenges, the record of used `jti` and `elevation_id` values, **the Signer's public keys in a privileged catalog field** | the canonical card, verification, replay refusal, stamping and storing |
 
-Tangent is fully trusted by design: a compromised Tangent can sign anything.
+The Signer is fully trusted by design: a compromised Signer can sign anything.
 See "Out of scope".
 
 ## Catalog: the trust root (privileged)
@@ -77,7 +83,7 @@ operator_attestation:
   below answers 404 `feature_disabled`.
 - **Rotation**, each step through the privileged path:
   1. Add the new key as a second entry.
-  2. Tangent starts signing with the new `kid`.
+  2. The Signer starts signing with the new `kid`.
   3. Once `max_age_seconds` plus 60 s have passed, remove the old entry.
 
   More than two keys is a validation error.
@@ -89,8 +95,8 @@ operator_attestation:
   and only when the principal is verified, `kind = device`, not an issued token
   (`TokenID == ""`), and paired by the operator
   (`created_by = msg://user/local/operator`).
-- **`message.operator_reply_view`**: a new scope for Tangent's own Tether
-  credential, an operator-paired device for Tangent. It allows only the view
+- **`message.operator_reply_view`**: a new scope for the Signer's own Tether
+  credential, an operator-paired device for the Signer. It allows only the view
   route below.
 - Anything else is refused: 403 `not_operator_device`, or `scope_required` when
   the device lacks the scope.
@@ -98,19 +104,19 @@ operator_attestation:
 ## Flow
 
 ```
-Tachyon                         Tether                               Tangent
+Tachyon                         Tether                               Signer
    | POST .../operator-reply/challenge {option}                         |
    |------------------------------>| checks parent + option; stores     |
    |   {challenge_id, nonce, ...}  | challenge (300 s, single use)      |
    |<------------------------------|                                    |
-   | ask Tangent to sign challenge_id (+ Chrispian's note, if any)      |
+   | ask the Signer to sign challenge_id (+ Chrispian's note, if any)      |
    |--------------------------------------------------------------->   |
    |                               | GET .../challenges/{challenge_id}  |
    |                               |<-----------------------------------|
    |                               | canonical card + binding hash      |
    |                               |----------------------------------->|
    |                     Chrispian sees Tether's card; steps up once;   |
-   |                     Tangent signs this one challenge               |
+   |                     the Signer signs this one challenge               |
    |<---------------------------------------------------------------    |
    | POST .../operator-reply {challenge_id, option, note?, assertion}   |
    |------------------------------>| consumes challenge; verifies;      |
@@ -150,9 +156,9 @@ Response `201`:
   device_id, created_at, expires_at, consumed_at}`. It's a new table; the
   migration number is assigned at build time.
 
-### 2. View: `GET /operator-attestation/challenges/{challenge_id}` (Tangent)
+### 2. View: `GET /operator-attestation/challenges/{challenge_id}` (the Signer)
 
-Tangent calls this with its own credential (scope
+The Signer calls this with its own credential (scope
 `message.operator_reply_view`). It displays **only** what this returns, never
 anything Tachyon supplies about the card. The challenge must be open (not
 expired, not consumed).
@@ -169,7 +175,7 @@ expired, not consumed).
  "full_url": "<Tether URL for the full body, same auth>"}
 ```
 
-**What Tangent's step-up prompt shows**, as decided by @archie:
+**What the Signer's step-up prompt shows**, as decided by @archie:
 
 - the kind;
 - the asker's handle **with its `from_verification`**: an unverified asker is
@@ -180,15 +186,15 @@ expired, not consumed).
   `full_url`;
 - for an `approval_request`, the body's impact and rollback, which are part of
   the body the excerpt and the full view show;
-- the note, if Chrispian wrote one. Tangent computes `note_sha256` from the text
+- the note, if Chrispian wrote one. The Signer computes `note_sha256` from the text
   it shows.
 
 What gets signed is the **binding** (hash of the parent id and the option id),
 so truncating the display can't change what is approved.
 
-### 3. Assertion (Tangent's side)
+### 3. Assertion (the Signer's side)
 
-Tangent signs a compact JWS (`alg: EdDSA`, `kid` = a catalog key id,
+The Signer signs a compact JWS (`alg: EdDSA`, `kid` = a catalog key id,
 `typ: operator-reply+jwt`) only after Chrispian completes a step-up **for this
 challenge**, within the last 300 s, whatever `elevation_ttl` says. **One step-up
 authorizes exactly one assertion for one challenge**, for every kind. It can't
@@ -207,7 +213,7 @@ be reused within the window.
 | `body_sha256` | as the view returned it |
 | `note_sha256` | hex SHA-256 of the note Chrispian saw, **present if and only if there is a note** |
 | `device_id` | the Tachyon device the challenge was issued to (from the view's challenge record) |
-| `elevation_id` | Tangent's id for this step-up (unique) |
+| `elevation_id` | the Signer's id for this step-up (unique) |
 | `elevated_at` | Unix time the step-up completed |
 
 ### 4. Reply: `POST /messages/{id}/operator-reply` (Tachyon)
@@ -267,7 +273,7 @@ and triage classes it `from_operator` (#564).
 The row carries the device, the parent, the challenge, the `elevation_id`, the
 refusal code, and the parent sender's `from_verification`. That last field
 matters because the answer goes to the parent's sender as stored, so an
-unverified asker is visible both in Tangent's prompt and in the audit.
+unverified asker is visible both in the Signer's prompt and in the audit.
 
 ## Errors
 
@@ -291,7 +297,7 @@ unverified asker is visible both in Tangent's prompt and in the audit.
 
 ## What a compromised device can still do
 
-These are the residual risks once Tangent behaves as specified:
+These are the residual risks once the Signer behaves as specified:
 
 - request challenges: at most 10 outstanding, each living 300 s;
 - start a step-up prompt that **shows Tether's canonical card**, which
@@ -320,7 +326,7 @@ It **cannot**:
     6-minute-old step-up acceptable, a consumed-on-failure challenge,
     `elevation_id` reuse, the reply-time `already_answered`, and a
     non-privileged reload refused.
-- **Tangent** (CW-20261114-0153):
+- **The Signer** (CW-20261114-0153):
   - the signing key and publishing its public key;
   - its operator-paired Tether credential with `message.operator_reply_view`;
   - fetching the card from Tether's view route and showing only that;
@@ -329,17 +335,17 @@ It **cannot**:
   - the assertion as specified;
   - a test vector for Tether's tests.
 - **Tachyon** (CW-20261114-0023 e): the answer buttons, calling challenge →
-  Tangent (`challenge_id`, plus the note text) → reply, and showing the error
+  The Signer (`challenge_id`, plus the note text) → reply, and showing the error
   codes.
 
 ## Out of scope
 
 - WebAuthn or passkeys verified by Tether (option B), and device-key signatures
   (option C, rejected).
-- **A compromised Tangent.** Tangent is the attesting party and is fully
-  trusted by design: a compromised Tangent, or a stolen Tangent signing key,
+- **A compromised Signer.** The Signer is the attesting party and is fully
+  trusted by design: a compromised Signer, or a stolen Signer signing key,
   can forge answers until its key is removed through the privileged catalog
-  path. Keep the key on the Tangent host and rotate it after any suspicion.
+  path. Keep the key on the Signer host and rotate it after any suspicion.
 - Answering anything other than the typed kinds above.
 - Changing `on_behalf_of`.
 - Issuing operator credentials to Tachyon.

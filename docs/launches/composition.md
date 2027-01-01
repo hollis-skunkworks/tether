@@ -17,7 +17,7 @@ Project scope, provider harness, and workspace mode were treated as **identity c
 ### The Solution: Adapter + Retire Authoring
 1. **Compositional Launch Input:** Scope (`LaunchContext` / repository path), provider harness, and workspace mode become inputs to the launch request, not baked into profile identity.
 2. **`Extends` Cascade:** Profiles support inheritance chains (`extends`). Ancestor profiles define shared behaviors and guidelines; descendants customize or add specific skills and overrides.
-3. **Pluggable Sources (`launchprofile.Source`):** A clean adapter interface with built-in offline implementations (`FileSource`, `MemorySource`, `CairnBundleSource`, `MultiSource`). Tether operates completely standalone with zero external runtime dependencies on Cairn or external registries.
+3. **Pluggable Sources (`launchprofile.Source`):** A clean adapter interface with built-in offline implementations (`FileSource`, `MemorySource`, `CairnBundleSource`, `MultiSource`). Tether operates completely standalone with zero external runtime dependencies on external registries.
 4. **Deterministic Snapshots:** Every resolved launch produces an immutable `Snapshot` with a deterministic SHA-256 digest (`sha256:<hex>`), persisted with the session to guarantee auditability and reproducible resumes.
 5. **Legacy Compatibility:** Existing launch IDs (e.g. `tether-claude-stream-worktree`) resolve seamlessly through `CatalogSource` without breaking historical sessions or API clients.
 
@@ -143,7 +143,7 @@ type Source interface {
 Built-in implementations:
 - **`FileSource`:** Reads YAML/JSON profiles and contexts from a directory tree.
 - **`MemorySource`:** In-memory source for tests and programmatic definitions.
-- **`CairnBundleSource`:** Reads profiles from Cairn bundles (`profiles/*.md` or `profiles/*.yaml` with YAML frontmatter) without requiring Cairn as a runtime dependency.
+- **`CairnBundleSource`:** Reads profiles from prepared boot bundles (`profiles/*.md` or `profiles/*.yaml` with YAML frontmatter) without any external runtime dependency. The type name is a legacy identifier (rename tracked in CW-20261231-0002 Part B).
 - **`CatalogSource` (`*config.Catalog`):** Bridges Tether's catalog, automatically resolving legacy launch entries (`launches/*.yaml`) into compositional targets.
 - **`MultiSource`:** Chains multiple sources in priority order.
 

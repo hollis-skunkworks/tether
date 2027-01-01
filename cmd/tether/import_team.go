@@ -15,8 +15,8 @@ func newImportTeamCmd() *cobra.Command {
 	var manifestPath, output string
 	cmd := &cobra.Command{
 		Use:   "import-team",
-		Short: "Convert a reviewed Cairn/team baseline into a fresh isolated catalog",
-		Long: `Offline, opt-in conversion of prepared Codex Cairn roles and explicit
+		Short: "Convert a reviewed team baseline into a fresh isolated catalog",
+		Long: `Offline, opt-in conversion of prepared Codex team-kit roles and explicit
 tmux baseline selections into supported Tether launch inputs. Does not launch
 agents, register identities, resolve credentials, install hooks or modify units.
 The destination must not exist. See docs/cairn-team-import.md.`,

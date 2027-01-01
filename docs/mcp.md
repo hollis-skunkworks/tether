@@ -2367,7 +2367,7 @@ upstreams still start. An operator can deliberately re-enable a remote upstream
 in its catalog YAML:
 
 ```yaml
-id: tangent
+id: example-remote
 transport: http
 url: http://127.0.0.1:8080/mcp
 allow_unconfined_remote: true

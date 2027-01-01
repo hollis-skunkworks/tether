@@ -121,7 +121,7 @@ identity:
     "svc:hadron":
       servers: [torque, tesseract]
     "msg://agent/local/interactive":
-      servers: [loom]
+      servers: [nanite]
 ```
 
 A grant may also name one catalog agent:
@@ -184,8 +184,8 @@ for this new pool. Child environments inherit only PATH/HOME, locale settings
 and TMPDIR, plus the entry's explicit environment and resolved credentials;
 unrelated daemon environment and credentials are not inherited. Host reads,
 network access, socket connections and writes
-elsewhere remain possible. Per-app Torque allowed-root policy (0464) and Loom
-export-root policy (0465) are load-bearing, not replaced by this confinement.
+elsewhere remain possible. Per-app Torque allowed-root policy (0464) and export-root
+policy (0465) are load-bearing, not replaced by this confinement.
 
 Protection also covers every catalog layer read by `LoadLayered`: the user
 `~/.tether` layer, each registered repository's `.tether` layer, and catalog

@@ -1644,7 +1644,7 @@ terminal consumption acknowledgment. See
 [the runtime contract](../runtime-turn-output.md#persistence-and-submission-boundaries)
 for retry, shutdown and empty-terminal attribution limits.
 
-This is the canonical event for turn output. Consumers such as Tangent's bridge
+This is the canonical event for turn output. Consumers such as turn-output bridges
 should migrate from `session.turn_waiting_input` to `session.turn_output`; no
 second alias event is emitted. Existing session lifecycle events are unchanged.
 
