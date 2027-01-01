@@ -84,3 +84,69 @@ func TestEngineMCPConfigMustBeLocal(t *testing.T) {
 		t.Fatalf("local mcp_config: %d %v", code, v)
 	}
 }
+
+// Launch stamps in a session_mcp set (realignment B2): ${TETHER_TASK_ID:-} and the plain form expand to the
+// value when the session has it and to empty when it does not, never failing the start; ${NAME:-default}
+// works for an allowed name; a credential variable without a default stays strict.
+func TestEngineSessionMCPStampHeaders(t *testing.T) {
+	set := filepath.Join(t.TempDir(), "session-mcp.json")
+	if err := os.WriteFile(set, []byte(`{"mcpServers":{"ops":{"type":"http","url":"https://mcp.test/ops","headers":{
+		"X-Workstream-Id":"${TETHER_WORKSTREAM_ID:-}","X-Correlation-Id":"${TETHER_CORRELATION_ID:-}","X-Task-Id":"${TETHER_TASK_ID:-}",
+		"X-Session-Id":"${TETHER_SESSION_ID:-}","X-Agent-Role":"${TETHER_ROLE}","X-Plain":"${TETHER_TASK_ID}","X-Default":"${OPS_URL:-none}"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(name, body string) (string, map[string]string) {
+		params := filepath.Join(t.TempDir(), "params.jsonl")
+		t.Setenv("SEATHOST_FAKE_PARAMS", params)
+		e := newEngineEnv(t, func(c *Config) { c.SessionMCP = set })
+		code, rc := e.do("POST", "/sessions", body)
+		if code != 200 {
+			t.Fatalf("%s: launch %d %v", name, code, rc)
+		}
+		id := rc["id"].(string)
+		e.pid(id)
+		engineWait(t, func() bool { b, _ := os.ReadFile(params); return len(b) > 0 })
+		b, _ := os.ReadFile(params)
+		var p struct {
+			MCPServers []struct {
+				Headers []struct{ Name, Value string } `json:"headers"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal([]byte(strings.SplitN(string(b), "\n", 2)[0]), &p); err != nil || len(p.MCPServers) == 0 {
+			t.Fatalf("%s: params %s: %v", name, b, err)
+		}
+		h := map[string]string{}
+		for _, x := range p.MCPServers[0].Headers {
+			h[x.Name] = x.Value
+		}
+		return id, h
+	}
+	rt := `"runtime":{"adapter":"claude","label":"worker","mcp_config":"session","env":{"SEATHOST_FAKE_ACP":"1"}}`
+	id, h := run("present", `{"launch_id":"stamp-s1","context":{"workstream_id":"ws:s","correlation_id":"c:s","task_id":"CW-7","role":"reviewer"},`+rt+`}`)
+	for k, want := range map[string]string{"X-Workstream-Id": "ws:s", "X-Correlation-Id": "c:s", "X-Task-Id": "CW-7", "X-Session-Id": id, "X-Agent-Role": "reviewer", "X-Plain": "CW-7", "X-Default": "none"} {
+		if h[k] != want {
+			t.Errorf("present: %s = %q, want %q", k, h[k], want)
+		}
+	}
+	id, h = run("absent", `{"launch_id":"stamp-s2",`+rt+`}`)
+	for k, want := range map[string]string{"X-Workstream-Id": "", "X-Correlation-Id": "", "X-Task-Id": "", "X-Session-Id": id, "X-Agent-Role": "", "X-Plain": "", "X-Default": "none"} {
+		if v, ok := h[k]; !ok || v != want {
+			t.Errorf("absent: %s = %q (present %v), want %q", k, v, ok, want)
+		}
+	}
+}
+
+// A credential variable without a default stays strict next to lenient stamps.
+func TestEngineSessionMCPCredentialStaysStrict(t *testing.T) {
+	set := filepath.Join(t.TempDir(), "session-mcp.json")
+	if err := os.WriteFile(set, []byte(`{"mcpServers":{"ops":{"command":"/bin/x","args":["--token-file","${OPS_TOKEN_FILE}"],"env":{"T":"${TETHER_TASK_ID:-}"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := newEngineEnv(t, func(c *Config) { c.SessionMCP = set })
+	_, rc := e.do("POST", "/sessions", `{"runtime":{"adapter":"claude","label":"worker","mcp_config":"session","env":{"SEATHOST_FAKE_ACP":"1"}}}`)
+	id, _ := rc["id"].(string)
+	engineWait(t, func() bool { st, _ := e.h.Status(id); return st.LastError != "" })
+	if st, _ := e.h.Status(id); st.PID != 0 || !strings.Contains(st.LastError, "${OPS_TOKEN_FILE}") {
+		t.Fatalf("absent credential path: pid %d err %q", st.PID, st.LastError)
+	}
+}

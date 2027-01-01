@@ -446,6 +446,9 @@ func (s *session) start(rec Record, forTurn bool) error {
 		env = withDefaultEnv(env, k, v)
 	}
 	mcp, err := seat.MCPServers()
+	if err == nil {
+		expandStampHeaders(mcp, env)
+	}
 	if err == nil && rec.Spec != nil && rec.Spec.MCPConfig == SessionMCPConfig {
 		mcp, err = s.h.sessionMCPServers(env)
 	}
