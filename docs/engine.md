@@ -340,22 +340,56 @@ Behavior changes for consumers (Ops, Chat Agent, router):
 - The terminal API reports a stopped session as `exited` (was `stopped`), with `evidence`.
 - The owner continuity open (Chat Agent "Resume") is unchanged.
 
-## Deploy (Cerberus)
+## Upgrade a Linux engine
 
-1. Merge to `v2`. The `build` workflow publishes `tether-v2-<sha12>` (`tether` and
-   `substrate.yaml`).
-2. Back up the live data root (`VACUUM INTO` for `data/chat.db` and `identity.db`, and copy
-   `data/sessions.json`, `data/launches.jsonl` and `secrets/`), plus the binary and config:
-   `/srv/data/backups/pre-change/<UTC>-tether-v2-engine/`.
-3. Post `restarting tether-v2-pilot now` and restart the service on the new binary with the same
-   config.
-4. Agents outlive the restart through their shims: check `session.reattached` in
-   `GET /presence/v1/events` and `process_alive` for each session that was running.
-5. Smoke on the live host:
-   - `python3 scripts/launch_contract.py --url https://<host>/launch/v1 --token-file <launch key>`;
-   - one `POST /launch/v1/sessions` with `start:false`, then `DELETE` (no agent runs).
-6. Opt-in settings (`seat_workspaces`, `admission`, `events_relay`) are separate, later config
-   changes.
+The `v2` build publishes `tether-v2-<sha12>` with checksums, build metadata
+and platform tarballs containing `tether`, `substrate.yaml` and `deploy.yaml`.
+Use the Linux amd64 archive for the exact merged commit. These are upgrades
+of provisioned hosts. Leave config, adapters and credentials in place.
+
+| Target | Root under ~/.local/share | Restart | Health URL |
+| --- | --- | --- | --- |
+| worker-2 | tether-v2 | tether.service | http://127.0.0.1:18793/healthz |
+| worker-3 | tether-v2-engine | tether-v2-engine.service | http://worker-3:18798/healthz |
+| worker-4 | tether-v2-engine | tether-v2-engine.service | http://worker-4:18798/healthz |
+| agent-os | tether-v2-engine | Cerberus reload of tether-v2-engine | http://127.0.0.1:18798/healthz |
+
+1. Hold the deployment slot and drain new launches. Check that the health URL
+   reaches this host's own listener (including local fleet DNS resolution),
+   and that the authenticated `GET /launch/v1/sessions` is empty. Stop if busy.
+   Record the unit's executable, `bin/tether version` and symlink destination.
+   Save and verify a private copy of the current binary, config, service env,
+   session and launch files, secrets and any local actor configuration.
+2. Run as the service user with its real HOME and state directory. From the
+   downloaded artifact directory set `archive` to the Linux tarball filename.
+
+   ```sh
+   fleet-install deploy tether-v2 --from-file "$archive" --sums SHA256SUMS --dry-run
+   ```
+
+   Confirm the target, unit, link and three backup sources. Abort on any skip.
+   The installer copies `config.json` and takes integrity-checked SQLite
+   backups of `identity.db` and `data/chat.db` under the release root's
+   `.fleet-install/backups/`. Keep the old link target intact for rollback.
+3. Recheck the drain and run the same command without `--dry-run`. A successful
+   install registers the app locally. Check `fleet-install list`,
+   `fleet-install status tether-v2`, the live process executable and version,
+   health and the launch API. If Cerberus needs manual approval (exit 10),
+   complete its requested reload and confirm the deploy with `--restart-done`.
+4. To revert, run `fleet-install rollback tether-v2` once and repeat the checks
+   against the recorded version before restoring traffic. First install records
+   the previous link as `legacy`. A second rollback can flip forward. If deployment
+   failed, inspect state and health for automatic rollback first. Complete any
+   pending Cerberus reload separately. Rollback restores code only. Preserve new
+   writes and follow the [cutover runbook](cutover.md) for data recovery.
+
+For the launch smoke test use `python3 scripts/launch_contract.py --url
+https://<host>/launch/v1 --token-file <launch key>` and create then delete
+one session with `start:false`. If recovering an existing session after a
+restart, check `session.reattached` in `GET /presence/v1/events` and
+`process_alive`. Keep opt-in settings such as `events_relay` separate.
+Leave `tether.events_relay` off on worker-3 and worker-4 unless a consumer
+needs shared Events forwarding. Local session control works without it.
 
 ## Smoke and proof
 
