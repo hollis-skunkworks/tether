@@ -1,5 +1,7 @@
 # Installing an agent on a paired Tether host
 
+If the host still needs setup, follow `runbook:tether-fleet-host-install` and `runbook:provider-sign-in`. For Ops worker admission see `runbook:add-policy-engine-host`.
+
 Each host owns its boot root, identity, adapter commands and session database. Register a separate service with enforced Substrate identity, an empty private boot root and a unique shim directory. Keep the listener on loopback behind a private transport. Never point two supervisors at the same processes, credentials for a federated identity or mutable session files.
 
 ## Prepare a catalog

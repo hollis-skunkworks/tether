@@ -342,6 +342,8 @@ Behavior changes for consumers (Ops, Chat Agent, router):
 
 ## Upgrade a Linux engine
 
+For fleet machines see `runbook:tether-fleet-host-install` for the host layout and port map, `runbook:provider-sign-in` for per-machine authentication and `runbook:add-policy-engine-host` for the Ops worker proof.
+
 The `v2` build publishes `tether-v2-<sha12>` with checksums, build metadata
 and platform tarballs containing `tether`, `substrate.yaml` and `deploy.yaml`.
 Use the Linux amd64 archive for the exact merged commit. These are upgrades
