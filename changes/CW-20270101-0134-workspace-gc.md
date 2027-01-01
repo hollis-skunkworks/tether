@@ -1,0 +1,1 @@
+- CW-20270101-0134: Add `tether-worker workspace-gc`, an age-based, report-by-default cleanup of worker-workspace checkouts of repositories that no longer exist. It re-reads each checkout's current origin, requires idleness, no process inside, no uncommitted work and every ref present in a named backup, removes only the checkout, and is a no-op on replay.

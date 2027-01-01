@@ -1,0 +1,170 @@
+package workerruntime
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// fixtureCheckout makes a checkout with one commit and the given origin, backed up to backup (when non-empty).
+func fixtureCheckout(t *testing.T, dir, origin, backup string, age time.Duration) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "init", "-q")
+	git(t, dir, "remote", "add", "origin", origin)
+	f := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(f, []byte(dir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-qm", "c")
+	if backup != "" {
+		git(t, dir, "push", "-q", "-f", backup, "HEAD:refs/heads/b-"+strings.ReplaceAll(strings.Trim(dir, "/"), "/", "_"))
+	}
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(f, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bareRepo(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "backup.git")
+	cmd := exec.Command("git", "init", "-q", "--bare", p)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	return p
+}
+
+func gcRun(t *testing.T, root, backup string, apply bool) map[string]GCResult {
+	t.Helper()
+	res, err := WorkspaceGC(context.Background(), WorkspaceGCOptions{Root: root, Gone: []GoneRepo{{Slug: "hollis-labs/loom", Backup: backup}}, MinIdle: 30 * 24 * time.Hour, Apply: apply})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]GCResult{}
+	for _, r := range res {
+		m[r.Path] = r
+	}
+	return m
+}
+
+func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
+
+func TestWorkspaceGC(t *testing.T) {
+	root := t.TempDir()
+	backup := bareRepo(t)
+	old := 60 * 24 * time.Hour
+	ws := filepath.Join(root, "ws1")
+
+	gone := filepath.Join(ws, "workroot", "loom")
+	fixtureCheckout(t, gone, "git@github.com:hollis-labs/loom.git", backup, old)
+	// read-only tree, like a Go module cache
+	ro := filepath.Join(gone, "ro")
+	_ = os.MkdirAll(ro, 0o755)
+	_ = os.WriteFile(filepath.Join(ro, "f"), []byte("x"), 0o444)
+	_ = os.Chtimes(filepath.Join(ro, "f"), time.Now().Add(-old), time.Now().Add(-old))
+	_ = os.Chmod(ro, 0o555)
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+	git(t, gone, "config", "core.excludesfile", "/dev/null")
+	_ = os.WriteFile(filepath.Join(gone, ".git", "info", "exclude"), []byte("ro/\n"), 0o644)
+
+	other := filepath.Join(ws, "workroot", "tools") // same old path reused by a different, live repo
+	fixtureCheckout(t, other, "git@github.com:hollis-labs/tools.git", "", old)
+	young := filepath.Join(root, "ws2", "loom")
+	fixtureCheckout(t, young, "https://github.com/hollis-labs/loom", backup, time.Hour)
+	unbacked := filepath.Join(root, "ws3", "loom")
+	fixtureCheckout(t, unbacked, "git@github.com:hollis-labs/loom.git", "", old)
+	dirty := filepath.Join(root, "ws4", "loom")
+	fixtureCheckout(t, dirty, "git@github.com:hollis-labs/loom.git", backup, old)
+	_ = os.WriteFile(filepath.Join(dirty, "wip.txt"), []byte("work"), 0o644)
+	_ = os.Chtimes(filepath.Join(dirty, "wip.txt"), time.Now().Add(-old), time.Now().Add(-old))
+	plain := filepath.Join(root, "ws5", "workroot", "notes") // not a checkout
+	_ = os.MkdirAll(plain, 0o755)
+	_ = os.WriteFile(filepath.Join(plain, "n.txt"), []byte("keep"), 0o644)
+	// a gone checkout that holds an unrelated live checkout
+	parent := filepath.Join(root, "ws6", "loom")
+	fixtureCheckout(t, parent, "git@github.com:hollis-labs/loom.git", backup, old)
+	child := filepath.Join(parent, "nested-tools")
+	fixtureCheckout(t, child, "git@github.com:hollis-labs/tools.git", "", old)
+	_ = os.WriteFile(filepath.Join(parent, ".git", "info", "exclude"), []byte("nested-tools/\n"), 0o644)
+
+	// dry run changes nothing and reports the right decisions
+	dry := gcRun(t, root, backup, false)
+	for p, want := range map[string]string{gone: "delete", young: "skip", unbacked: "skip", dirty: "skip", parent: "skip"} {
+		if dry[p].Action != want {
+			t.Errorf("dry %s: action %q (%s), want %q", p, dry[p].Action, dry[p].Reason, want)
+		}
+	}
+	for _, p := range []string{other, plain, child} {
+		if _, ok := dry[p]; ok {
+			t.Errorf("%s is not a gone repo and must not be reported", p)
+		}
+	}
+	if !exists(gone) {
+		t.Fatal("dry run deleted")
+	}
+
+	gcRun(t, root, backup, true)
+	if exists(gone) {
+		t.Error("eligible checkout not removed")
+	}
+	if !exists(filepath.Join(ws, "workroot")) {
+		t.Error("workroot directory must remain")
+	}
+	for _, p := range []string{other, young, unbacked, dirty, plain, parent, child} {
+		if !exists(p) {
+			t.Errorf("%s must be preserved", p)
+		}
+	}
+
+	// replay is a no-op and reports nothing deletable; unrelated content survives
+	again := gcRun(t, root, backup, true)
+	for p, r := range again {
+		if r.Action == "delete" || r.Action == "deleted" {
+			t.Errorf("replay selected %s", p)
+		}
+	}
+	if !exists(other) || !exists(plain) {
+		t.Error("replay removed unrelated content")
+	}
+
+	// reusing a workroot path for a different repo is never selected
+	fixtureCheckout(t, filepath.Join(ws, "workroot", "loom"), "git@github.com:hollis-labs/loom-next.git", backup, old)
+	if r := gcRun(t, root, backup, true); r[filepath.Join(ws, "workroot", "loom")].Action != "" {
+		t.Error("checkout with a different current origin was considered")
+	}
+	if !exists(filepath.Join(ws, "workroot", "loom")) {
+		t.Error("different-origin checkout removed")
+	}
+}
+
+func TestOriginSlug(t *testing.T) {
+	for in, want := range map[string]string{
+		"git@github.com:hollis-labs/loom.git":  "hollis-labs/loom",
+		"https://github.com/hollis-labs/loom":  "hollis-labs/loom",
+		"https://github.com/hollis-labs/loom/": "hollis-labs/loom",
+		"/home/u/dev/projects/agent-setup":     "projects/agent-setup",
+		"":                                     "",
+	} {
+		if got := originSlug(in); got != want {
+			t.Errorf("originSlug(%q)=%q want %q", in, got, want)
+		}
+	}
+}
