@@ -232,11 +232,15 @@ func workDir(rec Record, seat seats.Seat) string {
 
 // isolatedEnv applies a session's private workspace to env: HOME, TMPDIR, XDG dirs and the
 // adapter's native runtime state dir override whatever the seat or the host set.
-func isolatedEnv(rec Record, adapter string, env []string) []string {
+func (h *Host) isolatedEnv(rec Record, adapter string, env []string) []string {
 	if rec.Workspace == nil {
 		return env
 	}
 	env = rec.Workspace.Env(env)
+	if adapter == "agy" && h.cfg.AgyLoginDir != "" {
+		// Without this Agy can fall back to the legacy login after a keyring error.
+		env = withEnv(env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+	}
 	rt := workspace.RuntimeEnv(adapter, rec.Workspace.Layout)
 	keys := make([]string, 0, len(rt))
 	for k := range rt {

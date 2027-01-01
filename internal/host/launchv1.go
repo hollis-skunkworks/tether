@@ -170,7 +170,7 @@ func (l *Launcher) launchTerminal(w http.ResponseWriter, r *http.Request, b open
 		return
 	}
 	rec := Record{ID: en.Session, Workspace: &ws}
-	env = isolatedEnv(rec, sp.Adapter, env)
+	env = l.h.isolatedEnv(rec, sp.Adapter, env)
 	env = withEnv(env, "TETHER_SESSION_ID", en.Session)
 	if b.LaunchID != "" {
 		env = withEnv(env, "TETHER_LAUNCH_ID", b.LaunchID)
@@ -209,6 +209,11 @@ func (h *Host) prepareWorkspace(id, adapter string, req workspace.Request) (work
 	}
 	if _, err := workspace.EnsureRuntime(res.Layout, adapter); err != nil {
 		return res, err
+	}
+	if adapter == "agy" && h.cfg.AgyLoginDir != "" {
+		if err := workspace.LinkAgyLogin(res.Layout, h.cfg.AgyLoginDir); err != nil {
+			return res, err
+		}
 	}
 	if seeds := h.cfg.RuntimeSeeds[adapter]; len(seeds) > 0 {
 		if err := workspace.Seed(res.Layout, adapter, seeds); err != nil {

@@ -146,3 +146,31 @@ func copySeed(src, dst string) error {
 	}
 	return err
 }
+
+// LinkAgyLogin plants only the unified login and its session marker. Agy resolves
+// both relative to HOME, outside the usual adapter runtime directory.
+func LinkAgyLogin(l Layout, dir string) error {
+	if !filepath.IsAbs(dir) || !filepath.IsAbs(l.Home) {
+		return fmt.Errorf("%w: Agy login directory and workspace HOME must be absolute", ErrInvalid)
+	}
+	const login = "antigravity-oauth-token-unified"
+	names := []string{login, login + "-session"}
+	for _, name := range names {
+		src := filepath.Join(dir, name)
+		info, err := os.Lstat(src)
+		if err != nil {
+			return fmt.Errorf("workspace: Agy login: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: Agy login %s must be a regular file", ErrInvalid, name)
+		}
+	}
+	for _, name := range names {
+		if err := seedOne(l.Home, SeedFile{
+			Source: filepath.Join(dir, name), Target: ".gemini/antigravity-cli/" + name, Link: true,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

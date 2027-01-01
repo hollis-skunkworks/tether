@@ -114,6 +114,12 @@ the private runtime dir. A copy is the default. Use `link: true` for state that 
 shared, such as a Codex `auth.json` whose refresh must reach the host file. Seeds are reported by
 name only.
 
+**Agy file login.** For new private Agy sessions only, set `tether.agy_login_dir`
+to an absolute host directory containing the unified login and session marker.
+Tether links only those two files under the private HOME and selects file storage.
+If either is missing, workspace preparation fails. Omit this setting to keep the
+adapter defaults. See [Enable a provider](enable-provider.md).
+
 **Environment hygiene.** A launched agent never inherits the host's own `TETHER_*`,
 `OPS_TOKEN_FILE`, `OPS_TOKEN_STATUS_FILE` or `SUBSTRATE_CONFIG`. These describe an outer session
 or the host itself.
