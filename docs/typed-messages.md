@@ -159,13 +159,13 @@ The reply settles the parent in `GET /messages/pending-replies` and triages
 [operator-attested-replies.md](operator-attested-replies.md) (CW-20261114-0152).
 
 - **Off by default.** The feature needs an `operator_attestation` block in
-  global.yaml: Tangent's issuer, `max_age_seconds` (at most 300) and one or two
+  global.yaml: the issuer of the Signer (the service that signs the step-up proof; see the contract), `max_age_seconds` (at most 300) and one or two
   Ed25519 keys. The block only takes effect through an operator-approved
   catalog plan; a hand-edited block is refused (audited
   `operator_attestation_refused`). Without it every route answers 404
   `feature_disabled`.
 - **Scopes.** `message.operator_reply` (Tachyon) and `message.operator_reply_view`
-  (Tangent) are device scopes given at pairing. They work only for a verified
+  (the Signer) are device scopes given at pairing. They work only for a verified
   device the operator paired, never for an issued token; anything else is 403
   `not_operator_device` or `scope_required`.
 - **Routes.**
@@ -173,12 +173,12 @@ The reply settles the parent in `GET /messages/pending-replies` and triages
     single-use challenge (`challenge_id`, `nonce`, `binding`, `expires_at`);
     at most 10 open per device.
   - `GET /operator-attestation/challenges/{challenge_id}` (and `.../body`) is
-    the card Tangent shows and signs: kind, the asker with its
+    the card the Signer shows and signs: kind, the asker with its
     `from_verification`, subject, the chosen option, a body excerpt and the
     full body.
   - `POST /messages/{id}/operator-reply`
     `{"challenge_id","option","note"?,"assertion"}` stores the reply. The
-    assertion is Tangent's EdDSA JWS (`typ: operator-reply+jwt`) bound to the
+    assertion is the Signer's EdDSA JWS (`typ: operator-reply+jwt`) bound to the
     challenge, the option, the body and the note.
 - **Freshness** is Tether's own: the assertion and the step-up must be at most
   `max_age_seconds` old (30 s skew), whatever the operator's `elevation_ttl`

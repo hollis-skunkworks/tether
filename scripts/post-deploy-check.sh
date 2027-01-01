@@ -234,7 +234,7 @@ else
 fi
 manual 9 "disabled agent returns 409 agent_disabled; reload with a broken catalog changes nothing" \
 	"$TETHER_BIN launch --launch <launch-of-disabled-agent>   # expect 409; and tether_catalog_reload with a broken catalog"
-manual 10 "Tangent chat roster shows zz-probe only while enabled" "open the Tangent chat roster with zz-probe enabled, then disabled"
+manual 10 "chat roster shows zz-probe only while enabled" "open the chat roster with zz-probe enabled, then disabled"
 manual 11 "teams-policy.yaml apply reports restart_required" \
 	"plan then apply a teams-policy.yaml change (tether_catalog_plan / $TETHER_BIN catalog approve <plan_id> / tether_catalog_apply)"
 manual 12 "plan expiry: identical re-plan returns same plan_id with fresh expiry; expired plan refused" \

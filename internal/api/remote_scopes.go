@@ -183,7 +183,7 @@ var RemoteRouteScopes = []RouteScope{
 	routeScope("/messages/", "/messages/{id}/trace", map[string]string{"GET": readScope}),
 	routeScope("/messages/", "/messages/{id}/redrive", map[string]string{"POST": maintainScope}),
 	routeScope("/messages/", "/messages/{id}/purge", map[string]string{"POST": maintainScope}),
-	// Operator-attested replies (CW-20261114-0152): Tachyon's challenge and reply, Tangent's view.
+	// Operator-attested replies (CW-20261114-0152): Tachyon's challenge and reply, the Signer's view.
 	routeScope("/messages/", "/messages/{id}/operator-reply/challenge", map[string]string{"POST": identity.ScopeOperatorReply}),
 	routeScope("/messages/", "/messages/{id}/operator-reply", map[string]string{"POST": identity.ScopeOperatorReply}),
 	routeScope("/operator-attestation/challenges/", "/operator-attestation/challenges/{id}", map[string]string{"GET": identity.ScopeOperatorReplyView}),

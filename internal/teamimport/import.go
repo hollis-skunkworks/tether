@@ -388,7 +388,7 @@ func readRoleFiles(root string) (map[string]roleFile, error) {
 	}
 	st, err := os.Lstat(filepath.Join(root, "AGENTS.md"))
 	if err != nil {
-		return nil, errors.New("prepared Cairn boot must contain AGENTS.md")
+		return nil, errors.New("prepared team-kit boot must contain AGENTS.md")
 	}
 	if err := read(filepath.Join(root, "AGENTS.md"), "AGENTS.md", fs.FileInfoToDirEntry(st)); err != nil {
 		return nil, err

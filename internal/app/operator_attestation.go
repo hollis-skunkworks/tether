@@ -15,7 +15,7 @@ import (
 
 // The operator attestation trust root (CW-20261114-0152,
 // docs/operator-attested-replies.md). global.yaml's operator_attestation block
-// holds Tangent's public keys. It is privileged: an operator-approved catalog
+// holds the Signer's public keys. It is privileged: an operator-approved catalog
 // plan records the block's digest as it applies it, and a catalog whose block
 // has any other digest (a hand edit, any write path outside the privileged
 // plan) is refused: at start the feature stays off, on reload the whole reload

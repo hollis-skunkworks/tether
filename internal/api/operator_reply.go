@@ -24,12 +24,12 @@ import (
 
 // Operator-attested replies (CW-20261114-0152, docs/operator-attested-replies.md):
 // Chrispian answers a typed card from Tachyon, and Tether stores it as his
-// verified reply because Tangent proves he stepped up and chose that option of
+// verified reply because the Signer proves he stepped up and chose that option of
 // that card. Three routes:
 //
 //	POST /messages/{id}/operator-reply/challenge           Tachyon: a single-use challenge
-//	GET  /operator-attestation/challenges/{challenge_id}   Tangent: the canonical card it shows and signs
-//	POST /messages/{id}/operator-reply                     Tachyon: the reply with Tangent's assertion
+//	GET  /operator-attestation/challenges/{challenge_id}   the Signer: the canonical card it shows and signs
+//	POST /messages/{id}/operator-reply                     Tachyon: the reply with the Signer's assertion
 
 // OperatorReplyStore is the store behind the routes (*store.Store).
 type OperatorReplyStore interface {
@@ -225,7 +225,7 @@ func (s *Server) handleOperatorReplyChallenge(w http.ResponseWriter, r *http.Req
 }
 
 // handleOperatorAttestationChallenge serves GET /operator-attestation/challenges/{id}
-// and .../{id}/body: Tangent's view of the card it shows Chrispian and signs.
+// and .../{id}/body: the Signer's view of the card it shows Chrispian and signs.
 func (s *Server) handleOperatorAttestationChallenge(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "method not allowed")

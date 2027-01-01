@@ -38,7 +38,7 @@ type Global struct {
 	// and docs/messaging-federation.md.
 	Federation federation.Config `yaml:"federation"`
 	// OperatorAttestation is the trust root for operator-attested replies
-	// (CW-20261114-0152, docs/operator-attested-replies.md): Tangent's public
+	// (CW-20261114-0152, docs/operator-attested-replies.md): the Signer's public
 	// keys. Privileged: changed only by an operator-approved catalog plan, and
 	// a reload that finds a block other than the approved one is refused. Nil
 	// leaves the feature off.

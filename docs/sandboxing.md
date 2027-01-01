@@ -86,11 +86,11 @@ so a Codex agent can reach the catalog through MCP tools:
 - `torque_session_launch` (`torque mcp`) takes a caller-chosen `workdir`, so
   `workdir=<catalog>` boots a Codex whose own workspace-write root is the catalog.
   Inferred from the real tool, not demonstrated end to end (CW-20261001-0464).
-- `loom_export_bundle(dir=…)` (`loom mcp`) wrote `index.md` and `log.md` into an
-  arbitrary directory in a reproduction (CW-20261001-0465).
+- A since-retired export tool wrote `index.md` and `log.md` into an
+  arbitrary directory in a reproduction (CW-20261001-0465); any upstream that
+  writes to a caller-chosen `dir` has the same exposure.
 - `nanite` (`dev_bash`, `dev_write`) and `cerberus` are host shells and
-  infrastructure control by design, and `tangent.runner_launch` runs any host
-  command the caller names, if a project grants them.
+  infrastructure control by design, if a project grants them.
 
 So the default MCP allow-list (`torque`, `tesseract`) is not safe for a Codex agent
 either. **The structural fix is MCP upstreams that run daemon-side, outside the
@@ -219,7 +219,7 @@ guard passes its own tests and none of these is caught by them):
 
 - **B1: the default `{torque, tesseract}` list is not safe.** An exempted Codex's
   `torque mcp` boots agents in-process with a caller-chosen `workdir`
-  (CW-20261001-0464), and `loom_export_bundle` writes where it is told
+  (CW-20261001-0464), and a since-retired export tool wrote where it was told
   (CW-20261001-0465). An allowlist of upstreams cannot be sound until upstreams run
   daemon-side or confine what they write (CW-20261001-0230). The list is one
   constant, `codexSafeMCPUpstreams`, which screens out upstreams with a host-exec or

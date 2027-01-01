@@ -1,5 +1,7 @@
 # TetherSysop
 
+> **Historical: retired.** The Sysop GUI is no longer deployed or managed: the `service:hub-tether-sysop` Registry record is retired (removed 2026-12-28) and no Cerberus resource runs it. The source stays in the tree until it is removed; the notes below describe how it was built, not a running service. Don't use them to deploy or look for it on port 8947.
+
 Agent Ops — the Tether Agent Operations dashboard
 
 A **Sysop UI** application: a React frontend built on
@@ -48,7 +50,7 @@ make all      # ui-build (vite → internal/webui/dist) then build
 ```
 
 The Agent Ops UI is then served at <http://localhost:8947/>.
-Cerberus manages this as the `tether-sysop-dev` resource (port 8947).
+It was formerly managed by Cerberus as the `tether-sysop-dev` resource (port 8947); that resource no longer exists.
 Before the first `make ui-build`, `go-webui` serves a "not built"
 placeholder in place of the app.
 

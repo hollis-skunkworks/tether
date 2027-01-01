@@ -1,5 +1,5 @@
 // Package operatorattest verifies operator-attested replies (CW-20261114-0152,
-// docs/operator-attested-replies.md): a Tangent-signed Ed25519 compact JWS over
+// docs/operator-attested-replies.md): a Signer-signed Ed25519 compact JWS over
 // a single-use Tether challenge, proving Chrispian stepped up and chose one
 // option of one parent message. It is pure: no store, no clock but the one
 // passed in.
@@ -41,7 +41,7 @@ var (
 	ErrUnbound = errors.New("assertion_unbound") // a binding rule failed
 )
 
-// Key is one approved Tangent public key.
+// Key is one approved Signer public key.
 type Key struct {
 	ID     string
 	Public ed25519.PublicKey

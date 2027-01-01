@@ -1,8 +1,8 @@
-# Import a prepared Cairn/team role
+# Import a prepared team role
 
 `tether import-team` converts an explicitly reviewed Codex tmux baseline and an
-already prepared Cairn boot directory into a **new isolated Tether catalog**.
-It is opt-in and offline: it does not run Cairn, launch a provider, contact a
+already prepared team-kit boot directory (the legacy tmux team kit's layout: `AGENTS.md` plus `.agents/skills`) into a **new isolated Tether catalog**.
+It is opt-in and offline: it does not run the team kit, launch a provider, contact a
 daemon, mint an identity, resolve a credential, install hooks or modify a unit.
 Chrispian chooses any actual team switch separately.
 
@@ -71,7 +71,7 @@ reviewed binary or wrapper executable, not a shell command with arguments.
     "role": "task",
     "project": "example",
     "scope": "/absolute/project",
-    "boot_dir": "/absolute/prepared-cairn-task",
+    "boot_dir": "/absolute/prepared-task",
     "urn": "msg://agent/agent-mux/agt_existing",
     "runtime": "codex",
     "model": "REPLACE_WITH_EFFECTIVE_EXISTING_MODEL",

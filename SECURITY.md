@@ -102,8 +102,9 @@ catalog through MCP tools:
   `workdir=<catalog>` boots a Codex whose own workspace-write root is the
   catalog (inferred from the real tool, not demonstrated end to end;
   CW-20261001-0464);
-- `loom_export_bundle(dir=…)` over `loom mcp`, which wrote `index.md` and
-  `log.md` into an arbitrary directory in a reproduction (CW-20261001-0465);
+- a since-retired export tool that wrote `index.md` and `log.md` into an
+  arbitrary directory in a reproduction (CW-20261001-0465); any upstream that
+  writes to a caller-chosen `dir` has the same exposure;
 - the `nanite` (`dev_bash`, `dev_write`) and `cerberus` host shells, if a
   project grants them.
 

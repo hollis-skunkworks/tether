@@ -24,7 +24,7 @@ adapter, the ACP surface, or `go-tether-client`.
 - **MCP adapter, both directions.** `tether mcp` exposes the runtime as MCP
   tools over stdio for any MCP client (Claude Desktop, Claude Code, Cursor);
   Tether is also the MCP connection this assistant is running on right now —
-  every `torque_*`, `tesseract_*`, `tangent_*`, `cerberus_*`, and `loom_*`
+  every `torque_*`, `tesseract_*` and `cerberus_*`
   tool call in this session arrives over one `tether` MCP endpoint.
 - **AI gateway.** A typed, multi-provider chat/embeddings surface
   (Anthropic, Gemini, OpenAI, OpenAI-compatible) with routing rules, request

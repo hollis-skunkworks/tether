@@ -3,7 +3,7 @@
 Tether captures a managed session's user-facing turn output and, when its launch
 opts in, publishes selected kinds into a named channel. Consumers choose what to
 display or act on. Tether never registers consumers, chooses their relevance
-rules, or decides whether Chrispian needs to see a message. Tangent, Nanite, sysop
+rules, or decides whether Chrispian needs to see a message. Nanite, sysop
 and an interface agent can independently consume the same channel.
 
 Routing is off by default. Routes target channels. Replies always go back to the
@@ -225,8 +225,8 @@ not guaranteed. Choose what your consumer exposes to its audience.
 
 The canonical event is `session.turn_output`. Empty-text finals publish no event;
 failure/terminal can carry empty text. An event for every turn is not guaranteed.
-Tangent's Agent Turns bridge previously waited for `session.turn_waiting_input`,
-which Tether has never emitted. Migrate the bridge to `session.turn_output` and
+A consumer bridge previously waited for `session.turn_waiting_input`,
+which Tether has never emitted. Bridges should use `session.turn_output` and
 handle the message-id-versus-excerpt distinction.
 
 ```json
@@ -470,88 +470,6 @@ parent; the compatibility fallback described below is not distinguishable by
 that receipt alone. There is no dedicated interrupting-reply or delivery-read
 MCP tool. Use HTTP/Go for interrupt and `/delivery`; MCP-only consumers can read
 `routing.reply_*` outcomes with `tether_session_events` or `tether_events_history`.
-
-## Plugin example: a Tangent docs consumer
-
-A plugin owns its relevance and presentation policy. The following runnable
-worker shows the consumer portion of a Tangent plugin: fetch recent `ops`
-messages and call Tangent's public `hostclient` to enqueue documents. It is an
-example integration, not a shipped plugin or automatic forwarding policy.
-Use it as a callback in your separately packaged plugin, with the host-provided
-context and `TANGENT_MCP_URL`. It imports public packages, not either app's internals.
-
-Save as a separate `main.go`; require go-tether-client **v0.10.0** and Tangent
-**v0.15.0 or later**, exporting `pkg/plugin/hostclient`. The plugin module itself
-must require that client version; Tangent main pins v0.8.0. Set
-`TANGENT_MCP_URL` to your local
-Tangent MCP endpoint, then `go run .`. It creates docs inbox items; a repeated run
-uses stable idempotency keys. Real plugins should page from a durable cursor and
-apply their own audience policy before presenting text.
-
-```go
-package main
-
-import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"log"
-
-	tether "github.com/hollis-labs/go-tether-client"
-	"github.com/hollis-labs/tangent/pkg/plugin/hostclient"
-)
-
-func main() {
-	ctx := context.Background()
-	client, err := tether.New("", tether.WithSelfURN("msg://service/local/ops-docs-plugin"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	host, err := hostclient.New()
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer host.Close()
-	page, err := client.ChannelMessages(ctx, "ops", tether.ChannelMessagesOptions{Last: 20})
-	if err != nil {
-		log.Fatal(err)
-	}
-	for _, m := range page.Messages {
-		if m.Purged {
-			continue
-		}
-		var payload struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(m.Payload, &payload); err != nil {
-			continue // ordinary channel publications may have other payload shapes
-		}
-		if payload.Text == "" {
-			continue
-		}
-		result, err := host.CallTool(ctx, "tangent.docs_enqueue", map[string]any{
-			"contract_version": "1.0",
-			"idempotency_key":  "ops-docs:" + m.ID,
-			"source":           map[string]any{"agent_id": "ops-docs-plugin", "application_id": "ops-docs"},
-			"title":            fmt.Sprintf("ops: %s", m.ID),
-			"content_markdown": payload.Text,
-			"requires_ack":     false,
-		})
-		if err != nil {
-			log.Fatal(err)
-		}
-		if result.IsError {
-			log.Fatalf("docs enqueue refused: %s", result.Content)
-		}
-		fmt.Println(string(result.Content))
-	}
-}
-```
-
-Docs inbox creation is this plugin's explicit choice. Another consumer could
-render a chat, filter to failures, or record metrics without notifying anyone.
-Host plugin registration and lifecycle remain the host's responsibility; channel
-subscription does not register that plugin with Tether.
 
 ## Reply to the sender
 
