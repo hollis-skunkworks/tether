@@ -389,11 +389,54 @@ func dirtyPaths(ctx context.Context, p string, allow []string, selected map[stri
 			dirty = append(dirty, e[2:]+" (tracked, flagged "+e[:1]+": skip-worktree/assume-unchanged/other)")
 		}
 	}
+	// gitlinks (submodule paths): whatever sits under one is invisible to status and ls-files and is
+	// not part of the parent's backup. Any populated or uninspectable gitlink path blocks removal.
+	stage, err := gitRun(ctx, p, "ls-files", "--stage", "-z")
+	if err != nil {
+		return append(dirty, "git ls-files --stage failed")
+	}
+	for _, e := range strings.Split(stage, "\x00") {
+		mode, rest, ok := strings.Cut(e, " ")
+		if !ok || mode != "160000" {
+			continue
+		}
+		_, path, ok := strings.Cut(rest, "\t")
+		if !ok {
+			dirty = append(dirty, "unparseable gitlink entry")
+			continue
+		}
+		ents, err := os.ReadDir(filepath.Join(p, filepath.FromSlash(path)))
+		switch {
+		case os.IsNotExist(err):
+		case err != nil:
+			dirty = append(dirty, path+" (gitlink, cannot inspect)")
+		case len(ents) > 0:
+			dirty = append(dirty, path+" (populated submodule path)")
+		}
+	}
 	others, err := gitRun(ctx, p, "ls-files", "--others", "-z")
 	if err != nil {
 		return append(dirty, "git ls-files failed")
 	}
-	for _, path := range strings.Split(others, "\x00") {
+	entries := strings.Split(others, "\x00")
+	// A bare repository has no child .git, so git lists its files individually. Find them by their HEAD
+	// file and block: their refs are not in this checkout's backup, and no pattern may waive them.
+	seenBare := map[string]bool{}
+	for _, path := range entries {
+		if path != "HEAD" && !strings.HasSuffix(path, "/HEAD") {
+			continue
+		}
+		dir := pathpkg.Dir(path)
+		if seenBare[dir] || selected[filepath.Join(p, dir)] {
+			continue
+		}
+		if gitOut(ctx, filepath.Join(p, filepath.FromSlash(dir)), "rev-parse", "--is-bare-repository") == "true" &&
+			gitOut(ctx, filepath.Join(p, filepath.FromSlash(dir)), "rev-parse", "--git-dir") == "." {
+			seenBare[dir] = true
+			dirty = append(dirty, dir+"/ (embedded bare repository)")
+		}
+	}
+	for _, path := range entries {
 		if path == "" {
 			continue
 		}
@@ -526,10 +569,11 @@ func missingFromBackup(ctx context.Context, p, backup string) string {
 		if err != nil {
 			return "cannot list backup refs"
 		}
-		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n"+refs, "rev-list", "--stdin")
+		out, err := gitRunIn(ctx, backup, strings.Join(shas, "\n")+"\n"+refs, "rev-list", "--objects", "--no-object-names", "--stdin")
 		if err != nil {
 			return "cannot verify reachability from backup refs"
 		}
+		// object traversal (not commits only) so an annotated tag whose ref was pruned is caught too
 		if u := strings.Fields(out); len(u) > 0 {
 			return u[0] + " (present in backup but not reachable from any backup ref)"
 		}

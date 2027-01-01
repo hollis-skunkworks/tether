@@ -701,3 +701,116 @@ func TestWorkspaceGCRejectsNegativeIdle(t *testing.T) {
 		t.Fatal("negative idle accepted")
 	}
 }
+
+// R2-F01: an annotated tag object present in the backup but reachable from no backup ref is not retained,
+// even though the commit it points at is.
+func TestWorkspaceGCRejectsUnreachableAnnotatedTag(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, "", 50*24*time.Hour)
+	git(t, c, "tag", "-a", "rel", "-m", "release notes")
+	tag := strings.TrimSpace(string(mustOut(t, c, "rev-parse", "refs/tags/rel")))
+	git(t, c, "push", "-q", backup, "HEAD:refs/heads/main", "refs/tags/rel:refs/tags/rel")
+	git(t, backup, "update-ref", "-d", "refs/tags/rel") // tag pruned on the mirror; branch still keeps the commit
+	if out := mustOut(t, backup, "cat-file", "-t", tag); strings.TrimSpace(string(out)) != "tag" {
+		t.Fatal("fixture: tag object should still be present")
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply)[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, tag) {
+			t.Fatalf("apply=%v unreachable tag accepted: %+v", apply, r)
+		}
+	}
+	if !exists(filepath.Join(c, "a.txt")) || strings.TrimSpace(string(mustOut(t, c, "rev-parse", "refs/tags/rel"))) != tag {
+		t.Fatal("source damaged")
+	}
+	git(t, c, "push", "-q", backup, "refs/tags/rel:refs/tags/rel")
+	if r := runGC(t, root, backup, true)[c]; r.Action != "deleted" {
+		t.Fatalf("retained tag rejected: %+v", r)
+	}
+}
+
+// R2-F02: files under an uninitialised submodule path are invisible to status and ls-files --others.
+func TestWorkspaceGCKeepsFilesUnderUninitialisedSubmodule(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+	root, backup := t.TempDir(), bareRepo(t)
+	subsrc := filepath.Join(t.TempDir(), "subsrc")
+	fixtureCheckout(t, subsrc, "git@github.com:hollis-labs/tools.git", "", time.Hour)
+	parent := filepath.Join(t.TempDir(), "parent")
+	fixtureCheckout(t, parent, goneOrigin, "", time.Hour)
+	git(t, parent, "submodule", "add", "-q", "file://"+subsrc, "dep")
+	git(t, parent, "commit", "-qm", "add dep")
+	c := filepath.Join(root, "ws", "workroot")
+	if out, err := exec.Command("git", "clone", "-q", "file://"+parent, c).CombinedOutput(); err != nil { // not recursive
+		t.Fatalf("%v %s", err, out)
+	}
+	git(t, c, "remote", "set-url", "origin", goneOrigin)
+	git(t, c, "push", "-q", backup, "HEAD:refs/heads/main")
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	for _, f := range []string{"a.txt", ".gitmodules"} {
+		_ = os.Chtimes(filepath.Join(c, f), old, old)
+	}
+	patch := filepath.Join(c, "dep", "patch.diff")
+	writeOld(t, patch, "local patch")
+	if out := mustOut(t, c, "status", "--porcelain"); len(out) != 0 {
+		t.Fatalf("patch must be invisible to status, got %q", out)
+	}
+	if out := mustOut(t, c, "ls-files", "--others"); len(out) != 0 {
+		t.Fatalf("patch must be invisible to ls-files --others, got %q", out)
+	}
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply, "dep/*")[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "dep") {
+			t.Fatalf("apply=%v file under gitlink not protected: %+v", apply, r)
+		}
+	}
+	if b, _ := os.ReadFile(patch); string(b) != "local patch" {
+		t.Fatalf("patch lost: %q", b)
+	}
+	// an empty submodule directory (plain uninitialised clone) is still removable
+	if err := os.Remove(patch); err != nil {
+		t.Fatal(err)
+	}
+	if r := runGC(t, root, backup, true)[c]; r.Action != "deleted" {
+		t.Fatalf("empty gitlink dir blocked: %+v", r)
+	}
+}
+
+// R2-F03: a bare repository has no child .git; its files are listed one by one and an allow pattern
+// must not waive the refs it holds.
+func TestWorkspaceGCKeepsEmbeddedBareRepository(t *testing.T) {
+	root, backup := t.TempDir(), bareRepo(t)
+	c := filepath.Join(root, "ws", "workroot")
+	fixtureCheckout(t, c, goneOrigin, backup, 50*24*time.Hour)
+	staging := filepath.Join(c, ".scratch", "staging.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", staging).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	git(t, c, "checkout", "-q", "-b", "handoff")
+	writeOld(t, filepath.Join(c, "extra.txt"), "unique")
+	git(t, c, "add", "extra.txt")
+	git(t, c, "commit", "-qm", "unique commit")
+	tip := strings.TrimSpace(string(mustOut(t, c, "rev-parse", "HEAD")))
+	git(t, c, "push", "-q", staging, "handoff:refs/heads/handoff")
+	git(t, c, "checkout", "-q", "-")
+	git(t, c, "branch", "-D", "handoff")
+	old := time.Now().Add(-50 * 24 * time.Hour)
+	_ = filepath.WalkDir(staging, func(path string, d os.DirEntry, err error) error {
+		if err == nil {
+			_ = os.Chtimes(path, old, old)
+		}
+		return nil
+	})
+	_ = os.Chtimes(filepath.Join(c, "extra.txt"), old, old)
+	for _, apply := range []bool{false, true} {
+		r := runGC(t, root, backup, apply, ".scratch/*")[c]
+		if r.Action != "skip" || !strings.Contains(r.Reason, "bare repository") {
+			t.Fatalf("apply=%v embedded bare repo not protected: %+v", apply, r)
+		}
+	}
+	if got := strings.TrimSpace(string(mustOut(t, staging, "rev-parse", "refs/heads/handoff"))); got != tip {
+		t.Fatalf("staging ref lost: %s", got)
+	}
+}
