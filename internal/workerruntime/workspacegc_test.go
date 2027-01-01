@@ -101,24 +101,22 @@ func (f *gcFixture) restore(t *testing.T, r GCResult) string {
 	return dest
 }
 
-// snapshot describes a tree: relative path -> mode, size, content hash, link target. Regenerable caches are skipped.
-func snapshot(t *testing.T, root string) map[string]string {
+// snapshot describes a tree: relative path -> mode, size, content hash, link target. Only the exact
+// root-relative paths in skip (the regenerable caches a test expects to be excluded) are left out; nothing
+// is skipped by name, so a loss anywhere else shows up as a difference.
+func snapshot(t *testing.T, root string, skip ...string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.IsDir() {
-			switch d.Name() {
-			case "node_modules", ".cache", "go-build":
-				return fs.SkipDir
-			}
-			if d.Name() == "mod" && filepath.Base(filepath.Dir(p)) == "pkg" {
+		rel, _ := filepath.Rel(root, p)
+		for _, sk := range skip {
+			if rel == sk {
 				return fs.SkipDir
 			}
 		}
-		rel, _ := filepath.Rel(root, p)
 		if rel == "." {
 			return nil
 		}
@@ -211,20 +209,22 @@ func TestGCApplyKeepsIgnoredUntrackedAndScratchButExcludesCaches(t *testing.T) {
 	f.write(t, "mixed", "workroot/.cache/c", strings.Repeat("y", 500))
 	f.write(t, "mixed", "workroot/pkg/mod/cache/download/m", strings.Repeat("z", 300))
 	f.write(t, "mixed", "workroot/pkg/mod/github.com/a/b@v1/x.go", "package b")
+	f.write(t, "mixed", "workroot/go-build/README", "This directory holds cached build artifacts from the Go build system.\nRun \"go clean -cache\" if the directory is getting too large.\n")
 	f.write(t, "mixed", "workroot/go-build/ab/cd", "obj")
 	f.write(t, "mixed", "workroot/src/pkg/keep.go", "package keep") // a source dir named pkg is not a module cache
 	gitIn(t, filepath.Join(ws, "workroot"), "init", "-q")
 	if err := os.Symlink("untracked.txt", filepath.Join(ws, "workroot", "link")); err != nil {
 		t.Fatal(err)
 	}
-	want := snapshot(t, f.root)
+	skip := []string{"mixed/workroot/node_modules", "mixed/workroot/.cache", "mixed/workroot/pkg/mod", "mixed/workroot/go-build"}
+	want := snapshot(t, f.root, skip...)
 	f.age(t, "mixed")
 	res := f.run(t, true)["mixed"]
 	if res.Action != "deleted" {
 		t.Fatalf("got %+v", res)
 	}
-	equalTrees(t, want, snapshot(t, f.restore(t, res)))
 	dest := f.restore(t, res)
+	equalTrees(t, want, snapshot(t, dest, skip...))
 	for _, p := range []string{"mixed/workroot/ignored.log", "mixed/workroot/.scratch/keep.txt", "mixed/workroot/src/pkg/keep.go", "mixed/workroot/.git"} {
 		if _, err := os.Lstat(filepath.Join(dest, p)); err != nil {
 			t.Errorf("%s missing from archive: %v", p, err)
@@ -247,7 +247,7 @@ func TestGCApplyKeepsIgnoredUntrackedAndScratchButExcludesCaches(t *testing.T) {
 	for _, e := range mf.Runs[0].Archives[0].Excluded {
 		got[e.Path] = e.Bytes
 	}
-	for p, n := range map[string]int64{"workroot/node_modules": 1000, "workroot/.cache": 500, "workroot/pkg/mod": 309, "workroot/go-build": 3} {
+	for p, n := range map[string]int64{"workroot/node_modules": 1000, "workroot/.cache": 500, "workroot/pkg/mod": 309, "workroot/go-build": 3 + int64(len("This directory holds cached build artifacts from the Go build system.\nRun \"go clean -cache\" if the directory is getting too large.\n"))} {
 		if got[p] != n {
 			t.Errorf("manifest exclusion %s = %d bytes, want %d (all: %v)", p, got[p], n, got)
 		}
@@ -552,5 +552,72 @@ func TestGCPublishNeverReplacesAnExistingArchive(t *testing.T) {
 	}
 	if !strings.Contains(res.Archive, "-2.tar.zst") {
 		t.Errorf("archive %s", res.Archive)
+	}
+}
+
+// Directories that merely look like Go caches must be archived whole, not excluded (review F-01).
+func TestGCArchivesLookalikeCacheDirsWithCheckoutsAndNotes(t *testing.T) {
+	f := newGCFixture(t)
+	repo := filepath.Join(f.ws("look"), "workroot", "go-build")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "init", "-q", "-b", "main")
+	f.write(t, "look", "workroot/go-build/a.txt", "a")
+	gitIn(t, repo, "add", ".")
+	gitIn(t, repo, "commit", "-qm", "local commit only here")
+	f.write(t, "look", "workroot/go-build/draft.md", "untracked draft")
+	f.write(t, "look", "workroot/pkg/mod/cache/notes.txt", "notes that are not a module cache")
+	f.write(t, "look", "workroot/pkg/mod/other.txt", "o")
+	// a checkout named like a cache, and one with a README that is not Go's
+	repo2 := filepath.Join(f.ws("look"), "workroot", ".cache", "proj")
+	if err := os.MkdirAll(repo2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, filepath.Join(f.ws("look"), "workroot", ".cache"), "init", "-q", "-b", "main") // .cache itself is a checkout
+	f.write(t, "look", "workroot/x/go-build/README", "my own build notes")
+	f.write(t, "look", "workroot/x/go-build/out", "o")
+	want := snapshot(t, f.root)
+	f.age(t, "look")
+	res := f.run(t, true)["look"]
+	if res.Action != "deleted" || res.ExcludedB != 0 {
+		t.Fatalf("nothing here is a cache; got %+v", res)
+	}
+	dest := f.restore(t, res)
+	equalTrees(t, want, snapshot(t, dest))
+	restored := filepath.Join(dest, "look", "workroot", "go-build")
+	if out := gitIn(t, restored, "log", "--format=%s"); !strings.Contains(out, "local commit only here") {
+		t.Fatalf("commit lost: %q", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(restored, "draft.md")); string(b) != "untracked draft" {
+		t.Fatalf("draft lost: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "look", "workroot", "pkg", "mod", "cache", "notes.txt")); !strings.Contains(string(b), "notes") {
+		t.Fatal("notes lost")
+	}
+}
+
+func TestGCRetentionKeepsDay90AndExpiresDay91(t *testing.T) {
+	f := newGCFixture(t)
+	f.now = time.Date(2027, 1, 1, 15, 54, 0, 0, time.UTC)
+	mk := func(daysAgo int, runAt time.Time) string {
+		dir := filepath.Join(f.archive, f.now.AddDate(0, 0, -daysAgo).Format("20060102"))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := filepath.Join(dir, "w.tar.zst")
+		_ = os.WriteFile(a, []byte("x"), 0o644)
+		mf, _ := json.Marshal(GCManifest{Tool: gcTool, Runs: []GCRunRecord{{Started: runAt, Finished: runAt, Archives: []GCArchiveRecord{{Workspace: "w", Archive: a}}}}})
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), mf, 0o644)
+		return dir
+	}
+	day90 := mk(90, f.now.AddDate(0, 0, -90).Add(8*time.Hour)) // a run late on the 90th day must survive
+	day91 := mk(91, f.now.AddDate(0, 0, -91).Add(6*time.Hour))
+	f.run(t, true)
+	if _, err := os.Stat(filepath.Join(day90, "w.tar.zst")); err != nil {
+		t.Error("day-90 archive was expired")
+	}
+	if _, err := os.Stat(day91); !os.IsNotExist(err) {
+		t.Error("day-91 archive dir survived")
 	}
 }
