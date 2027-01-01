@@ -485,6 +485,12 @@ func (l *Launcher) sessionsList(w http.ResponseWriter, r *http.Request, presence
 		if v := q.Get("workstream_id"); v != "" && st.LaunchContext["workstream_id"] != v {
 			continue
 		}
+		if v := q.Get("task_id"); v != "" && st.LaunchContext["task_id"] != v {
+			continue
+		}
+		if v := q.Get("role"); v != "" && st.LaunchContext["role"] != v {
+			continue
+		}
 		if v := q.Get("correlation_id"); v != "" && st.LaunchContext["correlation_id"] != v {
 			continue
 		}

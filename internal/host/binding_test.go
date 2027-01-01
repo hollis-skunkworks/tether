@@ -69,3 +69,30 @@ func TestEnginePreparedLaunchBindsContextAtStart(t *testing.T) {
 		t.Fatalf("presence by own correlation: %d %v", code, v)
 	}
 }
+
+// Stamping contract (realignment B2): the engine's launch context {workstream_id, correlation_id, task_id,
+// role, consumer} reaches the agent as TETHER_* and a presence list can be narrowed by task and role.
+func TestLaunchContextStampsEnvAndFilters(t *testing.T) {
+	e := newEngineEnv(t, nil)
+	code, rc := e.do("POST", "/sessions", `{"launch_id":"stamp-1","context":{"workstream_id":"ws:b2","correlation_id":"corr:b2","task_id":"CW-1","role":"worker","consumer":"tachyon"},`+workerRuntime+`}`)
+	if code != 200 {
+		t.Fatalf("launch with stamp context: %d %v", code, rc)
+	}
+	id := rc["id"].(string)
+	env := procEnv(t, e.pid(id))
+	for _, want := range []string{"TETHER_WORKSTREAM_ID=ws:b2", "TETHER_CORRELATION_ID=corr:b2", "TETHER_TASK_ID=CW-1", "TETHER_ROLE=worker", "TETHER_CONSUMER=tachyon", "TETHER_SESSION_ID=" + id} {
+		if !strings.Contains(env, want+"\x00") {
+			t.Fatalf("agent env lacks %s", want)
+		}
+	}
+	if code, v := e.do("GET", "/sessions/"+id, ""); code != 200 {
+		t.Fatalf("session get: %d %v", code, v)
+	} else if c, _ := v["context"].(map[string]any); c["task_id"] != "CW-1" || c["role"] != "worker" {
+		t.Fatalf("session context %v", v["context"])
+	}
+	for q, n := range map[string]int{"task_id=CW-1": 1, "task_id=CW-2": 0, "role=worker": 1, "role=reviewer": 0, "workstream_id=ws:b2&task_id=CW-1&role=worker": 1} {
+		if code, v := e.do("GET", "/sessions?"+q, ""); code != 200 || len(v["sessions"].([]any)) != n {
+			t.Fatalf("GET /sessions?%s: %d %v (want %d)", q, code, v, n)
+		}
+	}
+}
