@@ -353,8 +353,8 @@ of provisioned hosts. Leave config, adapters and credentials in place.
 | Target | Root under ~/.local/share | Restart | Health URL |
 | --- | --- | --- | --- |
 | worker-2 | tether-v2 | tether.service | http://127.0.0.1:18793/healthz |
-| worker-3 | tether-v2-engine | tether-v2-engine.service | http://worker-3:18798/healthz |
-| worker-4 | tether-v2-engine | tether-v2-engine.service | http://worker-4:18798/healthz |
+| worker-3 | tether-v2-engine | tether-v2-engine.service | http://worker-3.tail58008d.ts.net:18798/healthz |
+| worker-4 | tether-v2-engine | tether-v2-engine.service | http://worker-4.tail58008d.ts.net:18798/healthz |
 | agent-os | tether-v2-engine | Cerberus reload of tether-v2-engine | http://127.0.0.1:18798/healthz |
 
 1. Hold the deployment slot and drain new launches. Check that the health URL
@@ -365,6 +365,8 @@ of provisioned hosts. Leave config, adapters and credentials in place.
    session and launch files, secrets and any local actor configuration.
 2. Run as the service user with its real HOME and state directory. From the
    downloaded artifact directory set `archive` to the Linux tarball filename.
+   On worker-3 and worker-4, fleet-install version `v0.0.0-ci.6` accepted
+   the descriptor dry run. Use `~/.local/bin/fleet-install` if it is not on PATH.
 
    ```sh
    fleet-install deploy tether-v2 --from-file "$archive" --sums SHA256SUMS --dry-run
