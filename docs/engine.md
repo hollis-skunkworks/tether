@@ -115,9 +115,10 @@ shared, such as a Codex `auth.json` whose refresh must reach the host file. Seed
 name only.
 
 **Agy file login.** For new private Agy sessions only, set `tether.agy_login_dir`
-to an absolute host directory containing the unified login and session marker.
-Tether links only those two files under the private HOME and selects file storage.
-If either is missing, workspace preparation fails. Omit this setting to keep the
+to an absolute host directory containing the unified login and session marker
+or a single-file login. Tether selects file storage and links only the complete
+pair, falling back to the single file if either member is absent. Preparation
+fails without a usable login. Omit this setting to keep the
 adapter defaults. See [Enable a provider](enable-provider.md).
 
 **Environment hygiene.** A launched agent never inherits the host's own `TETHER_*`,
