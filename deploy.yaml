@@ -17,12 +17,12 @@ targets:
       - {kind: sqlite_backup, db: ~/.local/share/tether-v2-engine/identity.db, dest: "{backup_dir}/identity.db"}
       - {kind: sqlite_backup, db: ~/.local/share/tether-v2-engine/data/chat.db, dest: "{backup_dir}/chat.db"}
     restart: {via: systemd-user, unit: tether-v2-engine.service}
-    health: {url: "http://worker-3:18798/healthz", expect_status: [200], timeout: 30s}
+    health: {url: "http://worker-3.tail58008d.ts.net:18798/healthz", expect_status: [200], timeout: 30s}
 
   - <<: *engine
     id: worker-4
     hosts: [worker-4]
-    health: {url: "http://worker-4:18798/healthz", expect_status: [200], timeout: 30s}
+    health: {url: "http://worker-4.tail58008d.ts.net:18798/healthz", expect_status: [200], timeout: 30s}
 
   - <<: *engine
     id: agent-os
