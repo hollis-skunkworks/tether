@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Private Agy sessions support existing single-file logins when the unified pair is absent (CW-20270101-0313).
+
 - Consumer-guarded hosts scope Ops lifecycle hooks and session MCP to the configured consumer and legacy unstamped sessions (CW-20270101-0342). Proposed release: v0.8.1.
 
 - Linux engine builds include fleet-install targets for config and SQLite backups, service restart and binary rollback (CW-20270101-0158).

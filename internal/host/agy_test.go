@@ -28,7 +28,7 @@ func prepareLoginTestSession(t *testing.T, adapter, dir string) (*Host, Record) 
 func TestAgyPrivateLogin(t *testing.T) {
 	dir := t.TempDir()
 	names := []string{agyLoginName, agyLoginName + "-session"}
-	for _, name := range []string{names[0], names[1], "settings.json"} {
+	for _, name := range []string{names[0], names[1], "antigravity-oauth-token", "settings.json"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -58,6 +58,24 @@ func TestAgyPrivateLogin(t *testing.T) {
 			if got, err := os.Readlink(filepath.Join(cli, name)); err != nil || got != filepath.Join(dir, name) {
 				t.Fatalf("wrong link for %s: %v", name, err)
 			}
+		}
+	}
+}
+
+func TestAgySingleLogin(t *testing.T) {
+	const single = "antigravity-oauth-token"
+	dir := t.TempDir()
+	for _, name := range []string{single, agyLoginName} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, rec := prepareLoginTestSession(t, "agy", dir)
+		cli := filepath.Join(rec.Workspace.Home, ".gemini", "antigravity-cli")
+		if entries, err := os.ReadDir(cli); err != nil || len(entries) != 1 {
+			t.Fatalf("expected one link, got %v (%v)", entries, err)
+		}
+		if got, err := os.Readlink(filepath.Join(cli, single)); err != nil || got != filepath.Join(dir, single) {
+			t.Fatalf("wrong single login link: %v", err)
 		}
 	}
 }

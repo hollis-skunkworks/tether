@@ -14,8 +14,10 @@ launch request or capture raw provider output in a report.
    first command ask for sign-in even when the second shows quotas.
 2. Check the same command inside a fresh private Tether workspace. For Agy 1.6.7
    file storage, the host setting below selects the service user's login directory.
-   Verify that both `antigravity-oauth-token-unified` and its `-session` marker
-   exist there. A missing marker can cause a fallback to the legacy login.
+   Prefer `antigravity-oauth-token-unified` and its `-session` marker together.
+   If either is absent, link only `antigravity-oauth-token`. Existing single-file
+   logins need no new sign-in. Selected files must be regular files. Without
+   a usable login, preparation fails. Never copy a login or mix formats.
    Keep settings, history, plugins and the rest of HOME private. Use separate OS
    accounts for mutually untrusted users. A link permits writes such as token refresh.
    Leave the setting absent on keyring hosts or installs with another login layout.
